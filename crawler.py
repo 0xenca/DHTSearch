@@ -95,10 +95,24 @@ def _ep_tuple(ep):
 
 
 PEER_POLL = 4                   # s between get_peer_info() reads per probe
-NODES_MAX = 50_000              # DHT nodes used for BEP 51 sampling
+NODES_MAX = 30_000              # DHT nodes used for BEP 51 sampling (~400 B each; sampling pauses most of the time anyway)
 NODE_MAX_FAILS = 3              # no answer 3 times in a row (2, 4 and 8 min) -> forgotten, making room
 DHT_CONNECT_MAX = 60            # DHT peers handed to each probe (the same libtorrent would use)
 META_T_BUCKETS = (10, 20, 30, 45, 60, 90)   # histogram of "seconds until metadata arrived"
+DHT_IPS_MAX = 500               # distinct DHT-returned IPs remembered per probe (only their number is reported)
+MAX_FILES_KEPT = 5000           # files of a torrent turned into Python objects (the rest are only counted and summarized)
+# libtorrent memory: a probe only needs the metadata from SOME peer, never thousands of candidates per torrent. The
+# defaults are for a client downloading a few torrents, not for 150 short probes at once.
+LT_MEMORY = {
+    "max_peerlist_size": 300,          # candidate peers per torrent (default 3000: x150 probes)
+    "max_paused_peerlist_size": 100,
+    "aio_threads": 1,                  # nothing is read from or written to disk (upload mode, no pieces)
+    "hashing_threads": 1,
+    "dht_max_peers": 100,              # what OUR DHT node stores for others (default 500 peers per torrent…)
+    "dht_max_torrents": 1000,
+    "dht_max_dht_items": 100,
+    "alert_queue_size": 2000,
+}
 
 
 class Job:
@@ -178,6 +192,7 @@ class Crawler(threading.Thread):
         self._sample_errors = 0
         self.tracker_stats = {}              # url -> global scrape/announce counters (admin panel)
         self._noann = None                   # probes without announcing in the DHT? (decided at the first probe)
+        self.mem_level, self.mem_factor = 0, 1.0   # memory guard: share of --max-probes that may run
 
     # ------------------------------------------------------------------ setup
     def _make_session(self):
@@ -209,7 +224,7 @@ class Crawler(threading.Thread):
             "active_downloads": -1, "active_seeds": -1, "active_checking": -1,
             "active_dht_limit": -1, "active_tracker_limit": -1, "active_lsd_limit": -1,
             "active_limit": max(500, self.cfg["max_probes"] * 4),
-            "connections_limit": 3000,
+            "connections_limit": self.cfg.get("connections_limit") or 3000,
             "dht_upload_rate_limit": 200_000,
             "dht_announce_interval": 900,
         }
@@ -231,6 +246,9 @@ class Crawler(threading.Thread):
             known = set()
         applied = {k: v for k, v in tuning.items() if k in known}
         settings.update(applied)
+        mem = {k: v for k, v in LT_MEMORY.items() if k in known}
+        settings.update(mem)
+        log.info("libtorrent memory settings: %s", mem)
         if set(tuning) - set(applied):
             log.warning("libtorrent settings not available in this version (ignored): %s", sorted(set(tuning) - set(applied)))
         log.info("connection settings: %s", applied)
@@ -488,7 +506,7 @@ class Crawler(threading.Thread):
         for ep in (_val(a, "peers", []) or [])[:200]:
             t = _ep_tuple(ep)
             if t and self._peer_ok(t[0]):
-                if job is not None and len(job.dht_ips) < 2000:
+                if job is not None and len(job.dht_ips) < DHT_IPS_MAX:
                     if (self._noann and not job.saved and job.dht_conn < DHT_CONNECT_MAX and t[0] not in job.dht_ips):
                         # with the torrent's DHT disabled, libtorrent does not know these peers: hand them over (nothing is announced)
                         job.dht_conn += self._connect_peers(job.handle, [t], "dht_connects")
@@ -623,8 +641,24 @@ class Crawler(threading.Thread):
                     return
 
     # ------------------------------------------------------ metadata download
+    def set_memory_pressure(self, level):
+        """Memory guard (memguard.py): 0 normal · 1 high: half the probes and connections · 2 critical: no new probes
+        (the running ones finish) and a quarter of the connections. Probes are what libtorrent's memory scales with."""
+        level = max(0, min(int(level), 2))
+        if level == self.mem_level:
+            return
+        self.mem_level = level
+        self.mem_factor = (1.0, 0.5, 0.0)[level]
+        lim = int((self.cfg.get("connections_limit") or 3000) * (1.0, 0.5, 0.25)[level])
+        try:
+            if self.ses is not None:
+                self.ses.apply_settings({"connections_limit": max(lim, 50)})
+        except Exception as e:
+            log.debug("apply_settings: %s", e)
+        self.live["memory_level"] = level
+
     def _fill_probes(self):
-        maxp = self.cfg["max_probes"]
+        maxp = int(self.cfg["max_probes"] * self.mem_factor)
         target = int(maxp * self.cfg["refresh_share"]) if self.cfg["refresh"] else 0
         n_ref = sum(1 for j in self.jobs.values() if j.kind == "refresh")
         while len(self.jobs) < maxp:
@@ -712,8 +746,11 @@ class Crawler(threading.Thread):
 
     @staticmethod
     def _extract(ti):
+        from textutil import summarize_files
         fs = ti.files()
-        files = [(fs.file_path(i), fs.file_size(i)) for i in range(fs.num_files())]
+        # one pass: only the first MAX_FILES_KEPT become Python objects (a torrent can have 100,000s of files)
+        files, n_files, category, exts = summarize_files(((fs.file_path(i), fs.file_size(i)) for i in range(fs.num_files())),
+                                                         ti.name(), MAX_FILES_KEPT)
         created = 0
         try:
             cd = ti.creation_date()
@@ -726,7 +763,7 @@ class Crawler(threading.Thread):
         except Exception:
             pass
         return {
-            "name": ti.name(), "size": ti.total_size(), "files": files,
+            "name": ti.name(), "size": ti.total_size(), "files": files, "file_count": n_files, "category": category, "exts": exts,
             "piece_length": ti.piece_length(), "created": created,
             "comment": ti.comment(), "created_by": ti.creator(),
             "private": ti.priv(), "trackers": trackers,

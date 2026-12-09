@@ -46,22 +46,26 @@ from segindex import SegIndex
 from slots import Breakdowns, HealthFile, History
 from stats import Stats
 from textutil import (LEGACY_CATEGORIES, AGE_BUCKETS, SEED_BUCKETS, SIZE_BUCKETS, category_of, ext_of, index_tokens, magnet_of,
-                      size_bucket, top_exts, _LETTERS)
+                      size_bucket, summarize_files, top_exts, _LETTERS)
 
 log = logging.getLogger("store")
 
 MAX_FILES_STORED = 5000          # files stored per torrent (file_count keeps the real number); all of them are indexed
-QUEUE_MAX = 20_000               # cap of pending hashes PER QUEUE; when full, the OLDEST are dropped
+QUEUE_MAX = 5_000                # cap of pending hashes PER QUEUE; when full, the OLDEST are dropped (LIFO: a hash
+                                 # waiting longer than ~25 min is practically never probed, it only took memory)
 MAX_ATTEMPTS = 3                 # metadata download attempts for hashes with signs of life
 RETRY_DELAY = 300                # s before retrying a hash that failed
-RETRY_MAX = 20_000
+RETRY_MAX = 5_000
 RETRY_FAILED_AFTER = 6 * 3600    # a failed hash that shows up again is retried after this long
 FAILED_TTL = 3 * 86400           # failed hashes are purged after this long without being seen
-FAILED_MAX = 50_000              # cap of retained failed hashes
-MAX_NODES_PERSISTED = 100_000
+FAILED_MAX = 20_000              # cap of retained failed hashes
+MAX_NODES_PERSISTED = 20_000     # (the crawler only seeds itself with 20,000 of them at startup)
 FLUSH_MIN_INTERVAL = {"nodes": 600}
 CHECKPOINT_EVERY = 24 * 3600     # columns written to state.bin at most once a day (and on shutdown)…
 CHECKPOINT_WAL_BYTES = 64 << 20  # …or when the health WAL reaches this size
+SCAN_CHUNK = 262_144             # rows per step of the whole-catalogue passes (refresh schedule, analytics): bounded
+                                 # temporary memory (~15 MB) whatever the size of the catalogue
+EXT_COUNTER_MAX = 4096           # distinct extensions counted for the analytics (only the top ones are shown)
 FORCED_MAX = 1000                # refreshes requested from the admin panel, pending at most
 QUEUES = ("peer", "prio", "getpeers", "other")
 BANDIT_WINDOW = 4000             # recent probes that weigh in the split between queues
@@ -80,6 +84,15 @@ BLOCKLIST_HEADER = ("# One regular expression per line. Torrents whose name or f
 LEGACY_BLOCKLIST_HEADER = ("# Una expresión regular por línea. Los torrents cuyo nombre o ficheros\n"
                            "# coincidan NO se indexan (y se eliminan al arrancar si ya estaban). Ejemplo:\n"
                            "# \\bmi_palabra_prohibida\\b\n")
+
+
+def _disk_size(path):
+    """Bytes really used on disk (state.bin is sparse: its room for growth is a hole)."""
+    try:
+        st = os.stat(path)
+        return min(st.st_size, st.st_blocks * 512)
+    except OSError:
+        return 0
 
 
 def doc_keys(name, files):
@@ -322,6 +335,7 @@ class Store:
         self.dir = data_dir
         os.makedirs(self.dir, exist_ok=True)
         self.lock = threading.RLock()
+        self._ckpt_lock = threading.Lock()
         self.stats = Stats(self.dir)
         self.counters = self.stats.counters              # same object: counters are persistent
         self.sources = self.stats.sources
@@ -355,7 +369,7 @@ class Store:
         self._load_state()
         self.queue_max = QUEUE_MAX
         self._analytics_cache = (0, None)
-        self._due_cache, self._due_at = [], 0.0
+        self._due_cache, self._due_at, self._due_next = [], 0.0, 0.0
         self._rebuild_queues()
 
         # ---- index of names / file names / extensions (on disk); missing documents are indexed in the background
@@ -443,7 +457,8 @@ class Store:
         v2 = os.path.join(self.dir, "torrents.json")
         if cols is not None:
             self.cols = cols
-            self.ext_counter = Counter(hdr.get("ext_counter") or {})
+            cols.spill_dir = self.dir
+            self.ext_counter = Counter(dict(Counter(hdr.get("ext_counter") or {}).most_common(EXT_COUNTER_MAX // 2)))
             self.names.truncate(hdr["names_size"])
             self.blocklist_seen = hdr.get("blocklist", "")
             n0 = cols.n
@@ -457,6 +472,7 @@ class Store:
             fresh = False
         elif self.meta.size > 8:                                                 # checkpoint lost: rebuild from the log
             self.cols = Columns()
+            self.cols.spill_dir = self.dir
             self.names.truncate(0)
             self.blocklist_seen = None
             for off, rec in self.meta.iterate():
@@ -469,6 +485,7 @@ class Store:
             fresh = True
         else:
             self.cols = Columns()
+            self.cols.spill_dir = self.dir
             self.names.truncate(0)
             self.blocklist_seen = None
             replay = []
@@ -505,8 +522,8 @@ class Store:
         self._blocklist_changed = bool(self.blocklist) and self.blocklist_seen != self.blocklist_sig
         log.info("store: %d torrents (%s, %d health events replayed) in %.1fs", self.live_count, how, n_ev, time.time() - t0)
         self.load_info = {"how": how, "events": n_ev, "seconds": round(time.time() - t0, 2)}
-        if fresh or replay:
-            self.checkpoint()
+        if fresh or replay or (self.cols.n and not self.cols.mapped):
+            self.checkpoint()                                  # (also maps the columns: see colstore.Columns)
 
     def _restore_from_history(self):
         """Without a checkpoint, the latest measurement of each torrent is taken from health.bin."""
@@ -578,6 +595,8 @@ class Store:
                 e = ext_of(x[0])
                 if e:
                     self.ext_counter[e] += 1
+        if len(self.ext_counter) > EXT_COUNTER_MAX:          # bounded: rare extensions (numbers, garbage) are forgotten
+            self.ext_counter = Counter(dict(self.ext_counter.most_common(EXT_COUNTER_MAX // 2)))
         self.n_ready = self.cols.n                            # every column of d is written: the indexer may read it
         return d
 
@@ -701,15 +720,22 @@ class Store:
         if ih in inq:
             return
         inq.add(ih)
-        q = self.queues[name]
-        q.append(ih)
-        while len(q) > self.queue_max:
+        self.queues[name].append(ih)
+        self._trim_queue(name, self.queue_max)
+
+    def _trim_queue(self, name, keep):
+        """Drops the oldest of a queue beyond `keep` (and forgets them unless they wait in another queue)."""
+        q, inq = self.queues[name], self._inq[name]
+        n = 0
+        while len(q) > keep:
             old = q.popleft()
             inq.discard(old)
             oh = self.hashes.get(old)
             if oh and oh.get("status") == "pending" and not any(old in s for s in self._inq.values()):
                 del self.hashes[old]
                 self.counters["stale_dropped"] += 1
+                n += 1
+        return n
 
     def _note_hash_peer(self, h, peer):
         """Stores (the last 4) IP:port that announced having this torrent."""
@@ -928,7 +954,11 @@ class Store:
     def save_torrent(self, ih, info: dict, seeders=0, peers=0, src="none") -> bool:
         """info: name,size,files[(path,size)],piece_length,created,comment,created_by,private,trackers"""
         ih = ih.lower()
-        files = [(p, int(s)) for p, s in info["files"]]
+        if info.get("file_count") is not None and info.get("category"):    # already summarized (crawler: huge torrents)
+            files = [(p, int(s)) for p, s in info["files"][:MAX_FILES_STORED]]
+            n_files, category, exts = int(info["file_count"]), info["category"], list(info.get("exts") or [])
+        else:
+            files, n_files, category, exts = summarize_files(info["files"], info["name"], MAX_FILES_STORED)
         with self.lock:
             if self.doc(ih) >= 0:
                 return False
@@ -944,16 +974,16 @@ class Store:
                 self._hlog_del(ih)
             self.counters["metadata_ok_" + h.get("qk", "other")] += 1      # success per queue (compare with probes_*)
             self._bandit_add(h.get("qk"), 1)
-            stored = files[:MAX_FILES_STORED]
+            stored = files
             raw = {
-                "ih": ih, "name": info["name"], "size": int(info["size"]), "file_count": len(files),
+                "ih": ih, "name": info["name"], "size": int(info["size"]), "file_count": n_files,
                 "files": [[p, s] for p, s in stored],
                 "piece_length": info.get("piece_length", 0), "created": info.get("created", 0),
                 "comment": (info.get("comment") or "")[:2000], "created_by": (info.get("created_by") or "")[:100],
                 "private": bool(info.get("private")), "trackers": (info.get("trackers") or [])[:20],
                 "seeders": 0, "peers": 0, "health_at": now, "health_src": "none",
                 "first_seen": h.get("first_seen", now), "last_seen": now, "indexed_at": now, "src": h.get("src", "?"),
-                "category": category_of(files, info["name"]), "exts": top_exts(files),
+                "category": category, "exts": exts,
             }
             off = self.meta.append({"t": "n", "r": raw})
             d = self._ingest({"t": "n", "r": raw}, off)
@@ -1085,20 +1115,32 @@ class Store:
         return out
 
     def iter_cold(self, docs):
-        """(doc, metadata record) for many documents: ONE sequential pass over meta.log when there are many."""
+        """(doc, metadata record) for many documents: ONE sequential pass over meta.log when there are many, in
+        chunks of SCAN_CHUNK documents held as numpy arrays (a pass over millions of torrents — hide rules, preview,
+        export — used to build a Python list and dict of all of them: hundreds of MB)."""
         C = self.cols.c
-        docs = sorted(int(x) for x in docs)
+        docs = np.unique(np.asarray(docs, dtype=np.int64))
         if len(docs) < 3000:
-            for d in docs:
+            for d in docs.tolist():
                 yield d, self.meta.read(int(C["on"][d])).get("r") or {}
             return
-        want = {int(C["on"][d]): d for d in docs}
-        for off, rec in self.meta.iterate(start=min(want)):
-            d = want.pop(off, None)
-            if d is not None:
-                yield d, rec.get("r") or {}
-                if not want:
+        for s in range(0, len(docs), SCAN_CHUNK):
+            part = docs[s:s + SCAN_CHUNK]
+            offs = C["on"][part].astype(np.int64)
+            order = np.argsort(offs, kind="stable")
+            offs, part = offs[order], part[order]
+            i, m, last = 0, len(offs), int(offs[-1])
+            for off, rec in self.meta.iterate(start=int(offs[0])):
+                while i < m and offs[i] < off:
+                    i += 1
+                if i >= m:
                     break
+                if offs[i] == off:
+                    yield int(part[i]), rec.get("r") or {}
+                    i += 1
+                if off >= last:
+                    break
+            del part, offs, order
 
     # ================================================================== index
     def _index_upto(self, target, max_docs=None):
@@ -1529,17 +1571,34 @@ class Store:
 
     # ================================================================== refresh schedule
     def _due_refill(self, now):
-        live = self.cols.live()
-        if not len(live):
-            self._due_cache, self._due_at = [], now
-            return
-        due = self.due(live)
-        ok = np.flatnonzero(due <= now)
-        if len(ok) > 512:
-            ok = ok[np.argpartition(due[ok], 512)[:512]]
-        order = ok[np.argsort(-due[ok], kind="stable")]               # pop() takes the most overdue first
-        self._due_cache = live[order].tolist()
+        """The (at most 512) most overdue live documents, scanning the columns in chunks (bounded memory). When nothing
+        is due, the next scan waits until the earliest due time (between 5 s and 1 min) instead of every 5 s."""
+        n = self.cols.n
+        fl = self.cols.c["flags"]
+        best_d, best_t = np.zeros(0, np.int64), np.zeros(0, np.int64)
+        earliest = None
+        for s in range(0, n, SCAN_CHUNK):
+            docs = np.flatnonzero((fl[s:min(n, s + SCAN_CHUNK)] & F_DELETED) == 0)
+            if not len(docs):
+                continue
+            docs += s
+            due = self.due(docs)
+            ok = due <= now
+            if ok.any():
+                best_d = np.concatenate((best_d, docs[ok]))
+                best_t = np.concatenate((best_t, due[ok]))
+                if len(best_d) > 512:
+                    k = np.argpartition(best_t, 512)[:512]
+                    best_d, best_t = best_d[k], best_t[k]
+            if not ok.all():
+                m = int(due[~ok].min())
+                earliest = m if earliest is None else min(earliest, m)
+            del docs, due, ok
+        order = np.argsort(-best_t, kind="stable")                      # pop() takes the most overdue first
+        self._due_cache = best_d[order].tolist()
         self._due_at = now
+        wait = 5 if self._due_cache or earliest is None else min(max(earliest - now, 5), 60)
+        self._due_next = now + wait
 
     def next_refresh(self):
         """Torrent whose due time has passed (the most overdue first). Each state has its own frequency: alive 6 h,
@@ -1551,7 +1610,7 @@ class Store:
                     d = self._due_cache.pop()
                     if not self.cols.c["flags"][d] & F_DELETED and self.due(np.array([d]))[0] <= now:
                         return self.cols.ih_hex(d)
-                if now - self._due_at < 5:
+                if now < self._due_next:
                     return None
                 self._due_refill(now)
             return None
@@ -1559,7 +1618,7 @@ class Store:
     def refresh_due(self):
         with self.lock:
             now = time.time()
-            if not self._due_cache and now - self._due_at >= 5:
+            if not self._due_cache and now >= self._due_next:
                 self._due_refill(now)
             return bool(self._due_cache)
 
@@ -1630,32 +1689,58 @@ class Store:
             hid = self.hidden
             hidden_docs = self.hidden_docs()
         C = self.cols.c
-        live = self.cols.live(n)
-        ver = C["src"][live] == _SCRAPE
-        sd = C["seeders"][live]
-        states = np.bincount(self.states(live), minlength=len(STATES))
-        seed_b = np.bincount(np.searchsorted(_SEED_EDGES, sd[ver], side="left"), minlength=len(SEED_BUCKETS))
-        age = now - C["indexed_at"][live].astype(np.float64)
         age_edges = np.array([lim for _, lim in AGE_BUCKETS[:-1]], np.float64)
-        age_b = np.bincount(np.searchsorted(age_edges, age, side="right"), minlength=len(AGE_BUCKETS))
-        size = C["size"][live]
-        size_b = np.bincount(np.searchsorted(_SIZE_EDGES, size.astype(np.float64), side="right"), minlength=len(SIZE_BUCKETS))
-        cats = np.bincount(C["cat"][live], minlength=len(CATEGORY_LIST))
-        cat_bytes = np.bincount(C["cat"][live], weights=size.astype(np.float64), minlength=len(CATEGORY_LIST))
-        cand = live[ver]
-        if len(hidden_docs):
-            cand = np.setdiff1d(cand, hidden_docs, assume_unique=True)
-        top = cand[np.argsort(-C["seeders"][cand].astype(np.int64), kind="stable")[:8]] if len(cand) else []
+        n_live = n_files = n_ver = sum_size = sum_sd = sum_pe = no_seeds = 0
+        states = np.zeros(len(STATES), np.int64)
+        seed_b = np.zeros(len(SEED_BUCKETS), np.int64)
+        age_b = np.zeros(len(AGE_BUCKETS), np.int64)
+        size_b = np.zeros(len(SIZE_BUCKETS), np.int64)
+        cats = np.zeros(len(CATEGORY_LIST), np.int64)
+        cat_bytes = np.zeros(len(CATEGORY_LIST), np.float64)
+        top_d, top_s = np.zeros(0, np.int64), np.zeros(0, np.int64)
+        for s in range(0, n, SCAN_CHUNK):                     # by chunks: temporary memory does not grow with the catalogue
+            live = np.flatnonzero((C["flags"][s:min(n, s + SCAN_CHUNK)] & F_DELETED) == 0)
+            if not len(live):
+                continue
+            live += s
+            ver = C["src"][live] == _SCRAPE
+            sd = C["seeders"][live]
+            sdv = sd[ver]
+            n_live += len(live)
+            n_ver += int(ver.sum())
+            n_files += int(C["file_count"][live].sum())
+            sum_sd += int(sdv.sum())
+            sum_pe += int(C["peers"][live][ver].sum())
+            no_seeds += int((sdv == 0).sum())
+            states += np.bincount(self.states(live), minlength=len(STATES))
+            seed_b += np.bincount(np.searchsorted(_SEED_EDGES, sdv, side="left"), minlength=len(SEED_BUCKETS))
+            age = now - C["indexed_at"][live].astype(np.float64)
+            age_b += np.bincount(np.searchsorted(age_edges, age, side="right"), minlength=len(AGE_BUCKETS))
+            size = C["size"][live]
+            sum_size += int(size.sum())
+            size_b += np.bincount(np.searchsorted(_SIZE_EDGES, size.astype(np.float64), side="right"), minlength=len(SIZE_BUCKETS))
+            cat = C["cat"][live]
+            cats += np.bincount(cat, minlength=len(CATEGORY_LIST))[: len(CATEGORY_LIST)]
+            cat_bytes += np.bincount(cat, weights=size.astype(np.float64), minlength=len(CATEGORY_LIST))[: len(CATEGORY_LIST)]
+            cand = live[ver]
+            if len(hidden_docs) and len(cand):
+                cand = cand[~np.isin(cand, hidden_docs, assume_unique=True)]
+            if len(cand):
+                cs = C["seeders"][cand].astype(np.int64)
+                k = np.argsort(-cs, kind="stable")[:8]
+                top_d, top_s = np.concatenate((top_d, cand[k])), np.concatenate((top_s, cs[k]))
+            del live, ver, sd, sdv, age, size, cat, cand
+        top = top_d[np.argsort(-top_s, kind="stable")[:8]].tolist()
         c = self.counters
         data = {
-            "torrents": int(len(live)), "files": int(C["file_count"][live].sum()), "bytes_indexed": int(size.sum()),
-            "hashes_known": int(len(live)) + len(self.hashes),
+            "torrents": n_live, "files": n_files, "bytes_indexed": sum_size,
+            "hashes_known": n_live + len(self.hashes),
             "hashes_discovered": c.get("hashes_new", 0), "hashes_dropped": c.get("stale_dropped", 0),
             "hashes_pending": st_count.get("pending", 0) + st_count.get("probing", 0),
             "hashes_retry": st_count.get("retry", 0), "hashes_failed": st_count.get("failed", 0),
-            "seeders_sum": int(sd[ver].sum()), "peers_sum": int(C["peers"][live][ver].sum()),
-            "torrents_no_seeds": int((sd[ver] == 0).sum()),
-            "health_verified": int(ver.sum()), "health_unverified": int(len(live) - ver.sum()),
+            "seeders_sum": sum_sd, "peers_sum": sum_pe,
+            "torrents_no_seeds": no_seeds,
+            "health_verified": n_ver, "health_unverified": n_live - n_ver,
             "health_states": [{"name": k, "count": int(states[i])} for i, k in enumerate(STATES)],
             "seed_buckets": [{"name": label, "count": int(seed_b[i])} for i, (label, _) in enumerate(SEED_BUCKETS)],
             "top_seeded": [{"ih": self.cols.ih_hex(d), "name": self.name_of(d), "seeders": int(C["seeders"][d]),
@@ -1686,7 +1771,7 @@ class Store:
             except OSError:
                 return 0
         ix = self.index.stats() if hasattr(self, "index") else {"bytes": 0, "segments": 0}
-        return {"meta_log": size("meta.log"), "names": size("names.dat"), "state": size("state.bin"),
+        return {"meta_log": size("meta.log"), "names": size("names.dat"), "state": _disk_size(os.path.join(self.dir, "state.bin")),
                 "health": size("health.bin"), "wal": self.wal.size if self.wal else 0,
                 "index": ix["bytes"], "index_segments": ix["segments"]}
 
@@ -1697,28 +1782,63 @@ class Store:
         return self.stats.get_history(seconds)
 
     # ================================================================== maintenance / persistence
+    def _purge_failed(self, cap, now):
+        """Forgets failed hashes not seen for FAILED_TTL and the oldest beyond `cap`. Call with the lock held."""
+        def last(h):
+            return max(h.get("failed_at", 0), h.get("last_seen", 0))
+        failed = [(last(h), ih) for ih, h in self.hashes.items() if h.get("status") == "failed"]
+        drop = [ih for t, ih in failed if t < now - FAILED_TTL]
+        dset = set(drop)
+        keep = sorted(x for x in failed if x[1] not in dset)
+        if len(keep) > cap:
+            drop += [ih for _, ih in keep[: len(keep) - cap]]
+        del failed, dset, keep
+        for ih in drop:
+            del self.hashes[ih]
+            self._hlog_del(ih)
+        if drop:
+            self.counters["failed_purged"] += len(drop)
+            if len(drop) > 1000:
+                self.hashes = dict(self.hashes)          # a dict never shrinks by itself: rebuilt compact
+        return len(drop)
+
+    def release_memory(self, level):
+        """Memory guard (memguard.py): gives back what can be given back without losing data. level 1 (high) / 2
+        (critical). Returns a summary."""
+        res = {}
+        self._invalidate()                                   # search / analytics caches
+        with self.lock:
+            keep = max(self.queue_max // 4, 500) if level < 2 else 200
+            res["queued_dropped"] = sum(self._trim_queue(name, keep) for name in QUEUES)
+            res["failed_purged"] = self._purge_failed(FAILED_MAX // (2 if level < 2 else 8), time.time())
+            if res["queued_dropped"] > 1000:
+                self.hashes = dict(self.hashes)
+                self._inq = {k: set(v) for k, v in self._inq.items()}
+            while len(self.retry) > RETRY_MAX // (2 if level < 2 else 8):
+                _, old = self.retry.popleft()
+                oh = self.hashes.get(old)
+                if oh and oh.get("status") == "retry":
+                    oh["status"], oh["failed_at"] = "failed", int(time.time())
+                    self._hlog_set(old, oh)
+        if self.index.delta_n:
+            try:
+                res["index_flushed"] = self.index.flush()        # the in-RAM delta becomes a segment on disk
+            except Exception as e:
+                log.warning("index flush: %s", e)
+        p = self.peers
+        res.update(p.maintenance(max_entries=p.max_entries // (2 if level < 2 else 4)))
+        return res
+
     def maintenance(self):
         """Purges old failed hashes, checkpoints when due, trims the history. Returns a summary."""
         now = time.time()
         res = {"failed_purged": 0, "checkpoint": False}
         with self.lock:
-            def last(h):
-                return max(h.get("failed_at", 0), h.get("last_seen", 0))
-            failed = [(last(h), ih) for ih, h in self.hashes.items() if h.get("status") == "failed"]
-            drop = [ih for t, ih in failed if t < now - FAILED_TTL]
-            dset = set(drop)
-            keep = sorted(x for x in failed if x[1] not in dset)
-            if len(keep) > FAILED_MAX:
-                drop += [ih for _, ih in keep[: len(keep) - FAILED_MAX]]
-            for ih in drop:
-                del self.hashes[ih]
-                self._hlog_del(ih)
-            if drop:
-                self.counters["failed_purged"] += len(drop)
-            res["failed_purged"] = len(drop)
+            res["failed_purged"] = self._purge_failed(FAILED_MAX, now)
             persisted = sum(1 for h in self.hashes.values() if h.get("status") in _PERSISTED)
             compact_hashes = self._hlog_lines > 3 * persisted + 20_000
-            due = now - self._last_checkpoint >= CHECKPOINT_EVERY or self.wal.size >= CHECKPOINT_WAL_BYTES
+            due = (now - self._last_checkpoint >= CHECKPOINT_EVERY or self.wal.size >= CHECKPOINT_WAL_BYTES
+                   or self.cols.wants_checkpoint())
         if compact_hashes:
             self._hashes_snapshot(everything=False)
         if due:
@@ -1727,8 +1847,14 @@ class Store:
         res.update(self.peers.maintenance())
         return res
 
-    def checkpoint(self):
-        """Writes the columns (state.bin) and starts a new health WAL; the older WAL files are deleted."""
+    def checkpoint(self, remap=True):
+        """Writes the columns (state.bin) and starts a new health WAL; the older WAL files are deleted. remap: then the
+        columns become a private mapping of the new file (see colstore.Columns): the memory of every row changed since
+        the previous checkpoint goes back to the system."""
+        with self._ckpt_lock:
+            return self._checkpoint(remap)
+
+    def _checkpoint(self, remap):
         t0 = time.time()
         with self.lock:
             self.meta.sync()
@@ -1743,6 +1869,18 @@ class Store:
                      "saved_at": int(time.time())}
             cols, n = self.cols, self.cols.n
         size = cols.save(os.path.join(self.dir, "state.bin"), extra, n=n)
+        if remap:
+            try:
+                fresh, _ = Columns.load(os.path.join(self.dir, "state.bin"))
+            except (OSError, ValueError, KeyError) as e:
+                log.warning("checkpoint: could not map the new state.bin (%s): columns kept in memory", e)
+                fresh = None
+            if fresh is not None:
+                with self.lock:
+                    if self.cols is cols and fresh.adopt(cols):
+                        fresh.spill_dir = self.dir
+                        self.cols = fresh
+                        cols.release()
         self._save_hidden(n)
         for g, p in _WAL.files(self.dir):
             if g < extra["wal_gen"]:
@@ -1751,7 +1889,8 @@ class Store:
                 except OSError:
                     pass
         self._last_checkpoint = time.time()
-        log.info("checkpoint: %d torrents, %.1f MB in %.1fs", n, size / 1e6, time.time() - t0)
+        log.info("checkpoint: %d torrents, %.1f MB on disk in %.1fs%s", n, _disk_size(os.path.join(self.dir, "state.bin")) / 1e6,
+                 time.time() - t0, " (columns mapped)" if self.cols.mapped else "")
         return size
 
     def compact_journal(self):
@@ -1787,7 +1926,7 @@ class Store:
         self.index.close(flush=True)
         self._hashes_snapshot(everything=True)
         self._hlog.close()
-        self.checkpoint()
+        self.checkpoint(remap=False)
         self.wal.close()
         self.stats.close()
         self.meta.close()

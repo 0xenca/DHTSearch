@@ -13,7 +13,7 @@ Only what is seen FROM NOW ON is stored: there is no earlier history. It is a fe
 a live torrent is probed again every 6 h (or when "Probe peers now" is clicked in the panel).
 
 Persistence: data/peers.jsonl (append-only journal, compacts itself). Retention: --peer-ttl-days (30 by default).
-Memory cap: --peer-max entries (≈ 40 B each). NOTE: an IP address is personal data (GDPR).
+Memory cap: --peer-max entries (≈ 40 B each, 200,000 by default). NOTE: an IP address is personal data (GDPR).
 """
 import ipaddress
 import json
@@ -22,9 +22,9 @@ import socket
 import sys
 import threading
 import time
-from array import array
-
 import struct
+
+import numpy as np
 
 from jsonio import Journal, read_jsonl
 from memstat import drop_cache
@@ -61,11 +61,14 @@ class PeerStore:
     There is no IP -> torrents index any more: the admin searches by IP scan the packed entries (one pass, C-speed
     comparisons), which is slower but only the admin panel does it."""
 
-    def __init__(self, data_dir, enabled=True, ttl_days=30, max_entries=500_000, per_torrent=300, persist_dht=False):
+    def __init__(self, data_dir, enabled=True, ttl_days=30, max_entries=200_000, per_torrent=300, persist_dht=False,
+                 keep_dht=False):
         self.enabled = enabled
-        # peers known ONLY because the DHT returned their address (role unknown, never connected) are kept in memory but
-        # not written to disk unless persist_dht: they are most of the churn (hundreds per second) and the weakest evidence
+        # peers known ONLY because the DHT returned their address (role unknown, never connected): most of the churn
+        # (hundreds per second) and the weakest evidence. Not kept at all unless keep_dht (in memory) / persist_dht (also
+        # on disk); a peer that is also connected or announces keeps its "d" source bit as before.
         self.persist_dht = persist_dht
+        self.keep_dht = keep_dht or persist_dht
         self.ttl = ttl_days * 86400
         self.max_entries = max_entries
         self.per_torrent = per_torrent
@@ -133,6 +136,8 @@ class PeerStore:
             blob = self.by_ih.get(ih)
             off = _find(blob, ipb) if blob is not None else -1
             if off < 0:
+                if src == "d" and not self.keep_dht:
+                    return
                 if blob is not None and len(blob) >= self.per_torrent * REC:     # per-torrent cap: drop the oldest
                     oldest = min(range(0, len(blob), REC), key=lambda o: _E.unpack_from(blob, o + 16)[LAST])
                     self._dirty.discard((ih, _ip_str(bytes(blob[oldest: oldest + 16]))))
@@ -177,20 +182,25 @@ class PeerStore:
             self._dirty.clear()
         self.journal.append_many(out)                       # outside the peers lock (the journal has its own)
 
-    def maintenance(self):
-        """Expiry, global cap and journal compaction. Returns a summary."""
+    def maintenance(self, max_entries=None):
+        """Expiry, global cap and journal compaction. Returns a summary. max_entries: a lower cap for this pass (memory
+        guard)."""
         res = {"peers_expired": 0, "peers_capped": 0, "peers_compacted": False}
         if not self.enabled:
             return res
         cutoff = time.time() - self.ttl
+        cap = self.max_entries if max_entries is None else min(self.max_entries, max_entries)
         with self.lock:
             res["peers_expired"] = self._drop_where(lambda last: last < cutoff)
-            if self.n > self.max_entries:
-                lasts = array("I")
+            if self.n > cap:
+                lasts = np.empty(self.n, np.uint32)          # 4 B per entry, sorted in place (no Python ints)
+                i = 0
                 for blob in self.by_ih.values():
-                    lasts.extend(_E.unpack_from(blob, o + 16)[LAST] for o in range(0, len(blob), REC))
-                extra = self.n - self.max_entries
-                limit = sorted(lasts)[extra - 1]
+                    k = len(blob) // REC
+                    lasts[i:i + k] = np.frombuffer(blob, _LAST_DT, count=k)["last"]
+                    i += k
+                extra = self.n - cap
+                limit = int(np.partition(lasts[:i], extra - 1)[extra - 1])
                 del lasts
                 res["peers_capped"] = self._drop_where(lambda last: last <= limit, extra)
             need = self.journal.lines > 2 * max(self.n, 1) + 200_000
@@ -215,6 +225,8 @@ class PeerStore:
                     self.by_ih[ih] = keep
                 else:
                     del self.by_ih[ih]
+        if n > 10_000:
+            self.by_ih = dict(self.by_ih)               # a dict never shrinks by itself: rebuilt compact
         return n
 
     def forget(self, ihs):
@@ -372,6 +384,8 @@ class PeerStore:
 
 
 REC = 16 + _E.size                                 # 36 B per peer
+_LAST_DT = np.dtype([("ip", "V16"), ("port", "<u2"), ("role", "i1"), ("first", "<u4"), ("last", "<u4"), ("rest", "V7")])
+assert _LAST_DT.itemsize == REC
 _V4 = b"\x00" * 10 + b"\xff\xff"
 
 

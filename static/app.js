@@ -382,9 +382,11 @@ function memKpi(m) {
   if (!m || m.rss_mb == null) return kpi("Process memory", "—", "not available on this system");
   const mb = x => fmtBytes((x || 0) * 1048576);
   const cg = m.cgroup;
-  const sub = `program ${mb(m.rss_anon_mb)} · peak ${mb(m.peak_rss_mb)}` +
+  const g = m.guard;
+  const sub = (g ? `budget ${mb(g.budget_mb)}${g.level !== "normal" ? " · guard: " + g.level.toUpperCase() : ""} · ` : "") +
+    `RSS ${mb(m.rss_mb)} · peak ${mb(m.peak_rss_mb)}` +
     (cg && cg.total_mb != null ? ` · systemd/container shows ${mb(cg.total_mb)} (${mb(cg.page_cache_mb)} = file cache, freed when needed)` : "");
-  return kpi("Process memory (RSS)", mb(m.rss_mb), sub);
+  return kpi("Program memory", mb(m.rss_anon_mb != null ? m.rss_anon_mb : m.rss_mb), sub);
 }
 const st_of = (a, k) => ((a.health_states || []).find(x => x.name === k) || {}).count || 0;
 function renderKpis(st, hist) {

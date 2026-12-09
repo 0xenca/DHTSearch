@@ -2,10 +2,16 @@
    MINOR = feature or behaviour change · PATCH = fixes · MAJOR = incompatible data format.
 The web shows it in the header and in Analytics; /api/version and /api/stats return it."""
 
-__version__ = "4.3.0"
+__version__ = "4.4.0"
 
 # (version, date, summary) — newest first
 CHANGELOG = [
+    ("4.4.0", "2026-12-09", "Low memory for a year of uninterrupted running in a small container: the torrent columns are a "
+                            "private mapping of the checkpoint instead of a copy in RAM (program memory no longer grows with the "
+                            "catalogue), a memory guard keeps the program under a budget (--mem-budget; slows the crawler and "
+                            "releases memory at 75 % / 90 %), malloc gives memory back, chunked whole-catalogue passes, smaller "
+                            "index delta, queues and caps, packed history, libtorrent tuned for probing, DHT-only peers not kept, "
+                            "MemoryHigh/MemoryMax in the systemd unit. The checkpoint format changes (converted on the first start)."),
     ("4.3.0", "2026-10-04", "AI moderation speaks Ollama's native API (/api/generate, raw prompt, logprobs): real confidence "
                             "percentages with Ollama (0.12+) instead of 0/50/100 %, and no double prompt template. Auto-detected "
                             "(GET /api/version) or chosen in \"Server API\"."),

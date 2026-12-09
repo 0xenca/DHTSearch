@@ -17,7 +17,8 @@ import os
 import threading
 import time
 import zlib
-from collections import Counter, deque
+from array import array
+from collections import Counter
 
 from jsonio import atomic_write, load_json, read_jsonl
 
@@ -26,6 +27,85 @@ CUMULATIVE = ("torrents", "files", "hashes", "ok", "fail", "drop", "bq", "br", "
 # name, step (s), retention (s)
 TIERS = (("raw", 10, 24 * 3600), ("m5", 300, 30 * 86400), ("h1", 3600, 730 * 86400))
 _POW = [2.0 ** -i for i in range(80)]
+FIELDS = ("t",) + GAUGES + CUMULATIVE + ("rxb", "txb")
+_K = len(FIELDS)
+_NAN = float("nan")
+
+
+def _num(v):
+    return int(v) if v.is_integer() and abs(v) < 2 ** 53 else v
+
+
+class Tier:
+    """History points of one resolution, PACKED: one flat array of doubles (8 B per field, NaN = absent) instead of a
+    dict per point (~1.3 KB each: a 2-year hourly tier alone was ~25 MB). Behaves like the deque of dicts it replaces
+    (append / popleft / iteration / [i] give dicts)."""
+    __slots__ = ("a", "head")
+
+    def __init__(self, pts=()):
+        self.a = array("d")
+        self.head = 0
+        for p in pts:
+            self.append(p)
+
+    def append(self, p):
+        g = p.get
+        self.a.extend(_NAN if g(k) is None else float(g(k)) for k in FIELDS)
+
+    def extend(self, pts):
+        for p in pts:
+            self.append(p)
+
+    def __len__(self):
+        return len(self.a) // _K - self.head
+
+    def t(self, i):
+        """Timestamp of point i (without building the dict)."""
+        return self.a[(self.head + i) * _K]
+
+    def _get(self, i):
+        o = (self.head + i) * _K
+        return {k: _num(v) for k, v in zip(FIELDS, self.a[o:o + _K]) if v == v}
+
+    def __getitem__(self, i):
+        n = len(self)
+        if i < 0:
+            i += n
+        if not 0 <= i < n:
+            raise IndexError(i)
+        return self._get(i)
+
+    def __iter__(self):
+        for i in range(len(self)):
+            yield self._get(i)
+
+    def since(self, cutoff):
+        """Index of the first point with t >= cutoff (binary search: points are in time order)."""
+        lo, hi = 0, len(self)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if self.t(mid) < cutoff:
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
+
+    def popleft(self):
+        p = self[0]
+        self.head += 1
+        if self.head >= 4096 and self.head * 2 >= len(self.a) // _K:
+            del self.a[: self.head * _K]
+            self.head = 0
+        return p
+
+    def drop_before(self, cutoff):
+        k = self.since(cutoff)
+        if k:
+            del self.a[self.head * _K: (self.head + k) * _K]
+
+    def clear(self):
+        self.a = array("d")
+        self.head = 0
 
 
 class HLL:
@@ -180,9 +260,10 @@ class Stats:
             with open(self._paths["raw"], "w", encoding="utf-8") as f:
                 for pt in raw:
                     f.write(json.dumps(pt, separators=(",", ":")) + "\n")
-        self.tiers = {"raw": deque(raw)}
+        self.tiers = {"raw": Tier(raw)}
+        del raw
         for name, step, keep in TIERS[1:]:
-            self.tiers[name] = deque(self._load_tier(name, keep))
+            self.tiers[name] = Tier(self._load_tier(name, keep))
         self._agg = {name: _Agg(step) for name, step, _ in TIERS[1:]}
         self._files = {}
         self._raw_dirty = False
@@ -200,9 +281,10 @@ class Stats:
         if self.life.get("repaired"):
             return
         self.life["repaired"] = True
-        pts = list(self.tiers["raw"])
+        pts = self.tiers["raw"]
         up = rx = tx = 0.0
-        for a, b in zip(pts, pts[1:]):
+        for i in range(1, len(pts)):
+            a, b = pts[i - 1], pts[i]
             dt = b.get("t", 0) - a.get("t", 0)
             if 0 < dt <= 60:
                 up += dt
@@ -216,12 +298,11 @@ class Stats:
     # ------------------------------------------------------------- history
     def _load_tier(self, name, keep):
         cutoff = time.time() - keep
-        pts = [p for p in read_jsonl(self._paths[name]) if isinstance(p, dict) and p.get("t", 0) >= cutoff]
-        return pts
+        return (p for p in read_jsonl(self._paths[name]) if isinstance(p, dict) and p.get("t", 0) >= cutoff)
 
     def _backfill(self, name):
         agg = _Agg(dict((n, s) for n, s, _ in TIERS)[name])
-        for p in list(self.tiers["raw"]):
+        for p in self.tiers["raw"]:
             out = agg.add(p)
             if out:
                 self.tiers[name].append(out)
@@ -235,9 +316,7 @@ class Stats:
 
     def _trim_raw(self):
         cutoff = time.time() - TIERS[0][2]
-        raw = self.tiers["raw"]
-        while raw and raw[0].get("t", 0) < cutoff:
-            raw.popleft()
+        self.tiers["raw"].drop_before(cutoff)
 
     def record_point(self, p: dict):
         """Adds a 10 s point and aggregates it into the coarser resolutions."""
@@ -245,8 +324,8 @@ class Stats:
             self.tick()
             p = dict(p)
             raw = self.tiers["raw"]
-            if raw and p["t"] < raw[-1]["t"]:              # history is always monotonic even if the clock goes back
-                p["t"] = raw[-1]["t"]
+            if raw and p["t"] < raw.t(len(raw) - 1):         # history is always monotonic even if the clock goes back
+                p["t"] = _num(raw.t(len(raw) - 1))
             p["rxb"], p["txb"] = self.life["rx_bytes"], self.life["tx_bytes"]
             self.tiers["raw"].append(p)
             self._trim_raw()
@@ -256,9 +335,7 @@ class Stats:
                 if out:
                     self.tiers[name].append(out)
                     self._append_file(name, out)
-                    cutoff = time.time() - keep
-                    while self.tiers[name] and self.tiers[name][0].get("t", 0) < cutoff:
-                        self.tiers[name].popleft()
+                    self.tiers[name].drop_before(time.time() - keep)
 
     def tier_for(self, seconds):
         return "raw" if seconds <= 24 * 3600 else "m5" if seconds <= 30 * 86400 else "h1"
@@ -274,7 +351,8 @@ class Stats:
         pts, last = [], cutoff
         with self.lock:
             for tier in reversed(order[: order.index(name) + 1]):     # from coarsest to finest
-                add = [p for p in self.tiers[tier] if p.get("t", 0) >= cutoff and p["t"] > last]
+                tr = self.tiers[tier]
+                add = [tr[i] for i in range(tr.since(max(cutoff, last)), len(tr)) if tr.t(i) > last]
                 if add:
                     pts += add
                     last = add[-1]["t"] + steps[tier] / 2         # later points come from the finer tier
@@ -286,7 +364,7 @@ class Stats:
             out = {}
             for name, _, _ in TIERS:
                 d = self.tiers[name]
-                out[name] = {"points": len(d), "from": d[0]["t"] if d else None, "to": d[-1]["t"] if d else None}
+                out[name] = {"points": len(d), "from": _num(d.t(0)) if len(d) else None, "to": _num(d.t(len(d) - 1)) if len(d) else None}
             return out
 
     # ---------------------------------------------------------- lifetime totals

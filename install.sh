@@ -6,7 +6,7 @@
 #   sudo ./install.sh --uninstall  removes the service and the code; the data directory is KEPT
 #
 # Any setting can also be given as an environment variable (used as the default, or as the value with --yes):
-#   TS_DIR TS_DATA TS_USER TS_HOST TS_WEB_PORT TS_DHT_PORT TS_MAX_PROBES TS_ADMIN_PASSWORD TS_FIREWALL TS_BACKUP
+#   TS_DIR TS_DATA TS_USER TS_HOST TS_WEB_PORT TS_DHT_PORT TS_MAX_PROBES TS_MEM_BUDGET TS_ADMIN_PASSWORD TS_FIREWALL TS_BACKUP
 #   TS_AI (y/n: local AI moderation model) TS_AI_PORT TS_AI_THREADS TS_AI_LLAMA (llama.cpp .tar.gz file or URL)
 #
 # What it does: installs the system packages, creates a service user and a Python virtualenv with the dependencies,
@@ -191,6 +191,24 @@ if ask_yn "Install the local AI moderation model" "$AI_DEF"; then
   done
 fi
 
+echo
+MEM_TOTAL=$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 2048)
+# share of the machine / container RAM for the search service: less when the AI model lives in the same container
+if [ $INSTALL_AI = y ]; then PCT=22; else PCT=30; fi
+AUTO_BUDGET=$(( MEM_TOTAL * PCT / 100 )); [ $AUTO_BUDGET -lt 256 ] && AUTO_BUDGET=256; [ $AUTO_BUDGET -gt 1024 ] && AUTO_BUDGET=1024
+echo "  Memory budget: the program memory the search service may use. Above 75 % of it the crawler slows down and"
+echo "  memory is released; systemd also stops the service from ever taking the whole machine/container (${MEM_TOTAL} MB)."
+while :; do
+  DEF=${TS_MEM_BUDGET:-$(unit_arg mem-budget || true)}
+  ask MEM_BUDGET "Memory budget in MB" "${DEF:-$AUTO_BUDGET}"
+  [[ "$MEM_BUDGET" =~ ^[0-9]+$ ]] && [ "$MEM_BUDGET" -ge 128 ] && break
+  [ $YES -eq 1 ] && die "invalid TS_MEM_BUDGET: $MEM_BUDGET"
+  warn "a number of MB, at least 128"
+done
+MEM_HIGH=$(( MEM_BUDGET * 2 )); MEM_MAX=$(( MEM_BUDGET * 5 / 2 ))
+[ $MEM_MAX -gt $(( MEM_TOTAL * 85 / 100 )) ] && MEM_MAX=$(( MEM_TOTAL * 85 / 100 ))
+[ $MEM_HIGH -gt $(( MEM_MAX * 9 / 10 )) ] && MEM_HIGH=$(( MEM_MAX * 9 / 10 ))
+
 FW=none
 if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then FW=ufw
 elif command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then FW=firewalld; fi
@@ -213,6 +231,7 @@ echo
 say "Summary"
 echo "  version $VERSION -> $DIR  (data: $DATA, user: $SUSER)"
 echo "  web http://$HOST:$WEB_PORT   DHT UDP/TCP $DHT_PORT   $MAX_PROBES simultaneous downloads   firewall: $([ $OPEN_FW = y ] && echo "open in $FW" || echo unchanged)"
+echo "  memory: budget ${MEM_BUDGET} MB (systemd: reclaim above ${MEM_HIGH} MB, hard limit ${MEM_MAX} MB incl. file cache)"
 if [ $INSTALL_AI = y ]; then echo "  AI moderation model: llama.cpp + Qwen3Guard-Gen-0.6B on 127.0.0.1:$AI_PORT ($AI_THREADS thread(s); off until enabled in Admin)"; fi
 [ $YES -eq 1 ] || ask_yn "Install with these settings" y || { echo "Cancelled: nothing was changed."; exit 0; }
 
@@ -318,12 +337,20 @@ Type=simple
 User=$SUSER
 Group=$SUSER
 WorkingDirectory=$DIR
-ExecStart=$VENV/bin/python $DIR/app.py --host $HOST --port $WEB_PORT --dht-port $DHT_PORT --max-probes $MAX_PROBES --data-dir $DATA
+ExecStart=$VENV/bin/python $DIR/app.py --host $HOST --port $WEB_PORT --dht-port $DHT_PORT --max-probes $MAX_PROBES --mem-budget $MEM_BUDGET --data-dir $DATA
 # Admin password (not visible in ps or in this file)
 EnvironmentFile=-$ENVFILE
 Environment=PYTHONUNBUFFERED=1
-# Fewer glibc malloc arenas: without it RSS grows by hundreds of MB that the program does not use
+# glibc malloc: few arenas, and big blocks always mapped and returned at once (no fixed size / no heap growth that is
+# never given back). Without them RSS grows by hundreds of MB that the program does not use.
 Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_MMAP_THRESHOLD_=131072
+Environment=MALLOC_TRIM_THRESHOLD_=262144
+# Memory: the program keeps itself under --mem-budget (memory guard). Above MemoryHigh the kernel reclaims this service's
+# file cache first (it never stalls the rest of the container); MemoryMax is the last resort: the service is restarted
+# instead of the container running out of memory.
+MemoryHigh=${MEM_HIGH}M
+MemoryMax=${MEM_MAX}M
 Restart=on-failure
 RestartSec=5
 # On stop the service writes its checkpoint and the index delta; if it is killed anyway nothing is lost
