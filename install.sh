@@ -14,6 +14,9 @@
 # password outside the unit (/etc/torrent-search/env, mode 600), opens the firewall if one is active, runs the
 # libtorrent self-test, starts the service and prints the addresses where it answers.
 # Run it again to update: the current settings become the defaults and the data is kept (backup offered first).
+# Copied through Windows (CRLF line endings)? Fixed here and restarted. The trailing '#' keeps this line working
+# even with a CR at its end.
+if grep -q $'\r' "$0" 2>/dev/null; then echo "install.sh: converting Windows line endings (CRLF) to LF and restarting"; sed -i 's/\r$//' "$0" && exec bash "$0" "$@"; fi #
 set -euo pipefail
 
 SERVICE=torrent-search
