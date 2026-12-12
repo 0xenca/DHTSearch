@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 """Torrent search engine on top of the DHT + analytics. See README.md."""
+from memstat import process_memory, trim, tune_malloc
+tune_malloc()                                       # before anything allocates much or starts threads (see memstat.py)
+
 import argparse
 import atexit
 import logging
@@ -14,7 +17,6 @@ from flask import Flask, abort, jsonify, request, send_from_directory
 
 import admin
 from version import VERSION_DATE, __version__, info as version_info
-from memstat import process_memory
 from store import Store
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -80,7 +82,7 @@ def api_stats():
         "uptime": int(time.time() - STATE["started"]),
         "live": c.snapshot() if c else {},
         "analytics": STATE["store"].analytics(),
-        "memory": process_memory(),
+        "memory": dict(process_memory(), guard=STATE["guard"].info() if STATE.get("guard") else None),
     })
 
 
@@ -125,11 +127,7 @@ def _rss_mb():
 def trim_memory():
     """Returns free heap memory to the system (glibc does not do it by itself after peaks such as loading the journal
     or a compaction). Does not touch disk or data."""
-    try:
-        import ctypes
-        ctypes.CDLL("libc.so.6").malloc_trim(0)
-    except Exception:
-        pass
+    trim()
 
 
 def _flusher(store, stop):
@@ -165,7 +163,7 @@ def main():
     p.add_argument("--dht-announce", action="store_true", help="announce ourselves in the DHT when probing (old behaviour: causes hundreds of ghost incoming connections per second)")
     p.add_argument("--bep51-buffer", type=int, default=2000, help="stop requesting BEP 51 samples while at least N sampled hashes are waiting (0 = always request)")
     p.add_argument("--sample-qps", type=float, default=5, help="BEP 51 queries per second (discovery)")
-    p.add_argument("--queue-max", type=int, default=20000, help="max pending hashes per queue (4 queues); when full the oldest are dropped")
+    p.add_argument("--queue-max", type=int, default=5000, help="max pending hashes per queue (4 queues); when full the oldest are dropped")
     p.add_argument("--refresh-share", type=float, default=0.15, help="share of probes reserved for refreshing seeders/peers of what is already indexed")
     p.add_argument("--tracker", action="append", metavar="URL", help="tracker for the seeders/peers scrape (repeatable; replaces trackers.py and data/trackers.txt). More trackers = more reliable health verdict")
     p.add_argument("--no-trackers", action="store_true", help="do not contact trackers (DHT only)")
@@ -176,7 +174,14 @@ def main():
     p.add_argument("--peer-ttl-days", type=int, default=30, help="days a peer is kept without being seen again")
     p.add_argument("--persist-dht-peers", action="store_true",
                    help="also write to disk the peers only known from DHT replies (unknown role): hundreds per second of writes")
-    p.add_argument("--peer-max", type=int, default=500_000, help="max torrent-peer entries in memory (≈ 250 B each)")
+    p.add_argument("--peer-max", type=int, default=200_000, help="max torrent-peer entries in memory (≈ 40-100 B each)")
+    p.add_argument("--keep-dht-peers", action="store_true",
+                   help="also keep in memory the peers only known from DHT replies (unknown role, hundreds per second; "
+                        "by default they are not kept)")
+    p.add_argument("--mem-budget", type=int, default=int(os.environ.get("TS_MEM_BUDGET") or 0), metavar="MB",
+                   help="memory the program may use (MB); above 75 %% / 90 %% of it the memory guard slows the crawler and "
+                        "releases memory. 0 = auto: 30 %% of the container/service limit, 256-1024 MB. Also TS_MEM_BUDGET")
+    p.add_argument("--connections-limit", type=int, default=3000, help="libtorrent peer connections at once (each costs memory)")
     p.add_argument("--demo", action="store_true", help="synthetic data, no network and no libtorrent")
     p.add_argument("--selftest", action="store_true", help="checks the libtorrent API and exits")
     args = p.parse_args()
@@ -191,7 +196,7 @@ def main():
     data_dir = args.data_dir or os.path.join(ROOT, "data-demo" if args.demo else "data")
     t0 = time.time()
     store = Store(data_dir, {"enabled": not args.no_peers, "ttl_days": args.peer_ttl_days, "max_entries": args.peer_max,
-                             "persist_dht": args.persist_dht_peers})
+                             "persist_dht": args.persist_dht_peers, "keep_dht": args.keep_dht_peers})
     store.queue_max = args.queue_max
     STATE["store"] = store
     from aimod import AIModerator
@@ -218,9 +223,15 @@ def main():
                                   "probe_timeout": args.probe_timeout,
                                   "connection_speed": args.connection_speed, "nopeer_giveup": args.nopeer_giveup, "dht_announce": args.dht_announce, "bep51_buffer": args.bep51_buffer, "sample_qps": args.sample_qps,
                                   "refresh_share": args.refresh_share, "trackers": args.tracker or load_trackers_file(os.path.join(data_dir, "trackers.txt")),
-                                  "use_trackers": not args.no_trackers, "refresh": not args.no_refresh})
+                                  "use_trackers": not args.no_trackers, "refresh": not args.no_refresh,
+                                  "connections_limit": args.connections_limit})
     STATE["crawler"] = crawler
     crawler.start()
+    from memguard import MemGuard
+    guard = STATE["guard"] = MemGuard(store, lambda: STATE.get("crawler"), args.mem_budget)
+    guard.start()
+    logging.info("memory guard: budget %d MB%s (program now %s MB)", guard.budget, " (auto)" if guard.auto else "",
+                 process_memory().get("rss_anon_mb"))
     ai.start()                                     # does nothing until it is enabled in the admin panel
 
     stop = threading.Event()
@@ -228,6 +239,7 @@ def main():
 
     def shutdown():
         stop.set()
+        guard.stop()
         ai.stop()
         crawler.stop()
         time.sleep(0.5)

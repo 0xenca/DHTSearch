@@ -10,7 +10,7 @@ User=torrentsearch
 Group=torrentsearch
 WorkingDirectory=/opt/torrentcrawler
 # Adjust --host/--port/--dht-port as needed. 127.0.0.1 = local only (recommended behind a reverse proxy).
-ExecStart=/opt/torrentcrawler/venv/bin/python app.py --host 127.0.0.1 --port 8080 --dht-port 6881 --data-dir /opt/torrentcrawler/data
+ExecStart=/opt/torrentcrawler/venv/bin/python app.py --host 127.0.0.1 --port 8080 --dht-port 6881 --mem-budget 600 --data-dir /opt/torrentcrawler/data
 # Admin panel password (Ctrl+Alt+A). Better in a drop-in with 600 permissions:
 #   systemctl edit torrent-search  ->  [Service]  Environment=TS_ADMIN_PASSWORD=something-long
 # Environment=TS_ADMIN_PASSWORD=change-me
@@ -21,8 +21,15 @@ RestartSec=5
 TimeoutStopSec=120
 KillSignal=SIGTERM
 # Memory: fewer malloc arenas (many threads: Flask + libtorrent). Without this glibc creates up to 8×cores arenas
-# and RSS grows by hundreds of MB without the program holding more data.
+# and RSS grows by hundreds of MB without the program holding more data. Big blocks always mapped and returned at once.
 Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_MMAP_THRESHOLD_=131072
+Environment=MALLOC_TRIM_THRESHOLD_=262144
+# --mem-budget (above): the program keeps its own memory under it (memory guard). MemoryHigh: above it the kernel
+# reclaims this service's file cache first; MemoryMax: last resort, the service is restarted instead of the container
+# running out of memory. Example for a 2 GB container: budget 600, 1200M, 1500M.
+MemoryHigh=1200M
+MemoryMax=1500M
 # Many sockets/peers at once
 LimitNOFILE=65536
 

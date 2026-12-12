@@ -1,12 +1,13 @@
 """
 Inverted index on disk, built like a search engine (log-structured): token -> sorted document ids.
 
-  * New documents go to a small in-memory DELTA (bounded: ~1 M postings).
+  * New documents go to a small in-memory DELTA (bounded: 200 K postings, ~15 MB).
   * When the delta is full it is written as an immutable SEGMENT: a few files written ONCE, sequentially.
   * Segments are merged in the background by tiers (8 similar-sized segments -> 1): every posting is rewritten only
     ~log8(total / delta) times in its whole life, always sequentially. No random in-place updates (that is what made
     SQLite write ~2 MB per indexed torrent: SSD wear).
-  * Reads use mmap: a sparse "fence" of every 256th token is in RAM, so a lookup touches 1-2 pages per segment.
+  * Reads use mmap and a binary search over the token file itself: nothing per segment is kept in RAM (the pages a
+    lookup touches are reclaimable file cache).
 
 Keys are bytes: one field letter + the token (b"n" name, b"f" file names, b"e" extension), so every field shares the
 same machinery. Documents are added strictly in increasing id order, so concatenating the postings of the segments
@@ -15,7 +16,6 @@ same machinery. Documents are added strictly in increasing id order, so concaten
 data/index/: manifest.json (segments in order + "docs": every document below it is in a segment) and, per segment,
 <id>.blob (tokens), <id>.toff (u32 end offsets), <id>.poff (u32 end positions), <id>.post (u32 doc ids), <id>.json.
 """
-import bisect
 import heapq
 import json
 import logging
@@ -33,7 +33,7 @@ log = logging.getLogger("index")
 
 FENCE = 256
 MERGE_FACTOR = 8
-FLUSH_POSTINGS = 1_000_000
+FLUSH_POSTINGS = 200_000         # in-RAM delta: ~15 MB at most (1 M postings were ~75 MB, twice while being written)
 _EMPTY = np.zeros(0, np.uint32)
 _EXTS = ("blob", "toff", "poff", "post", "json")
 
@@ -53,7 +53,6 @@ class Segment:
         with open(base + ".json") as f:
             m = json.load(f)
         self.ntok, self.npost, self.lo, self.hi = m["ntok"], m["npost"], m["lo"], m["hi"]
-        self.fence = [x.encode("latin-1") for x in m["fence"]]
         self.paths = [base + "." + e for e in _EXTS]
         self._mm = []
 
@@ -80,13 +79,9 @@ class Segment:
         return self.blob[a: int(self.toff[i])]
 
     def _lower(self, key):
-        """First token index >= key."""
-        if not self.ntok:
-            return 0
-        k = bisect.bisect_right(self.fence, key) - 1
-        if k < 0:
-            return 0
-        lo, hi = k * FENCE, min((k + 1) * FENCE, self.ntok)
+        """First token index >= key: binary search over the mapped token file (nothing of it is kept in RAM; the pages
+        it touches are file cache, reclaimable)."""
+        lo, hi = 0, self.ntok
         while lo < hi:
             mid = (lo + hi) // 2
             if self.tok(mid) < key:
@@ -167,7 +162,7 @@ class _Writer:
             f.close()
             os.replace(self.base + "." + e + ".tmp", self.base + "." + e)
             drop_cache(self.base + "." + e)          # just written: do not keep it as page cache
-        meta = {"ntok": self.ntok, "npost": self.npost, "lo": lo, "hi": hi, "fence": self.fence}
+        meta = {"ntok": self.ntok, "npost": self.npost, "lo": lo, "hi": hi, "fence": self.fence}   # (fence: for 4.3 and older)
         with open(self.base + ".json.tmp", "w") as f:
             json.dump(meta, f)
             f.flush()

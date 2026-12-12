@@ -129,6 +129,26 @@ def top_exts(files, n=8):
     return [e for e, _ in by.most_common(n)]
 
 
+def summarize_files(files, name, keep):
+    """ONE pass over (path, size) pairs: the first `keep` as a list, how many there are, the dominant category and the
+    top extensions (the same as category_of / top_exts over all of them) without holding them all in memory (a torrent
+    can have hundreds of thousands of files)."""
+    kept, n = [], 0
+    by_cat, by_ext = Counter(), Counter()
+    for path, size in files:
+        if n < keep:
+            kept.append((path, int(size)))
+        n += 1
+        e = ext_of(path)
+        w = size or 1
+        by_cat[_EXT_TO_CAT.get(e, "Other")] += w
+        if e:
+            by_ext[e] += w
+    if not by_cat:
+        by_cat[_EXT_TO_CAT.get(ext_of(name), "Other")] += 1
+    return kept, n, by_cat.most_common(1)[0][0], [e for e, _ in by_ext.most_common(8)]
+
+
 def resolve_cat(value: str):
     v = norm(value.strip())
     if v in _CAT_ALIASES:

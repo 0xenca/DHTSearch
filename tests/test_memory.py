@@ -151,6 +151,7 @@ print("hidden list saved with the checkpoint and tied to its rules: OK")
 # ---------------------------------------------------------------- packed peers
 st = S.Store(d)
 ps = st.peers
+ps.keep_dht = True                                             # DHT-only peers kept in memory (--keep-dht-peers)
 ps.note(H(1), "203.0.113.5", 51413, 1, "qBittorrent", "c")
 ps.note(H(1), "2001:db8::7", 6881, 0, "Transmission", "c")
 ps.note(H(2), "2001:db8::7", 6881, -1, "", "d")

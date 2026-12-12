@@ -16,6 +16,7 @@ sudo ./install.sh            # asks each setting; Enter keeps the default shown 
 | Web port (TCP) | `8080` |
 | DHT port (UDP) | `6881` — forward it on the router / Proxmox host |
 | Simultaneous metadata downloads | `150` |
+| Memory budget (MB) | 30 % of the machine/container RAM (22 % with the AI model), 256–1024 |
 | Admin password | random (printed at the end, stored in `/etc/torrent-search/env`, root only) |
 | Open firewall (ufw / firewalld, if active) · back up existing data | yes · yes |
 
@@ -23,7 +24,7 @@ It installs the packages (Debian/Ubuntu/Proxmox LXC, Fedora/RHEL), a virtualenv 
 writes `/etc/systemd/system/torrent-search.service`, runs the libtorrent self-test, starts the service and prints the URLs.
 **Running it again updates** the code and keeps the data; the current settings become the defaults.
 Unattended: `sudo ./install.sh --yes` (defaults, or environment variables `TS_DIR TS_DATA TS_USER TS_HOST TS_WEB_PORT
-TS_DHT_PORT TS_MAX_PROBES TS_ADMIN_PASSWORD TS_FIREWALL TS_BACKUP`). `sudo ./install.sh --uninstall` removes the service
+TS_DHT_PORT TS_MAX_PROBES TS_MEM_BUDGET TS_ADMIN_PASSWORD TS_FIREWALL TS_BACKUP`). `sudo ./install.sh --uninstall` removes the service
 and the code but keeps the data.
 
 ## Getting started (manual / development)
@@ -36,8 +37,9 @@ python app.py --demo                   # synthetic data, no network and no libto
 ```
 
 Options: `--dht-port 6881` (open UDP on the router; TCP is optional), `--max-probes 150` (simultaneous metadata downloads: the bottleneck),
-`--probe-timeout 90`, `--sample-qps 5` (BEP 51 queries/s), `--queue-max 20000`, `--refresh-share 0.15` (share of probes reserved for
-refreshing seeders/peers of what is already indexed), `--no-trackers`, `--no-refresh`, `--host 0.0.0.0` (local only by default), `--data-dir PATH`.
+`--probe-timeout 90`, `--sample-qps 5` (BEP 51 queries/s), `--queue-max 5000`, `--refresh-share 0.15` (share of probes reserved for
+refreshing seeders/peers of what is already indexed), `--mem-budget MB` (see Memory), `--no-trackers`, `--no-refresh`,
+`--host 0.0.0.0` (local only by default), `--data-dir PATH`.
 `python app.py --help` lists them all.
 
 The running version is shown in the web header, in the analytics tab and at `/api/version` (with the changelog, see `version.py`).
@@ -189,7 +191,8 @@ they act as seeder", "Also include hidden torrents") tells you which other torre
 Limits worth knowing:
 - Each probe is a ~20 s snapshot of the swarm, not continuous monitoring; how many seeders are seen depends on how many accept the connection.
 - **An IP is not a person**: CGNAT, VPNs, seedboxes, trackers returning fake peers and DHT poisoning.
-- **An IP address is personal data (GDPR).** Retention `--peer-ttl-days 30`, memory cap `--peer-max 500000` (≈ 250 B each), `--no-peers` disables it.
+- **An IP address is personal data (GDPR).** Retention `--peer-ttl-days 30`, memory cap `--peer-max 200000` (≈ 40-100 B each), `--no-peers` disables it.
+- Peers only known from DHT replies (role unknown, hundreds per second) are not kept since 4.4 (memory); `--keep-dht-peers` keeps them.
 
 ## Torrent page (`/torrent/<infohash>`)
 
@@ -206,7 +209,8 @@ sampling with decay over ~4,000 probes): the best performer gets most probes, th
 improve. (An earlier version gave `peer` fixed priority assuming "whoever announces it has it"; in production it had a 2.9 % success rate
 and starved the rest: −23 % torrents/day.)
 
-`--queue-max` (20,000) caps EACH queue: up to 80,000 pending hashes in total. `hashes.json` is saved every 5 min with failed and retrying
+`--queue-max` (5,000) caps EACH queue: up to 20,000 pending hashes in total (LIFO: a hash that waited longer than ~25 min is
+practically never probed, it only took memory). `hashes.json` is saved every 5 min with failed and retrying
 hashes only (pending ones expire within minutes); a full save happens when the service stops.
 
 **BEP 51 on demand.** Sampling (`dht_sample_infohashes`) only asks for more hashes while the `other` queue holds fewer than 2,000
@@ -239,20 +243,54 @@ Knobs that DO increase the load — use them deliberately:
 In `/api/stats` → `live`: `incoming_connections` (if it stays at 0, the port is not open on the router), `connection_attempts` and
 `connect_timeouts`; in `counters`: `probe_nopeers`, `direct_connects`.
 
-## Memory and disk wear (4.x)
+## Memory (4.4): built to run for a year in a small container
 
-RAM holds only fixed-size columns per torrent (size, seeders, dates, category, flags, an extension bitmask, offsets):
-~100 B per torrent plus the infohash table (~16 B). Names, file lists, history, breakdowns and the search index live on
-disk and are read on demand (pread/mmap). The index keeps a bounded in-RAM delta (1 M postings) that is written as a
-segment when full. Nothing in RAM grows with the number of files or measurements.
+Program memory (what the process itself holds: `rss_anon_mb` in Analytics / `/api/stats` → `memory`) **does not grow
+with the catalogue**:
 
-Writes are sequential and written once: metadata appended to `meta.log`, index segments written once and merged by tiers,
-one 4 KiB page per health measurement, a daily checkpoint. The SQLite file index of 3.1 (≈ 2 MB written per indexed
-torrent) is gone.
+- **Columns mapped, not loaded.** The hot fields of every torrent (~100 B: size, seeders, dates, flags…) and the
+  infohash index (12 B) live in `state.bin` and the process works on a *private (copy-on-write) mapping* of it. Pages
+  that are only read are file cache: the kernel drops them whenever memory is needed and reads them again later. Only
+  the pages changed since the last checkpoint are program memory, and each checkpoint (daily, or earlier when needed)
+  gives them back. 4.3 kept all of it in RAM (plus up to 2× while growing): ~1 GB at 5 M torrents.
+- **Bounded work memory.** Whole-catalogue passes (refresh schedule, analytics every 10 s, checkpoint) go in chunks of
+  256 K rows; the refresh scan no longer runs every 5 s when nothing is due. Names, file lists, history, breakdowns
+  and the search index are on disk (pread/mmap); the index keeps no per-segment data in RAM and its in-RAM delta is
+  200 K postings (~15 MB, was 1 M ≈ 75 MB). History charts are packed (~170 B per point instead of ~1.3 KB).
+- **Smaller caps:** pending hashes 4 × 5,000 (was 4 × 20,000), failed 20,000, retries 5,000, saved DHT nodes 20,000,
+  BEP 51 nodes 30,000, peers 200,000, DHT-only peers not kept, at most 5,000 files of a torrent become Python objects
+  (a torrent with 400,000 files is summarized in one pass), extension statistics bounded.
+- **libtorrent** is told it only probes: 300 candidate peers per torrent (default 3,000 × 150 probes), 1 disk and 1
+  hashing thread, a smaller DHT store (`LT_MEMORY` in `crawler.py`; `--connections-limit 3000`).
+- **malloc that gives memory back:** big blocks are always mapped and returned at once (glibc raises that threshold by
+  itself after the first big free, then keeps the memory: RSS that only grows), 2 arenas, free memory trimmed every
+  minute. Set at startup (`memstat.tune_malloc`) and in the unit (`MALLOC_*` variables).
 
-Recommended in the unit: `Environment=MALLOC_ARENA_MAX=2` (already in `deploy/torrent-search.service`) and
-`TimeoutStopSec=120` (the checkpoint is written on shutdown). `rss_anon_mb` in Analytics / `/api/stats` → `memory` is
-what the program holds; the page cache of mmapped index files is reclaimable.
+**Memory guard** (`memguard.py`). Rather than "free memory when it is already full", it keeps the program under a
+**budget** — `--mem-budget MB` (`TS_MEM_BUDGET`; `install.sh` asks; default 30 % of the container/service limit,
+256–1024 MB) — and acts early, every 10 s:
+
+| Program memory | Level | What it does |
+|---|---|---|
+| < 75 % of the budget | normal | nothing (free heap trimmed every minute) |
+| ≥ 75 % | high | half the probes and connections, index delta written to disk, pending queues to ¼, peers to ½, caches dropped |
+| ≥ 90 % | critical | no new probes (running ones finish), ¼ of the connections, queues to 200, peers to ¼, a checkpoint |
+
+It steps down only below 65 % / 80 %. The level and the budget are shown in Analytics ("Program memory") and in
+`/api/stats` → `memory.guard`; transitions are logged (`memory high: program … MB of a … MB budget`).
+
+**systemd limits** (written by `install.sh`, see `deploy/torrent-search.service`): `MemoryHigh` = 2 × budget (above it
+the kernel reclaims this service's file cache first, so the rest of the container is never starved) and `MemoryMax` =
+2.5 × budget, at most 85 % of the container (last resort: the service is restarted, the container stays up). The
+container/systemd figure also counts reclaimable file cache: that is expected, compare `rss_anon_mb` with the budget.
+
+Upgrading from 4.3: nothing to do. The first start reads the old `state.bin` and writes it again in the new layout
+(sparse: room for new torrents costs no disk). Rolling back to 4.3 rebuilds the columns from `meta.log` on its first
+start (health figures come back from `health.bin`; AI scores are recomputed).
+
+**Disk wear.** Writes are sequential and written once: metadata appended to `meta.log`, index segments written once
+and merged by tiers, one 4 KiB page per health measurement, a daily checkpoint. The mapping is private: changes are
+never written back to `state.bin` by the kernel (that would rewrite pages all day), only by the checkpoint.
 
 ## Are the seeders real? Who reports what and how to verify it
 
@@ -366,13 +404,14 @@ python tests/test_packing.py           # compact in-memory representations
 python tests/test_verify.py            # verify.py verdicts
 python tests/test_migrate_es.py        # importing Spanish-format data, undo, --to-legacy
 python tests/test_memory.py            # cold data on disk, history split, compaction with concurrent writes, file index, packed peers
+python tests/test_lowmem.py            # mapped columns, checkpoint adoption, 4.3 checkpoints, memory guard, packed history
 N=20000 python tests/test_migration_perf.py   # migration from the old format and performance
 ```
 
 ## Limits and notes
 
 - It cannot index "all" torrents: the DHT is not enumerable; you see the part your queries reach, and it grows over the days.
-- The hot part of the catalogue lives in RAM (~1.5 KB per torrent, see Memory); the rest is read from disk. Reference: 70,000 torrents → 10 s startup.
+- The hot part of the catalogue is a mapped file (see Memory): program memory stays under `--mem-budget` whatever its size.
 - A DHT crawler indexes whatever circulates, **including copyrighted or illegal material**. You are responsible for how it is used: fill in
   `data/blocklist.txt` before exposing it, and do not publish it on the Internet without authentication and a reverse proxy (it runs
   Flask's development server).

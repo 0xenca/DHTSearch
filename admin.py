@@ -83,6 +83,9 @@ def login():
     ip = request.remote_addr or "?"
     now = time.time()
     with _FAILS_LOCK:
+        if len(_FAILS) > 5000:                              # one entry per IP that ever failed: forget the stale ones
+            for k in [k for k, v in _FAILS.items() if not v or v[-1] < now - FAIL_WINDOW]:
+                del _FAILS[k]
         dq = _FAILS.setdefault(ip, deque())
         while dq and dq[0] < now - FAIL_WINDOW:
             dq.popleft()

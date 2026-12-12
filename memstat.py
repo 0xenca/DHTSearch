@@ -8,9 +8,60 @@ Memory of the process, split the way it matters:
              by the kernel whenever something needs the memory, but it makes the figure look much bigger.
 Linux only; anything that cannot be read is left out.
 """
+import ctypes
 import os
 
 MB = 1 << 20
+_M_TRIM_THRESHOLD, _M_TOP_PAD, _M_MMAP_THRESHOLD, _M_ARENA_MAX = -1, -2, -3, -8
+_libc = None
+
+
+def _c():
+    global _libc
+    if _libc is None:
+        try:
+            _libc = ctypes.CDLL("libc.so.6")
+            _libc.mallopt.argtypes = (ctypes.c_int, ctypes.c_int)
+        except (OSError, AttributeError):
+            _libc = False
+    return _libc
+
+
+def tune_malloc(arenas=2, mmap_threshold=128 << 10, trim_threshold=256 << 10):
+    """glibc malloc settings for a long-running process that must give memory back (call as early as possible).
+
+    * mmap threshold FIXED at 128 KiB: every big block (numpy temporaries of a search, of the analytics, a list of
+      files…) gets its own mapping and is returned to the system the moment it is freed. By default glibc RAISES the
+      threshold every time such a block is freed (up to 32 MiB), after which those blocks come from the heap and the
+      memory stays with the process (fragmentation): RSS that only grows.
+    * trim threshold 256 KiB: the top of the heap is given back as soon as that much is free.
+    * 2 arenas: without a limit glibc creates up to 8 per core (Flask, libtorrent and the workers are many threads),
+      each keeping its own free memory. (Also MALLOC_ARENA_MAX=2 in the systemd unit, which applies even earlier.)
+    Returns True if applied (glibc only)."""
+    libc = _c()
+    if not libc:
+        return False
+    try:
+        ok = bool(libc.mallopt(_M_MMAP_THRESHOLD, int(mmap_threshold)))
+        ok &= bool(libc.mallopt(_M_TRIM_THRESHOLD, int(trim_threshold)))
+        ok &= bool(libc.mallopt(_M_TOP_PAD, 64 << 10))
+        if arenas:
+            ok &= bool(libc.mallopt(_M_ARENA_MAX, int(arenas)))
+        return ok
+    except (AttributeError, OSError):
+        return False
+
+
+def trim():
+    """Returns the free memory of every malloc arena to the system (malloc_trim). Cheap: a few ms."""
+    libc = _c()
+    if libc:
+        try:
+            libc.malloc_trim(0)
+            return True
+        except (AttributeError, OSError):
+            pass
+    return False
 
 
 def _kv(path):

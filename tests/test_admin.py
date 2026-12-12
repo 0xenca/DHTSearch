@@ -68,6 +68,9 @@ print("hide without deleting, front page, autocomplete, related, new torrents, p
 
 # ---------------------------------------------------------------- peers
 ps = st.peers
+ps.note(H(2), "203.0.113.7", 6881, -1, "", "d")
+assert ps.entry(H(2), "203.0.113.7") is None, "DHT-only peers are not kept by default (memory)"
+ps.keep_dht = True                                                      # --keep-dht-peers
 ps.note(H(2), "203.0.113.5", 51413, 1, "qBittorrent 4.6", "c")
 ps.note(H(2), "203.0.113.6", 6881, -1, "", "d")
 ps.note(H(2), "203.0.113.6", 6882, 0, "Transmission", "c")             # a real connection sets port and role
@@ -96,6 +99,7 @@ print("peers: role, ports, sources, aggregate, IP/CIDR search, cap: OK")
 # ---------------------------------------------------------------- persistence
 st.close()
 st2 = Store(d)
+st2.peers.keep_dht = True
 assert set(st2.hidden) == {H(2), H(5), H(7)}, st2.hidden
 assert R(st2.peers, H(2), "203.0.113.6")["port"] == 6882 and R(st2.peers, H(2), "203.0.113.6")["client"] == "Transmission" and st2.peers.n == ps.n
 print("persistence of rules, hidden torrents and peers: OK")
