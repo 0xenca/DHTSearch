@@ -21,7 +21,12 @@ assert sh("suggest_sizing 8 1536") == "600 300 4608"
 assert sh("suggest_sizing 16 4096") == "600 300 6000"
 assert sh("suggest_sizing 4 256") == "256 160 3000", "probes capped by a small memory budget"
 assert sh("suggest_sizing 4 128") == "150 160 3000", "…but never below 150"
-print("suggested sizing for 1/2/4/8/16 cores and several budgets: OK")
+# with worker processes the per-session caps (600 probes, 300 attempts/s, 6000 connections) multiply
+assert sh("suggest_sizing 8 1536 1") == "600 300 4608" and sh("suggest_sizing 8 1536 3") == "1000 320 4608"
+assert sh("suggest_sizing 16 4096 4") == "2000 640 12288" and sh("suggest_sizing 16 1024 4") == "1024 640 3072"
+for cores, mem, w in ((1, 512, 1), (2, 1024, 1), (4, 1024, 3), (4, 300, 2), (8, 1024, 6), (16, 4096, 8), (9, 2000, 8)):
+    assert sh(f"auto_workers {cores} {mem}") == str(min(max(min(cores - 1, 8), 1), max(mem // 150, 1))), (cores, mem)
+print("suggested sizing for 1/2/4/8/16 cores, several budgets and worker processes; auto workers: OK")
 
 # cores: nproc limited by the cgroup quota (v2 cpu.max, v1 cfs), never below 1
 n = int(subprocess.run(["nproc"], capture_output=True, text=True).stdout.strip() or 1)
@@ -59,10 +64,11 @@ def psh(lines, cmd):
     return r.stdout.strip()
 
 
-good = "TS_HOST=127.0.0.1\nTS_WEB_PORT=8081\nTS_DHT_PORT=6882\nTS_MAX_PROBES=300\nTS_CONNECTION_SPEED=90\n" \
+good = "TS_WORKERS=3\nTS_HOST=127.0.0.1\nTS_WEB_PORT=8081\nTS_DHT_PORT=6882\nTS_MAX_PROBES=300\nTS_CONNECTION_SPEED=90\n" \
        "TS_CONNECTIONS_LIMIT=4000\nTS_MEM_BUDGET=768\nTS_AI_PORT=8092\nTS_AI_THREADS=2\nTS_PANEL_PASSWORD=1"
 out = psh(good, 'echo "$P_HOST $P_WEB_PORT $P_DHT_PORT $P_MAX_PROBES $P_CONN_SPEED $P_CONN_LIMIT $P_MEM_BUDGET $P_AI_PORT $P_AI_THREADS $P_PASSWORD"')
 assert out == "127.0.0.1 8081 6882 300 90 4000 768 8092 2 1", out
+assert psh(good, 'echo "$P_WORKERS"') == "3" and psh("TS_WORKERS=17\nTS_WORKERS=x", 'echo "[$P_WORKERS]"') == "[]"
 assert "WEB_PORT=8081" in psh(good, 'echo "$P_LIST"') and "PANEL_PASSWORD" not in psh(good, 'echo "$P_LIST"')
 bad = "TS_HOST=$(touch /tmp/x)\nTS_WEB_PORT=70000\nTS_MAX_PROBES=0\nTS_MEM_BUDGET=0\nTS_CONNECTION_SPEED=9a\nTS_EVIL=1\n" \
       "TS_AI_THREADS=999\nTS_PANEL_PASSWORD=yes\nnot a line\nTS_DHT_PORT=6883\r"
@@ -77,7 +83,7 @@ assert psh("", "TS_MAX_PROBES= UNIT=200 SUG=150; " + expr) == "200"
 assert psh("", "TS_MAX_PROBES= UNIT= SUG=150; " + expr) == "150"
 for var in ("TS_HOST:-${P_HOST", "TS_WEB_PORT:-${P_WEB_PORT", "TS_DHT_PORT:-${P_DHT_PORT", "TS_MAX_PROBES:-${P_MAX_PROBES",
             "TS_CONNECTION_SPEED:-${P_CONN_SPEED", "TS_CONNECTIONS_LIMIT:-${P_CONN_LIMIT", "TS_MEM_BUDGET:-${P_MEM_BUDGET",
-            "TS_AI_PORT:-${P_AI_PORT", "TS_AI_THREADS:-${P_AI_THREADS"):
+            "TS_AI_PORT:-${P_AI_PORT", "TS_AI_THREADS:-${P_AI_THREADS", "TS_WORKERS:-${P_WORKERS"):
     assert "${" + var in src, var + " not used as a default in install.sh"
 
 # the real tools.py output feeds parse_panel
@@ -93,7 +99,7 @@ assert out == "320 8085 :: [] 1", (shell, out)
 # every installer variable has a panel setting
 envs = {s["env"] for s in SET.SPEC.values() if s["env"]}
 for env in ("TS_HOST", "TS_WEB_PORT", "TS_DHT_PORT", "TS_MAX_PROBES", "TS_CONNECTION_SPEED", "TS_CONNECTIONS_LIMIT",
-            "TS_MEM_BUDGET", "TS_AI_PORT", "TS_AI_THREADS"):
+            "TS_MEM_BUDGET", "TS_AI_PORT", "TS_AI_THREADS", "TS_WORKERS"):
     assert env in envs, env + " missing from settings.SPEC"
 print("admin panel settings in the installer (parse, validation, precedence, tools.py output): OK")
 print("ALL OK (install sizing)")

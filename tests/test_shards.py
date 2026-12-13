@@ -1,0 +1,160 @@
+"""Multi-core crawler (shards.py): real worker processes with a fake engine, the Store in this process.
+Run: python tests/test_shards.py"""
+import hashlib, os, signal, sys, tempfile, time
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, ".."))
+sys.path.insert(0, HERE)                          # fake_engine (the spawned workers get the same sys.path)
+
+
+def H(i):
+    return hashlib.sha1(f"t{i}".encode()).hexdigest()
+
+
+def wait(cond, secs=20, step=0.05):
+    end = time.time() + secs
+    while time.time() < end:
+        if cond():
+            return True
+        time.sleep(step)
+    return False
+
+
+def main():
+    import shards as S
+    from store import Store
+
+    # ------------------------------------------------------------ helpers
+    assert S.auto_workers(1) == 1 and S.auto_workers(2) == 1 and S.auto_workers(4) == 3 and S.auto_workers(16) == 8
+    assert S.auto_workers(8, 400) == 2, "~150 MB per worker from the memory budget"
+    assert S.resolve_workers(0, 4, 1024) == 3 and S.resolve_workers(5, 2) == 5 and S.resolve_workers(99, 2) == S.WORKERS_MAX
+    assert [S.split(10, 3, i) for i in range(3)] == [4, 3, 3] and sum(S.split(601, 4, i) for i in range(4)) == 601
+    c = S.worker_cfg({"port": 6881, "data_dir": "/d", "connection_speed": 90, "connections_limit": 3000, "sample_qps": 6.0,
+                      "max_probes": 10, "probe_timeout": 90}, 2, 3)
+    assert c["port"] == 6883 and c["state_file"] == "/d/dht_state-2.bin" and c["connection_speed"] == 30
+    assert S.worker_cfg({"port": 6881, "data_dir": "/d"}, 0, 3)["state_file"] == "/d/dht_state.bin", "worker 0 keeps the old file"
+    assert c["connections_limit"] == 1000 and c["sample_qps"] == 2.0 and c["max_probes"] == 3 and c["probe_timeout"] == 90
+    shard = [S.node_shard(f"10.0.{i // 250}.{i % 250}:6881", 4) for i in range(4000)]
+    assert all(700 < shard.count(k) < 1300 for k in range(4)), "BEP 51 nodes split evenly"
+    rs = S.RemoteStore("/d")
+    sent = [rs.add_hash("AB" * 20, "get_peers") for _ in range(5)]
+    assert sent == [True, True, False, False, False] and rs.counters["hash_events"] == 3, "1st and 2nd sighting travel"
+    assert rs.add_hash("ab" * 20, "announce", prio=True, peer=("1.2.3.4", 5)), "announces always travel"
+    assert [e[0] for e in rs.ev] == ["h", "h", "h"] and rs.ev[0][1] == "ab" * 20
+    assert "x" in rs.torrents and rs.next_pending() is None
+    rs.peers.note("ab" * 20, "1.2.3.4", 1, -1, "", "d")
+    assert rs.ev[-1][0] == "h", "DHT-only peers are not sent unless kept"
+    print("helpers: auto workers, splits, worker ports/state files, node sharding, remote store events: OK")
+
+    # ------------------------------------------------------------ the libtorrent crawler inside a worker (simulated alerts)
+    class _H:
+        def __init__(s, x): s.x = x
+        def __str__(s): return s.x
+    WC = S.WorkerCrawler
+    rs = S.RemoteStore(tempfile.mkdtemp())
+    wc = WC(rs, S.worker_cfg({"port": 6881, "data_dir": rs.dir}, 1, 2))
+    wc.worker_index, wc.worker_count = 1, 2
+    wc._on_alert(type("dht_announce_alert", (), {"info_hash": _H("cd" * 20), "ip": "8.8.4.4", "port": 51413})())
+    kinds = [e[0] for e in rs.ev]
+    assert kinds[0] == "h" and rs.ev[0][4] == ("8.8.4.4", 51413) and "p" in kinds and "P" in kinds, rs.ev
+    rs.ev.clear()
+    nodes = [("9.9.%d.%d" % (i // 200, i % 200), 6881) for i in range(400)]
+    wc._on_alert(type("dht_sample_infohashes_alert", (), {"samples": [_H("ef" * 20)], "nodes": [(None, n) for n in nodes],
+                                                          "endpoint": None, "interval": 60})())
+    mine = {n for n in nodes if S.node_shard(f"{n[0]}:{n[1]}", 2) == 1}
+    assert set(wc.known_nodes) == mine and 100 < len(mine) < 300, len(mine)
+    assert {e[1] for e in rs.ev if e[0] == "n"} == {f"{a}:{p}" for a, p in mine}, "only its share of the nodes"
+    assert rs.counters["bep51_replies"] == 1 and rs.counters["bep51_hashes"] == 1
+    lv = wc.snapshot()
+    assert lv["bep51_buffer"][0] == 0 and "active_probes" in lv
+    wc._fill_probes()
+    assert not wc.jobs, "the coordinator decides what to probe"
+    print("libtorrent crawler in a worker: announces, BEP 51 samples, sharded nodes, no own probe filling: OK")
+
+    # ------------------------------------------------------------ 3 real worker processes
+    S.RESTART_MIN = 0.5
+    d = tempfile.mkdtemp()
+    st = Store(d)
+    st.sched = "fixed"
+    for i in range(60):
+        st.add_hash(H(i), "bep51")
+    for i in range(3):
+        st.add_hash("ff" + H(100 + i)[2:], "bep51")           # these fail (no metadata)
+    cr = S.ShardedCrawler(st, {"engine": "fake_engine:FakeEngine", "max_probes": 12, "port": 7000, "job_s": 0.15,
+                                "connection_speed": 90, "refresh": True, "refresh_share": 0.25}, 3)
+    cr.start()
+    assert wait(lambda: all(w.alive for w in cr.workers) and all(w.live for w in cr.workers)), "workers report"
+    assert wait(lambda: all(H(i) in st.torrents for i in range(60)), 30), len(st.torrents)
+    # + the hash every worker sees 10 times and the one each worker discovers by itself: probed too
+    assert wait(lambda: st.counters.get("metadata_ok", 0) >= 64)
+    time.sleep(0.5)
+    assert st.counters["metadata_ok"] == 64 and len(st.torrents) == 64, (st.counters["metadata_ok"], len(st.torrents))
+    assert wait(lambda: all(st.hashes.get("ff" + H(100 + i)[2:], {}).get("status") != "pending" for i in range(3)))
+    ports = sorted(w.live["port"] for w in cr.workers)
+    assert ports == [7000, 7001, 7002], ports
+    started = lambda: [w.live.get("started", 0) for w in cr.workers]          # telemetry arrives every 2 s
+    assert wait(lambda: all(n > 0 for n in started()) and sum(started()) >= 67, 10), started()
+    started = started()
+    # discovery: the hash every worker saw 10 times arrived, promoted, counted 30 times
+    h = st.hashes.get("aa" * 20) or {}
+    assert "aa" * 20 in st.torrents or h.get("hits", 0) >= 2, h
+    own = [hashlib.sha1(f"own-{p}".encode()).hexdigest() for p in (7000, 7001, 7002)]
+    assert wait(lambda: all(x in st.hashes or x in st.torrents for x in own))
+    assert st.counters["hash_events"] >= 30 + 3
+    print("3 workers: every hash probed once, metadata and health in the Store, failures marked, discovery: OK", started)
+
+    # re-scans requested from the panel go out as forced refreshes
+    before = st.counters.get("health_checks", 0)
+    assert st.request_refresh([H(1), H(2), H(3)]) == 3
+    assert wait(lambda: st.counters.get("health_checks", 0) >= before + 3), (before, st.counters.get("health_checks"))
+    assert wait(lambda: all(st.get(H(i))["seeders"] == 4 for i in (1, 2, 3))), [st.get(H(i))["seeders"] for i in (1, 2, 3)]
+    print("forced re-scans through the workers: OK")
+
+    # settings: totals divided among the workers; memory level propagated
+    cr.apply_setting("connection_speed", 120)
+    cr.set_memory_pressure(1)
+    assert wait(lambda: all(w.live.get("cfg_connection_speed") == 40 and w.live.get("memory_level") == 1 for w in cr.workers))
+    cr.apply_setting("probe_timeout", 77)
+    assert wait(lambda: all(w.live.get("cfg_probe_timeout") == 77 for w in cr.workers))
+    assert cr.max_probes_now() == 6, "memory guard halves the probes handed out"
+    cr.set_memory_pressure(0)
+    print("live settings split per worker, memory pressure propagated: OK")
+
+    # telemetry: sums, tracker counters, history point
+    cr._record_point(time.time())
+    lv = cr.snapshot()
+    assert lv["rx_bps"] == 300 and lv["dht_nodes"] == 30 and lv["workers_alive"] == 3 and len(lv["workers"]) == 3, lv
+    assert lv["incoming_connections"] == 3 and lv["cpu"] >= 15 and lv["probe_timeout_now"] == 60
+    tr = cr.tracker_report()
+    assert tr and tr[0]["scrape_ok"] == 6 and tr[0]["scrape_fail"] == 3, tr
+    pt = st.get_history(600)[-1]
+    assert pt.get("workers") == 3 and "dispatch_ms" in pt, pt
+    print("telemetry aggregated (rx, DHT nodes, incoming, CPU, trackers), history point with workers: OK")
+
+    # a worker dies with probes in flight: they go back to the queue, it is restarted
+    for i in range(200, 230):
+        st.add_hash(H(i), "bep51")
+    cr.apply_setting("job_s", 3.0)
+    victim = cr.workers[1]
+    assert wait(lambda: len(victim.inflight) > 0, 10)
+    lost = [ih for ih, k in victim.inflight.items() if k == "fetch"]
+    pid = victim.proc.pid
+    os.kill(pid, signal.SIGKILL)
+    assert wait(lambda: victim.restarts == 1 and victim.alive and victim.proc.pid != pid, 20), (victim.restarts, victim.alive)
+    cr.apply_setting("job_s", 0.1)
+    assert wait(lambda: all(H(i) in st.torrents for i in range(200, 230)), 40), [H(i) in st.torrents for i in range(200, 230)]
+    assert all(ih in st.torrents for ih in lost) and st.counters["worker_restarts"] == 1
+    print(f"worker killed with {len(lost)} probes in flight: restarted, probes requeued and indexed: OK")
+
+    # clean stop: every worker saves its DHT state
+    t0 = time.time()
+    cr.stop()
+    assert time.time() - t0 < 30 and not any(w.proc.is_alive() for w in cr.workers)
+    for i in range(3):
+        assert os.path.exists(os.path.join(d, "dht_state.bin" if i == 0 else f"dht_state-{i}.bin")), i
+    st.close()
+    print("clean stop: DHT state of every worker saved: OK")
+    print("ALL OK (shards)")
+
+
+if __name__ == "__main__":
+    main()

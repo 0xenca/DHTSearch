@@ -922,6 +922,18 @@ class Store:
                         return ih
             return None
 
+    def requeue_probe(self, ih):
+        """A probe that was handed out but never finished (a worker process died or stopped): back to the front of the
+        queue, without counting it as a failed attempt."""
+        with self.lock:
+            h = self.hashes.get(ih)
+            if h is None or h.get("status") != "probing":
+                return False
+            h["status"] = "pending"
+            self._enqueue(ih, True, peer=bool(h.get("pe")))
+            self.counters["probes_requeued"] += 1
+            return True
+
     def mark_failed(self, ih):
         with self.lock:
             h = self.hashes.get(ih)

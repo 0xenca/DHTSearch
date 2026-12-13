@@ -30,15 +30,32 @@ def clamp(v, lo, hi):
     return max(lo, min(hi, v))
 
 
-def suggest_sizing(cores, budget_mb):
-    """= install.sh suggest_sizing: probes 125×cores (150-600, ≤ budget MB), attempts/s 40×cores (30-300),
-    connections 3×budget (3000-6000)."""
-    cores, budget_mb = max(int(cores), 1), int(budget_mb)
-    probes = clamp(125 * cores, 150, 600)
+def suggest_sizing(cores, budget_mb, workers=1):
+    """= install.sh suggest_sizing: probes 125×cores (150-600×workers, ≤ budget MB), attempts/s 40×cores (30-300×workers),
+    connections 3×budget (3000-6000×workers). One libtorrent session handles ~600 probes: the caps grow per worker."""
+    cores, budget_mb, w = max(int(cores), 1), int(budget_mb), max(int(workers or 1), 1)
+    probes = clamp(125 * cores, 150, 600 * w)
     if probes > budget_mb:
-        probes = clamp(budget_mb, 150, 600)
-    return {"max_probes": probes, "connection_speed": clamp(40 * cores, 30, 300),
-            "connections_limit": clamp(3 * budget_mb, 3000, 6000)}
+        probes = clamp(budget_mb, 150, 600 * w)
+    return {"max_probes": probes, "connection_speed": clamp(40 * cores, 30, 300 * w),
+            "connections_limit": clamp(3 * budget_mb, 3000, 6000 * w)}
+
+
+def auto_workers(cores, budget_mb=0):
+    """= shards.auto_workers / install.sh auto_workers: cores - 1 (1-8), ~150 MB each."""
+    n = clamp(int(cores) - 1, 1, 8)
+    if budget_mb:
+        n = max(1, min(n, int(budget_mb) // 150))
+    return n
+
+
+def workers_now(snap):
+    """Worker processes running (1 = the crawler in the main process)."""
+    lv = snap.get("live") or {}
+    if lv.get("workers_total"):
+        return int(lv["workers_total"])
+    s = int((snap.get("settings") or {}).get("workers") or 0)
+    return s if s > 0 else 1
 
 
 # ------------------------------------------------------------------ measurements from the history
@@ -112,7 +129,8 @@ def suggest(snap, m=None):
     s, lv, g = snap.get("settings") or {}, snap.get("live") or {}, snap.get("guard") or {}
     cores = snap.get("cores") or 1
     budget = g.get("budget_mb") or s.get("mem_budget") or 512
-    sz = suggest_sizing(cores, budget)
+    w_now = workers_now(snap)
+    sz = suggest_sizing(cores, budget, w_now)
     anon = g.get("anon_mb")
     mem_frac = anon / budget if anon and budget else 0.0
     level = g.get("level", "normal")
@@ -154,6 +172,19 @@ def suggest(snap, m=None):
     if int(s.get("nopeer_giveup") or 0) == 0:
         out.append(_sug("nopeer_giveup", 0, 30, "info", "Give up probes without peers",
                         "A probe with no candidate peer after 30 s almost never succeeds: frees the slot.", True))
+    # worker processes (restart needed: never applied by auto-tune)
+    w_auto = auto_workers(cores, budget)
+    wl = [w for w in (lv.get("workers") or []) if isinstance(w, dict) and w.get("alive")]
+    hot = [w for w in wl if (w.get("cpu") or 0) > 85 or (w.get("cpu_brake") or 1) < 1]
+    single_hot = not wl and ((cpu or 0) * cores > 85 or brake < 1)       # one process using a whole core
+    if w_now < w_auto and level == "normal" and (hot or single_hot) and int(s.get("workers") or 0) != 0:
+        out.append(_sug("workers", w_now, w_now + 1, "warn", "More worker processes",
+                        f"{'Worker ' + ', '.join(str(w['i']) for w in hot) if hot else 'The crawler'} uses a whole core and "
+                        f"{cores} core(s) are available (auto would use {w_auto}). Needs a restart and the DHT port range "
+                        "forwarded on the router.", False))
+    if w_now > 1 and level != "normal":
+        out.append(_sug("workers", w_now, w_now - 1, "warn", "Fewer worker processes",
+                        f"The memory guard is active and every worker needs ~150 MB: {w_now - 1} would leave more room.", False))
     lim = snap.get("mem_limit_mb")
     if (level != "normal" or (g.get("event_at") or 0) > (snap.get("now") or time.time()) - 86400) and lim:
         new = int(budget * 1.25)
@@ -170,9 +201,25 @@ def advice(snap, m):
     out, lv = [], snap.get("live") or {}
     if snap.get("default_password"):
         out.append(_sug(None, None, None, "bad", "Default admin password", "Anyone reaching the site can sign in: change it in Settings.", False))
-    if (snap.get("uptime") or 0) > 600 and "incoming_connections" in lv and not lv.get("incoming_connections"):
+    wl = [w for w in (lv.get("workers") or []) if isinstance(w, dict) and w.get("alive")]
+    if (snap.get("uptime") or 0) > 600 and wl:
+        closed = [w for w in wl if not w.get("incoming") and (w.get("uptime") or 0) > 600]
+        if closed:
+            out.append(_sug(None, None, None, "warn", "No incoming connections on " +
+                            ", ".join(f"port {w['port']}" for w in closed[:8]),
+                            "These workers' DHT ports do not seem reachable from the Internet: forward the whole range "
+                            "(UDP and TCP) on the router / host and open it in the firewall (install.sh does).", False))
+    elif (snap.get("uptime") or 0) > 600 and "incoming_connections" in lv and not lv.get("incoming_connections"):
         out.append(_sug(None, None, None, "warn", "No incoming connections",
                         "The DHT port does not seem to be reachable from the Internet: forward it on the router / host.", False))
+    dead = [w for w in (lv.get("workers") or []) if isinstance(w, dict) and not w.get("alive")]
+    if dead:
+        out.append(_sug(None, None, None, "bad", f"{len(dead)} worker process(es) down",
+                        "Restarting with a growing wait; last error: " + str(dead[0].get("error") or "unknown"), False))
+    if (lv.get("dispatch_ms") or 0) > 150:
+        out.append(_sug(None, None, None, "warn", "The data store is the bottleneck",
+                        f"Applying the workers' results takes {lv['dispatch_ms']:.0f} ms per round: more workers will not help; "
+                        "probes handed out are slowed down automatically.", False))
     bad = [t["url"] for t in (snap.get("trackers") or []) if t.get("configured") and
            (t.get("scrape_ok", 0) + t.get("scrape_fail", 0)) >= 50 and (t.get("scrape_rate") or 0) < 0.2]
     if bad:
@@ -232,11 +279,12 @@ def scaling(snap, m=None):
     budget = g.get("budget_mb") or s.get("mem_budget") or 512
     cur_cores = int(snap.get("cores") or 1)
     share = float(lv.get("refresh_share_now") or s.get("refresh_share") or 0.15)
-    rows = [{"label": "now", "cores": cur_cores, "max_probes": int(s.get("max_probes") or 0),
+    rows = [{"label": "now", "cores": cur_cores, "workers": workers_now(snap), "max_probes": int(s.get("max_probes") or 0),
              "connection_speed": int(s.get("connection_speed") or 0), "connections_limit": int(s.get("connections_limit") or 0)}]
     for c in sorted({cur_cores, *CORE_STEPS}):
+        w = auto_workers(c, budget)
         rows.append({"label": f"{c} core{'s' if c > 1 else ''}" + (" (this machine)" if c == cur_cores else ""),
-                     "cores": c, **suggest_sizing(c, budget)})
+                     "cores": c, "workers": w, **suggest_sizing(c, budget, w)})
     for r in rows:
         slots = r["max_probes"] * share
         r["rescan_slots"] = int(round(slots))

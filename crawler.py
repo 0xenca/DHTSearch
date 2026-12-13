@@ -321,7 +321,7 @@ class Crawler(threading.Thread):
         t_stats = t_pt = t_live = t_state = t_sum = 0.0
         while not self.stop_evt.is_set():
             try:
-                self.ses.wait_for_alert(500)
+                self.ses.wait_for_alert(int(self.cfg.get("alert_wait_ms", 500)))
                 t_work = time.monotonic()                      # work of this iteration (the wait above is idle time)
                 for a in self.ses.pop_alerts():
                     try:
@@ -332,6 +332,7 @@ class Crawler(threading.Thread):
                 self._fill_probes()
                 self._service_jobs(now)
                 self._sample_nodes()
+                self._tick(now)
                 if now - t_stats >= 2:
                     t_stats = now
                     self.ses.post_session_stats()
@@ -360,6 +361,9 @@ class Crawler(threading.Thread):
 
     def stop(self):
         self.stop_evt.set()
+
+    def _tick(self, now):
+        """Called once per loop iteration: a worker process (shards.py) talks to the main process here."""
 
     # -------------------------------------------------------------- alerts
     def _log_summary(self):
@@ -948,25 +952,8 @@ class Crawler(threading.Thread):
             lv["cpu"], lv["cpu_pct"] = cpu
         lv["cpu_cores"], lv["loop_ms"], lv["loop_ms_max"] = self.cpu.cores, loop_avg, loop_max
         lv["cpu_brake"], lv["max_probes_now"] = self.brake.factor, self.max_probes_now()
-        a = self.store.analytics()
-        self.store.record_point({
-            "t": int(now),
-            "rx_bps": round(lv.get("rx_bps", 0)), "tx_bps": round(lv.get("tx_bps", 0)),
-            "dht_nodes": lv.get("dht_nodes", lv.get("dht_nodes_metric", 0)),
-            "peers": lv.get("peers_connected", 0),
-            "connections": lv.get("peers_connected", 0) + lv.get("peers_half_open", 0),
-            "probes": len(self.jobs),
-            "torrents": a["torrents"], "files": a["files"],
-            "hashes": a["hashes_discovered"], "pending": a["hashes_pending"],
-            # cumulative counters: allow deriving rates (per min/h) and success rates on the web
-            "ok": a["counters"].get("metadata_ok", 0), "fail": a["counters"].get("probe_timeouts", 0),
-            "drop": a["counters"].get("stale_dropped", 0),
-            "bq": a["counters"].get("bep51_queries", 0), "br": a["counters"].get("bep51_replies", 0),
-            "verified": a["health_verified"],
-            "chk": a["counters"].get("health_checks", 0), "overdue": a["checks"]["coverage"]["overdue"],
-            "cpu": lv.get("cpu", 0), "cpu_cores": lv.get("cpu_cores", 0), "loop_ms": lv.get("loop_ms", 0),
-            "mem_mb": _mem_mb(), "rprobes": sum(1 for j in self.jobs.values() if j.kind == "refresh"),
-        })
+        self.store.record_point(history_point(self.store, lv, now, len(self.jobs),
+                                              sum(1 for j in self.jobs.values() if j.kind == "refresh")))
 
     def snapshot(self):
         lv = dict(self.live)
@@ -981,6 +968,30 @@ class Crawler(threading.Thread):
         lv["bep51_replies"] = self.store.counters.get("bep51_replies", 0)
         lv["error"] = self.error
         return lv
+
+
+def history_point(store, lv, now, probes, rprobes):
+    """The 10 s history point: store analytics + the crawler's live figures (one process or the sum of the workers)."""
+    a = store.analytics()
+    return {
+        "t": int(now),
+        "rx_bps": round(lv.get("rx_bps", 0)), "tx_bps": round(lv.get("tx_bps", 0)),
+        "dht_nodes": lv.get("dht_nodes", lv.get("dht_nodes_metric", 0)),
+        "peers": lv.get("peers_connected", 0),
+        "connections": lv.get("peers_connected", 0) + lv.get("peers_half_open", 0),
+        "probes": probes,
+        "torrents": a["torrents"], "files": a["files"],
+        "hashes": a["hashes_discovered"], "pending": a["hashes_pending"],
+        # cumulative counters: allow deriving rates (per min/h) and success rates on the web
+        "ok": a["counters"].get("metadata_ok", 0), "fail": a["counters"].get("probe_timeouts", 0),
+        "drop": a["counters"].get("stale_dropped", 0),
+        "bq": a["counters"].get("bep51_queries", 0), "br": a["counters"].get("bep51_replies", 0),
+        "verified": a["health_verified"],
+        "chk": a["counters"].get("health_checks", 0), "overdue": a["checks"]["coverage"]["overdue"],
+        "cpu": lv.get("cpu", 0), "cpu_cores": lv.get("cpu_cores", 0), "loop_ms": lv.get("loop_ms", 0),
+        "mem_mb": lv["mem_mb"] if lv.get("mem_mb") is not None else _mem_mb(), "rprobes": rprobes,
+        "workers": lv.get("workers_alive", 1), "dispatch_ms": lv.get("dispatch_ms", 0),
+    }
 
 
 def selftest():
@@ -1036,6 +1047,13 @@ def selftest():
         cr._on_alert(type("dht_stats_alert", (), {"routing_table": [{"num_nodes": 5}], "active_requests": []})())
         good = len(st.hashes) == 1 and cr.live.get("dht_nodes") == 5 and cr.live.get("rx_total") == 10
         print(f"  [{'OK' if good else '--'}] crawler alert handling (Python {sys.version.split()[0]})")
+        ok &= good
+        import shards                              # the same crawler inside a worker process (--workers > 1)
+        rs = shards.RemoteStore(st.dir)
+        wc = shards.WorkerCrawler(rs, shards.worker_cfg({"port": 6881, "data_dir": st.dir}, 0, 2))
+        wc._on_alert(type("dht_announce_alert", (), {"info_hash": _H("cd" * 20), "ip": "1.2.3.4", "port": 1})())
+        good = bool(rs.ev) and rs.ev[0][0] == "h"
+        print(f"  [{'OK' if good else '--'}] worker process crawler (multi-core mode)")
         ok &= good
     except Exception as e:
         print(f"  [--] crawler alert handling: {type(e).__name__}: {e}")

@@ -1,0 +1,790 @@
+"""
+Multi-core crawler: N worker processes, each with its own crawler engine (a libtorrent session = one network thread,
+its own DHT node on DHT_PORT + i) and the main process as the only writer of the Store.
+
+    main process: Store · web · scraper · memguard · advisor · Coordinator thread
+         │  multiprocessing Pipe (spawn), batches every FLUSH_S
+         ├── worker 0: engine · DHT node on dht_port     · probes assigned by the coordinator
+         └── worker i: engine · DHT node on dht_port + i · …
+
+Worker → main ("b" batches): ordered events applied with the Store's usual methods, counter deltas, the probes that
+ended, telemetry (every LIVE_S), tracker counters. Main → worker: probes to start ("jobs"), settings ("cfg"), memory
+level ("mem"), length of the BEP 51 queue ("q", backpressure), "stop".
+
+The engine runs unchanged inside the worker: it gets a store FACADE (RemoteStore) with the few Store methods it
+uses, which turns every write into an event. An engine is any class built as Engine(store, cfg) with run(), stop(),
+_start_job(ih, kind), jobs {ih: job with .kind}, live, tracker_stats, brake, apply_setting(), set_memory_pressure(),
+and that calls self._tick(now) once per loop iteration (crawler.Crawler does).
+"""
+import logging
+import math
+import multiprocessing as mp
+import os
+import threading
+import time
+import zlib
+from collections import Counter, OrderedDict, deque
+from multiprocessing.connection import wait as mp_wait
+
+log = logging.getLogger("shards")
+
+WORKERS_MAX = 16
+WORKERS_AUTO_MAX = 8
+MB_PER_WORKER = 150             # memory one worker process needs (interpreter + libtorrent session + its probes)
+FLUSH_S = 0.2                   # worker → main batches
+LIVE_S = 2.0                    # telemetry period
+FILL_S = 0.1                    # how often the coordinator hands out probes
+LRU_MAX = 200_000               # hashes a worker remembers having sent (repeats beyond the 2nd sighting are only counted)
+RESTART_MIN, RESTART_MAX = 5, 300
+STOP_WAIT = 60
+SPLIT_KEYS = ("connection_speed", "connections_limit", "sample_qps", "max_probes")   # totals divided among the workers
+ENGINES = {"libtorrent": "shards:WorkerCrawler"}
+
+
+# ------------------------------------------------------------------ sizing helpers (also used by advisor/app)
+def auto_workers(cores, budget_mb=0):
+    """Workers when the setting is 0 (auto): one per core but one (the Store and the web), 1-8, and enough memory."""
+    n = max(1, min(int(cores) - 1, WORKERS_AUTO_MAX))
+    if budget_mb:
+        n = max(1, min(n, int(budget_mb) // MB_PER_WORKER))
+    return n
+
+
+def resolve_workers(setting, cores, budget_mb=0):
+    s = int(setting or 0)
+    return auto_workers(cores, budget_mb) if s <= 0 else min(s, WORKERS_MAX)
+
+
+def split(total, n, i):
+    """Share i of n of an integer total (the first ones get the remainder)."""
+    total, n = int(total), max(int(n), 1)
+    return total // n + (1 if i < total % n else 0)
+
+
+def node_shard(addr, n):
+    return zlib.crc32(addr.encode()) % max(n, 1)
+
+
+def worker_cfg(cfg, i, n):
+    """The engine settings of worker i: own port, own DHT state, its share of the totals."""
+    c = dict(cfg)
+    c["port"] = int(cfg.get("port", 6881)) + i
+    # worker 0 keeps the single-process file: an upgrade starts with the routing table it already had
+    c["state_file"] = os.path.join(cfg["data_dir"], "dht_state.bin" if i == 0 else f"dht_state-{i}.bin")
+    for k in SPLIT_KEYS:
+        if cfg.get(k) is not None:
+            v = cfg[k]
+            c[k] = max(split(v, n, i), 1) if isinstance(v, int) else round(float(v) / n, 3)
+    c["alert_wait_ms"] = 100
+    return c
+
+
+# ------------------------------------------------------------------ worker side
+class _LRU:
+    def __init__(self, cap):
+        self.cap, self.d = cap, OrderedDict()
+
+    def hit(self, key):
+        """Times key was seen (1 = first time)."""
+        n = self.d.pop(key, 0) + 1
+        self.d[key] = n
+        if len(self.d) > self.cap:
+            self.d.popitem(last=False)
+        return n
+
+
+class _Anything:
+    """`ih in store.torrents` inside a worker: unknown here, so the event is sent and the main process decides."""
+    def __contains__(self, _k):
+        return True
+
+    def __len__(self):
+        return 0
+
+
+class _QLen:
+    def __init__(self):
+        self.n = 0
+
+    def __len__(self):
+        return self.n
+
+
+class _RemotePeers:
+    def __init__(self, rs, enabled, keep_dht):
+        self.rs, self.enabled, self.keep_dht = rs, enabled, keep_dht
+        self.known = {}                          # ih -> [(ip, port)] handed over with a re-scan
+
+    def note(self, ih, ip, port=0, role=-1, client="", src="c", now=None):
+        if not self.enabled or (src == "d" and not self.keep_dht):
+            return
+        self.rs.ev.append(("P", ih, ip, int(port or 0), role, client, src))
+
+    def peers_of(self, ih, n=64):
+        now = int(time.time())
+        return [{"ip": ip, "port": port, "last": now, "src": "a", "role": -1} for ip, port in self.known.pop(ih, [])][:n]
+
+
+class _RemoteStats:
+    def __init__(self):
+        self.rx = self.tx = 0
+
+    def add_traffic(self, rx, tx):
+        self.rx += rx
+        self.tx += tx
+
+
+class RemoteStore:
+    """The Store as seen by an engine inside a worker: writes become events for the main process."""
+
+    def __init__(self, data_dir, seed_nodes=(), peers_enabled=True, keep_dht=False):
+        self.dir = data_dir
+        self.counters = Counter()                # deltas since the last batch (the engine also reads a few)
+        self.ev = []
+        self.nodes = list(seed_nodes)
+        self.queues = {"other": _QLen()}
+        self.torrents = _Anything()
+        self.hashes = {}
+        self.overdue_n = self.live_count = 0
+        self.peers = _RemotePeers(self, peers_enabled, keep_dht)
+        self.stats = _RemoteStats()
+        self.seen = _LRU(LRU_MAX)
+        self.hp = {}                             # ih -> peers that announced it (fetch probes)
+        self.sent_counters = Counter()           # running totals already sent (snapshot figures)
+
+    def add_hash(self, ih, src, prio=False, peer=None):
+        ih = ih.lower()
+        if peer is None and not prio and self.seen.hit(ih) > 2:     # 1st and 2nd sighting matter (2 = promoted)
+            self.counters["hash_events"] += 1
+            return False
+        self.ev.append(("h", ih, src, bool(prio), tuple(peer) if peer else None))
+        return True
+
+    def save_torrent(self, ih, info, seeders=0, peers=0, src="none"):
+        self.ev.append(("m", ih, info))
+        return True
+
+    def update_health(self, ih, seeders, peers, src="swarm", nrep=1, detail=None, at=None):
+        self.ev.append(("u", ih, int(seeders), int(peers), src, int(nrep), detail))
+
+    def mark_failed(self, ih):
+        self.ev.append(("f", ih))
+
+    def defer_refresh(self, ih):
+        self.ev.append(("d", ih))
+
+    def note_node(self, addr):
+        self.ev.append(("n", addr))
+
+    def note_peer(self, ip):
+        self.ev.append(("p", ip))
+
+    def hash_peers(self, ih):
+        return self.hp.pop(ih, [])
+
+    # the engine's own _fill_probes is replaced by the coordinator's assignments
+    def next_forced(self):
+        return None
+
+    def next_pending(self):
+        return None
+
+    def next_refresh(self):
+        return None
+
+    def refresh_due(self):
+        return False
+
+    def record_point(self, _pt):
+        pass
+
+
+class Link:
+    """Worker end of the pipe: called from the engine's loop (engine._tick)."""
+
+    def __init__(self, conn, index, store, engine):
+        self.conn, self.i, self.store, self.eng = conn, index, store, engine
+        self.queue = deque()                     # (ih, kind) to start
+        self.assigned = set()
+        self.t_flush = self.t_live = 0.0
+        self.stopping = False
+        self._ended = []
+
+    def tick(self, now):
+        eng, st = self.eng, self.store
+        try:
+            while self.conn.poll(0):
+                self._handle(self.conn.recv())
+        except (EOFError, OSError):
+            self.stopping = True                 # main process gone: stop
+            eng.stop()
+            return
+        while self.queue:
+            ih, kind = self.queue.popleft()
+            if ih not in eng.jobs:
+                eng._start_job(ih, kind)
+            if ih not in eng.jobs:               # could not start: the engine already reported failed/deferred
+                self.assigned.discard(ih)
+                self._ended.append(ih)
+        if now - self.t_flush >= FLUSH_S or self.stopping:
+            self.flush(now)
+
+    def _handle(self, msg):
+        k = msg[0]
+        eng = self.eng
+        if k == "jobs":
+            for ih, kind, peers in msg[1]:
+                self.assigned.add(ih)
+                if kind == "fetch":
+                    self.store.hp[ih] = [tuple(p) for p in peers]
+                else:
+                    self.store.peers.known[ih] = [tuple(p) for p in peers]
+                self.queue.append((ih, kind))
+        elif k == "cfg":
+            for key, v in msg[1].items():
+                eng.apply_setting(key, v)
+        elif k == "mem":
+            eng.set_memory_pressure(msg[1])
+        elif k == "q":
+            self.store.queues["other"].n = int(msg[1])
+        elif k == "stop":
+            self.stopping = True
+            eng.stop()
+
+    def flush(self, now, final=False):
+        st, eng = self.store, self.eng
+        ended = self._ended
+        self._ended = []
+        gone = [ih for ih in self.assigned if ih not in eng.jobs and ih not in {q[0] for q in self.queue}]
+        for ih in gone:
+            self.assigned.discard(ih)
+        ended.extend(gone)
+        aborted = []
+        if final:                                # stopping: whatever is still running did not finish
+            aborted = list(self.assigned) + [q[0] for q in self.queue if q[0] not in self.assigned]
+            self.assigned.clear()
+            self.queue.clear()
+        b = {"ev": st.ev, "cnt": dict(st.counters), "ended": ended, "aborted": aborted, "traffic": (st.stats.rx, st.stats.tx)}
+        st.sent_counters.update(st.counters)
+        st.ev, st.stats.rx, st.stats.tx = [], 0, 0
+        st.counters.clear()
+        if now - self.t_live >= LIVE_S or final:
+            self.t_live = now
+            lv = eng.snapshot()
+            lv["probes_by_kind"] = dict(Counter(getattr(j, "kind", "fetch") for j in eng.jobs.values()))
+            lv["mem_mb"] = _own_mem_mb()
+            lv["bep51_queries"] = st.sent_counters.get("bep51_queries", 0)
+            lv["bep51_replies"] = st.sent_counters.get("bep51_replies", 0)
+            b["live"] = lv
+            b["trk"] = {u: dict(s) for u, s in eng.tracker_stats.items()}
+        self.t_flush = now
+        try:
+            self.conn.send(("b", b))
+        except (OSError, ValueError, BrokenPipeError):
+            self.stopping = True
+            eng.stop()
+
+
+def _own_mem_mb():
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("RssAnon:"):
+                    return int(line.split()[1]) // 1024
+    except OSError:
+        pass
+    return None
+
+
+def _load(spec):
+    mod, _, name = spec.partition(":")
+    m = __import__(mod, fromlist=[name])
+    return getattr(m, name)
+
+
+def worker_main(index, conn, cfg):
+    """Entry point of a worker process (spawned)."""
+    logging.basicConfig(level=logging.INFO, format=f"%(asctime)s w{index} %(name)s %(levelname)s %(message)s")
+    try:
+        os.nice(1)                               # the Store and the web (main process) answer first
+    except OSError:
+        pass
+    store = RemoteStore(cfg["data_dir"], cfg.get("seed_nodes", ()), cfg.get("peers_enabled", True), cfg.get("keep_dht", False))
+    cls = _load(ENGINES.get(cfg.get("engine", "libtorrent"), cfg.get("engine", "")))
+    eng = cls(store, cfg)
+    link = Link(conn, index, store, eng)
+    eng._tick = link.tick
+    eng.worker_index, eng.worker_count = index, int(cfg.get("workers", 1))
+    try:
+        eng.run()
+    finally:
+        try:
+            link.flush(time.time(), final=True)
+            conn.send(("bye", {"error": getattr(eng, "error", None)}))
+        except Exception:
+            pass
+
+
+def _worker_crawler():
+    from crawler import Crawler
+
+    class WorkerCrawler(Crawler):
+        """The libtorrent crawler inside a worker: probes come from the coordinator, BEP 51 nodes are sharded."""
+        worker_index, worker_count = 0, 1
+
+        def _fill_probes(self):
+            pass                                 # Link.tick starts the assigned probes
+
+        def _add_node(self, ep):
+            from crawler import _ep_tuple
+            t = _ep_tuple(ep)
+            if t and self.worker_count > 1 and node_shard(f"{t[0]}:{t[1]}", self.worker_count) != self.worker_index:
+                return                           # another worker samples this node
+            super()._add_node(ep)
+
+        def _record_point(self, now):            # telemetry only: the main process records the history point
+            cpu = self.cpu.sample()
+            loop_avg, loop_max = self.brake.window()
+            self._update_timeout()
+            lv = self.live
+            if cpu is not None:
+                lv["cpu"], lv["cpu_pct"] = cpu
+            lv["cpu_cores"], lv["loop_ms"], lv["loop_ms_max"] = self.cpu.cores, loop_avg, loop_max
+            lv["cpu_brake"] = self.brake.factor
+    return WorkerCrawler
+
+
+def __getattr__(name):                           # shards.WorkerCrawler, imported lazily (libtorrent only in workers)
+    if name == "WorkerCrawler":
+        return _worker_crawler()
+    raise AttributeError(name)
+
+
+# ------------------------------------------------------------------ main process side
+class _Brake:
+    """Exposes .factor like sysload.LoopBrake (advisor/auto-tune read crawler.brake.factor)."""
+    def __init__(self, owner):
+        self.owner = owner
+
+    @property
+    def factor(self):
+        return self.owner.brake_factor()
+
+
+class Worker:
+    def __init__(self, i):
+        self.i = i
+        self.proc = self.conn = None
+        self.inflight = {}                       # ih -> kind (assigned, not ended)
+        self.live = {}
+        self.trk = {}
+        self.restarts = 0
+        self.next_start = 0.0
+        self.started_at = 0.0
+        self.error = None
+        self.alive = False
+
+
+class ShardedCrawler(threading.Thread):
+    """Same interface as crawler.Crawler for the rest of the app, backed by N worker processes."""
+
+    def __init__(self, store, cfg, n):
+        super().__init__(daemon=True, name="coordinator")
+        from crawler import DEFAULT_TRACKERS
+        from sysload import CpuMeter, LoopBrake
+        c = {"max_probes": 60, "refresh_share": 0.15, "refresh_share_max": 0.40, "refresh": True, "bep51_buffer": 2000,
+             "connection_speed": 30, "connections_limit": 3000, "sample_qps": 10, "probe_timeout": 90, "port": 6881,
+             "engine": "libtorrent"}
+        c.update(cfg or {})
+        c["trackers"] = list(c.get("trackers") or DEFAULT_TRACKERS)
+        c["data_dir"] = store.dir
+        self.cfg, self.store, self.n = c, store, max(int(n), 1)
+        self.workers = [Worker(i) for i in range(self.n)]
+        self.live = {}
+        self.tracker_stats = {}
+        self.stop_evt = threading.Event()
+        self.error = None
+        self.mem_level, self.mem_factor = 0, 1.0
+        self.cpu = CpuMeter()
+        self.dispatch = LoopBrake()              # the Store applying batches: too slow -> fewer probes handed out
+        self.brake = _Brake(self)
+        self._ctx = mp.get_context("spawn")
+        self.probe_timeout_now = int(c["probe_timeout"])
+        self._dispatch_ms = deque(maxlen=200)
+        self._stopped = threading.Event()
+
+    # ---------------------------------------------------------------- the interface Crawler offers
+    @property
+    def jobs(self):
+        out = {}
+        for w in self.workers:
+            out.update(w.inflight)
+        return out
+
+    def brake_factor(self):
+        fs = [float(w.live.get("cpu_brake", 1.0) or 1.0) for w in self.workers if w.alive]
+        return min([self.dispatch.factor] + fs)
+
+    def max_probes_now(self):
+        return int(self.cfg["max_probes"] * self.mem_factor * self.dispatch.factor)
+
+    def refresh_share_now(self):
+        from records import adaptive_share
+        base = float(self.cfg["refresh_share"])
+        top = max(float(self.cfg.get("refresh_share_max") or base), base)
+        return adaptive_share(base, top, getattr(self.store, "overdue_n", 0), getattr(self.store, "live_count", 0))
+
+    def set_memory_pressure(self, level):
+        level = max(0, min(int(level), 2))
+        if level == self.mem_level:
+            return
+        self.mem_level, self.mem_factor = level, (1.0, 0.5, 0.0)[level]
+        self.live["memory_level"] = level
+        self._broadcast(("mem", level))
+
+    def apply_setting(self, key, value):
+        self.cfg[key] = value
+        if key in ("refresh_share", "refresh_share_max"):
+            return                               # decided here (the coordinator hands out the re-scans)
+        for w in self.workers:
+            v = value
+            if key in SPLIT_KEYS:
+                v = max(split(value, self.n, w.i), 1) if isinstance(value, int) else round(float(value) / self.n, 3)
+            self._send(w, ("cfg", {key: v}))
+
+    def child_mem_mb(self):
+        return sum(int(w.live.get("mem_mb") or 0) for w in self.workers if w.alive)
+
+    def tracker_report(self):
+        out = []
+        for url, s in list(self.tracker_stats.items()):
+            n = s["scrape_ok"] + s["scrape_fail"]
+            out.append({"url": url, **s, "scrape_rate": round(s["scrape_ok"] / n, 3) if n else None,
+                        "configured": url in self.cfg["trackers"]})
+        out.sort(key=lambda x: (not x["configured"], -(x["scrape_ok"] + x["scrape_fail"])))
+        return out
+
+    def snapshot(self):
+        lv = dict(self.live)
+        jobs = self.jobs
+        lv["active_probes"] = len(jobs)
+        lv["refresh_probes"] = sum(1 for k in jobs.values() if k == "refresh")
+        q = self.store.queues.get("other") if hasattr(self.store, "queues") else None
+        lv["bep51_buffer"] = [len(q) if q is not None else 0, int(self.cfg.get("bep51_buffer") or 0)]
+        lv["bep51_queries"] = self.store.counters.get("bep51_queries", 0)
+        lv["bep51_replies"] = self.store.counters.get("bep51_replies", 0)
+        lv["workers"] = self.workers_report()
+        lv["error"] = self.error
+        return lv
+
+    def workers_report(self):
+        now = time.time()
+        out = []
+        for w in self.workers:
+            lv = w.live
+            out.append({"i": w.i, "port": int(self.cfg["port"]) + w.i, "engine": self.cfg.get("engine", "libtorrent"),
+                        "alive": w.alive, "restarts": w.restarts, "pid": w.proc.pid if w.proc else None,
+                        "uptime": int(now - w.started_at) if w.alive else 0,
+                        "dht_nodes": lv.get("dht_nodes", lv.get("dht_nodes_metric", 0)), "probes": len(w.inflight),
+                        "loop_ms": lv.get("loop_ms"), "cpu": lv.get("cpu"), "cpu_brake": lv.get("cpu_brake", 1.0),
+                        "rx_bps": lv.get("rx_bps", 0), "tx_bps": lv.get("tx_bps", 0), "mem_mb": lv.get("mem_mb"),
+                        "incoming": lv.get("incoming_connections", 0), "peers": lv.get("peers_connected", 0),
+                        "error": w.error or lv.get("error")})
+        return out
+
+    def stop(self):
+        """Blocks until the workers saved their DHT state (≤ STOP_WAIT s) and the last batches are applied."""
+        if self.stop_evt.is_set():
+            return
+        self.stop_evt.set()
+        self._broadcast(("stop",))
+        end = time.time() + STOP_WAIT
+        for w in self.workers:
+            if w.proc is not None:
+                w.proc.join(max(end - time.time(), 0.1))
+                if w.proc.is_alive():
+                    log.warning("worker %d did not stop in time: killed", w.i)
+                    w.proc.kill()
+        self._stopped.wait(5)
+
+    # ---------------------------------------------------------------- processes
+    def _spawn(self, w):
+        parent, child = self._ctx.Pipe(duplex=True)
+        cfg = worker_cfg(self.cfg, w.i, self.n)
+        cfg["workers"] = self.n
+        nodes = list(getattr(self.store, "nodes", ()))
+        cfg["seed_nodes"] = [a for a in nodes if node_shard(a, self.n) == w.i][:20000]
+        cfg["peers_enabled"] = bool(getattr(getattr(self.store, "peers", None), "enabled", True))
+        cfg["keep_dht"] = bool(getattr(getattr(self.store, "peers", None), "keep_dht", False))
+        p = self._ctx.Process(target=worker_main, args=(w.i, child, cfg), name=f"dhtsearch-w{w.i}", daemon=True)
+        p.start()
+        child.close()
+        w.proc, w.conn, w.alive, w.error = p, parent, True, None
+        w.started_at = time.time()
+        if self.mem_level:
+            self._send(w, ("mem", self.mem_level))
+        log.info("worker %d started (pid %d, DHT port %d)", w.i, p.pid, cfg["port"])
+
+    def _send(self, w, msg):
+        if w.conn is None or not w.alive:
+            return False
+        try:
+            w.conn.send(msg)
+            return True
+        except (OSError, ValueError, BrokenPipeError):
+            return False
+
+    def _broadcast(self, msg):
+        for w in self.workers:
+            self._send(w, msg)
+
+    def _lost(self, w, why):
+        """A worker died: its fetch probes go back to the front of the queue, re-scans fall due again."""
+        if not w.alive:
+            return
+        w.alive = False
+        w.error = why
+        code = w.proc.exitcode if w.proc is not None else None
+        try:
+            w.conn.close()
+        except Exception:
+            pass
+        n = 0
+        for ih, kind in list(w.inflight.items()):
+            if kind == "fetch" and self.store.requeue_probe(ih):
+                n += 1
+        w.inflight.clear()
+        if self.stop_evt.is_set():
+            return
+        w.restarts += 1
+        delay = min(RESTART_MIN * 2 ** min(w.restarts - 1, 6), RESTART_MAX)
+        w.next_start = time.time() + delay
+        self.store.counters["worker_restarts"] += 1
+        log.error("worker %d lost (%s, exit code %s): %d probes back to the queue, restarting in %d s", w.i, why, code, n, delay)
+
+    # ---------------------------------------------------------------- the coordinator loop
+    def run(self):
+        try:
+            for w in self.workers:
+                self._spawn(w)
+        except Exception as e:
+            self.error = f"could not start the worker processes: {e}"
+            log.exception(self.error)
+            return
+        t_fill = t_q = t_pt = 0.0
+        try:
+            while True:
+                stopping = self.stop_evt.is_set()
+                conns = {w.conn: w for w in self.workers if w.alive and w.conn is not None}
+                if stopping and not conns:
+                    break
+                ready = mp_wait(list(conns), timeout=FILL_S) if conns else (time.sleep(FILL_S) or [])
+                t0 = time.monotonic()
+                for c in ready:
+                    w = conns[c]
+                    try:
+                        while c.poll(0):
+                            self._apply(w, c.recv())
+                    except (EOFError, OSError):
+                        self._lost(w, "pipe closed")
+                if ready:
+                    ms = (time.monotonic() - t0) * 1000.0
+                    self._dispatch_ms.append(ms)
+                    self.dispatch.note(ms)
+                now = time.time()
+                for w in self.workers:
+                    if w.alive and w.proc is not None and not w.proc.is_alive():
+                        self._lost(w, "process exited")
+                    elif not w.alive and not stopping and w.next_start and now >= w.next_start:
+                        w.next_start = 0
+                        try:
+                            self._spawn(w)
+                        except Exception as e:
+                            log.error("worker %d could not be restarted: %s", w.i, e)
+                            w.next_start = now + RESTART_MAX
+                if stopping:
+                    continue
+                if now - t_fill >= FILL_S:
+                    t_fill = now
+                    self._fill()
+                if now - t_q >= LIVE_S:
+                    t_q = now
+                    q = self.store.queues.get("other") if hasattr(self.store, "queues") else None
+                    self._broadcast(("q", len(q) if q is not None else 0))
+                    self._aggregate()
+                if now - t_pt >= 10:
+                    t_pt = now
+                    self._record_point(now)
+        except Exception:
+            log.exception("error in the coordinator loop")
+        finally:
+            self._stopped.set()
+
+    def _apply(self, w, msg):
+        kind, b = msg
+        if kind == "bye":
+            if b.get("error"):
+                w.error = b["error"]
+            return
+        st = self.store
+        inflight = w.inflight
+        peers = getattr(st, "peers", None)
+        for e in b.get("ev", ()):
+            t = e[0]
+            try:
+                if t == "h":
+                    st.add_hash(e[1], e[2], prio=e[3], peer=e[4])
+                elif t == "m":
+                    st.save_torrent(e[1], e[2])
+                elif t == "u":
+                    st.update_health(e[1], e[2], e[3], e[4], e[5], detail=e[6])
+                elif t == "f":
+                    st.mark_failed(e[1])
+                elif t == "d":
+                    st.defer_refresh(e[1])
+                elif t == "n":
+                    st.note_node(e[1])
+                elif t == "p":
+                    st.note_peer(e[1])
+                elif t == "P" and peers is not None:
+                    ih, src = e[1], e[6]
+                    if src in ("a", "d") and ih not in inflight and ih not in st.torrents:
+                        continue                 # announced/DHT peers are only kept for what is indexed or probed
+                    peers.note(ih, e[2], e[3], e[4], e[5], src)
+            except Exception:
+                log.exception("applying %s from worker %d", t, w.i)
+        for k, v in (b.get("cnt") or {}).items():
+            st.counters[k] += v
+        rx, tx = b.get("traffic") or (0, 0)
+        if (rx or tx) and hasattr(st, "stats"):
+            st.stats.add_traffic(rx, tx)
+        for ih in b.get("ended", ()):
+            inflight.pop(ih, None)
+        for ih in b.get("aborted", ()):          # cut short (worker stopping or failing): fetches go back to the queue
+            if inflight.pop(ih, None) == "fetch":
+                st.requeue_probe(ih)
+        if b.get("live") is not None:
+            w.live = b["live"]
+        if b.get("trk") is not None:
+            w.trk = b["trk"]
+
+    def _fill(self):
+        """crawler.Crawler._fill_probes for all the workers: forced first, the adaptive re-scan quota, pending hashes."""
+        st = self.store
+        alive = [w for w in self.workers if w.alive]
+        if not alive:
+            return
+        maxp = self.max_probes_now()
+        share = self.refresh_share_now() if self.cfg.get("refresh", True) else 0.0
+        target = int(round(maxp * share))
+        self.live["refresh_share_now"], self.live["refresh_target"], self.live["max_probes_now"] = round(share, 3), target, maxp
+        caps = {}
+        for w in alive:
+            f = float(w.live.get("cpu_brake", 1.0) or 1.0)
+            caps[w.i] = int(math.floor(split(maxp, len(alive), alive.index(w)) * f))
+        busy = set()
+        for w in self.workers:
+            busy.update(w.inflight)
+        n_ref = sum(1 for w in self.workers for k in w.inflight.values() if k == "refresh")
+        out = {w.i: [] for w in alive}
+
+        def free(w):
+            return caps[w.i] - len(w.inflight)
+        from crawler import _is_global
+        while True:
+            w = max(alive, key=free)
+            if free(w) <= 0:
+                break
+            ih, kind = st.next_forced(), "refresh"
+            if ih is None:
+                ih, kind = None, "fetch"
+                if n_ref < target and st.refresh_due():
+                    ih, kind = st.next_refresh(), "refresh"
+                if ih is None:
+                    ih, kind = st.next_pending(), "fetch"
+                if ih is None and self.cfg.get("refresh", True):
+                    ih, kind = st.next_refresh(), "refresh"
+                if ih is None:
+                    break
+            if ih in busy:
+                if kind == "fetch":
+                    break
+                continue
+            if kind == "fetch":
+                peers = [p for p in st.hash_peers(ih) if _is_global(p[0])]
+            else:
+                peers = _known_peers(st, ih)
+                n_ref += 1
+            busy.add(ih)
+            w.inflight[ih] = kind
+            out[w.i].append((ih, kind, peers))
+        for w in alive:
+            if out[w.i] and not self._send(w, ("jobs", out[w.i])):
+                self._lost(w, "send failed")
+
+    def _aggregate(self):
+        """The live figures of the whole crawler: sums over the workers (+ this process' CPU)."""
+        lv = self.live
+        alive = [w for w in self.workers if w.alive]
+        sums = ("rx_bps", "tx_bps", "rx_total", "tx_total", "dht_rx_total", "dht_tx_total", "peers_connected", "peers_half_open",
+                "dht_torrents", "incoming_connections", "connection_attempts", "connect_timeouts", "dht_nodes", "dht_nodes_metric",
+                "dht_replacements", "dht_active_requests", "nodes_known_to_crawl")
+        for k in sums:
+            lv[k] = sum(w.live.get(k, 0) or 0 for w in alive)
+        own = self.cpu.sample()
+        cpu = (own[0] if own else 0.0) + sum(float(w.live.get("cpu") or 0) for w in alive)
+        lv["cpu"], lv["cpu_cores"] = round(cpu, 1), self.cpu.cores
+        lv["cpu_pct"] = round(min(cpu / max(self.cpu.cores, 0.1), 100.0), 1)
+        loops = [float(w.live.get("loop_ms") or 0) for w in alive]
+        lv["loop_ms"] = round(max(loops), 1) if loops else 0.0
+        lv["dispatch_ms"] = round(sum(self._dispatch_ms) / len(self._dispatch_ms), 1) if self._dispatch_ms else 0.0
+        lv["cpu_brake"] = self.brake_factor()
+        tos = [w.live.get("probe_timeout_now") for w in alive if w.live.get("probe_timeout_now")]
+        if tos:
+            self.probe_timeout_now = lv["probe_timeout_now"] = int(sum(tos) / len(tos))
+        lv["sampling"] = any(w.live.get("sampling") for w in alive)
+        lv["bep51_paused"] = any(w.live.get("bep51_paused") for w in alive)
+        lv["workers_alive"], lv["workers_total"] = len(alive), self.n
+        own_mem = _own_mem_mb()
+        lv["mem_mb"] = (own_mem or 0) + self.child_mem_mb() if own_mem is not None else None
+        errs = [f"worker {w.i}: {w.error or w.live.get('error')}" for w in self.workers if w.error or w.live.get("error")]
+        lv["workers_error"] = errs[0] if errs else None
+        trk = {}
+        for w in self.workers:
+            for url, s in w.trk.items():
+                t = trk.setdefault(url, {"scrape_ok": 0, "scrape_fail": 0, "announce_ok": 0, "announce_fail": 0,
+                                         "last_ok": 0, "last_fail": 0, "last_error": ""})
+                for k in ("scrape_ok", "scrape_fail", "announce_ok", "announce_fail"):
+                    t[k] += s.get(k, 0)
+                if s.get("last_ok", 0) > t["last_ok"]:
+                    t["last_ok"] = s["last_ok"]
+                if s.get("last_fail", 0) > t["last_fail"]:
+                    t["last_fail"], t["last_error"] = s["last_fail"], s.get("last_error", "")
+        self.tracker_stats.clear()
+        self.tracker_stats.update(trk)
+
+    def _record_point(self, now):
+        from crawler import history_point
+        self._aggregate()
+        jobs = self.jobs
+        try:
+            self.store.record_point(history_point(self.store, self.live, now, len(jobs),
+                                                  sum(1 for k in jobs.values() if k == "refresh")))
+        except Exception:
+            log.exception("history point")
+
+
+def _known_peers(store, ih, now=None):
+    """crawler.Crawler._known_peers for the coordinator: announcers / seeders seen in the last 24 h."""
+    from crawler import KNOWN_CONNECT_AGE, KNOWN_CONNECT_MAX, _is_global
+    ps = getattr(store, "peers", None)
+    if ps is None or not getattr(ps, "enabled", False):
+        return []
+    cut = (now or time.time()) - KNOWN_CONNECT_AGE
+    out = []
+    for r in ps.peers_of(ih, 64):
+        if r["last"] >= cut and r["port"] and ("a" in r["src"] or r["role"] == 1) and _is_global(r["ip"]):
+            out.append((r["ip"], r["port"]))
+            if len(out) >= KNOWN_CONNECT_MAX:
+                break
+    return out

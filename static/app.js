@@ -521,10 +521,11 @@ const DEFS = [
     get: a => [{ name: "Crawler connected", v: a.health_reached || 0 }, { name: "A tracker answered", v: a.health_verified }, { name: "No tracker answer", v: a.health_unverified }] },
   { sec: "Content", id: "ages", kind: "bars", title: "Age of indexed content", get: a => (a.age_buckets || []).map(x => ({ name: x.name, v: x.count })) },
   { sec: "Content", id: "top", kind: "top", title: "Most seeded torrents (seeders reached by connecting)", get: a => a.top_seeded || [] },
-  { sec: "System", id: "cpu", kind: "line", title: "CPU of the program (% of one core)", fmt: v => fmtDec(v) + " %",
+  { sec: "System", id: "workers", kind: "workers", title: "Crawler processes", wide: true, get: (a, st) => (st && st.live) || {} },
+  { sec: "System", id: "cpu", kind: "line", title: "CPU of the program, all its processes (% of one core)", fmt: v => fmtDec(v) + " %",
     series: [{ key: "cpu", name: "CPU", c: C.s1 }] },
-  { sec: "System", id: "loop", kind: "line", title: "Crawler loop work per iteration (ms)", fmt: v => fmtDec(v) + " ms",
-    series: [{ key: "loop_ms", name: "Loop", c: C.s3 }] },
+  { sec: "System", id: "loop", kind: "line", title: "Crawler loop work per iteration and store dispatch (ms)", fmt: v => fmtDec(v) + " ms",
+    series: [{ key: "loop_ms", name: "Loop (slowest worker)", c: C.s3 }, { key: "dispatch_ms", name: "Store dispatch", c: C.s2 }] },
   { sec: "System", id: "life", kind: "life", title: "All-time summary", get: a => a.life || {} },
 ];
 
@@ -587,7 +588,7 @@ function makeCard(def) {
     card.axBtn.onclick = () => { prefs.axis[def.id] = axisOf(def) === "fit" ? "zero" : "fit"; savePrefs(); card.paint(true); };
     tools.append(card.axBtn);
   }
-  if (!["top", "life", "coverage", "matrix"].includes(def.kind)) {
+  if (!["top", "life", "coverage", "matrix", "workers"].includes(def.kind)) {
     card.tbBtn = h("button", { type: "button", class: "tbl-btn" });
     card.tbBtn.onclick = () => { prefs.table[def.id] = !prefs.table[def.id]; savePrefs(); card.paint(true); };
     tools.append(card.tbBtn);
@@ -615,6 +616,7 @@ function makeCard(def) {
     } else if (def.kind === "life") node = lifeTable(def.get(st.analytics), st.analytics, st);
     else if (def.kind === "coverage") node = coverageBar(def.get(st.analytics), st.analytics, st.live || {});
     else if (def.kind === "matrix") node = scanMatrix(def.get(st.analytics));
+    else if (def.kind === "workers") node = workersTable(def.get(st.analytics, st));
     else node = topTable(def.get(st.analytics));
     if (card.tbBtn) card.tbBtn.textContent = asTable ? "Show chart" : "Show table";
     body.replaceChildren(node);                           // a single synchronous change: no gaps between frames
@@ -764,6 +766,32 @@ function barTable(rows, extraHead, fmt) {
   return h("table", { class: "data" }, h("thead", null, h("tr", null, h("th", null, "Name"), h("th", null, fmt ? "Value" : "Count"), ex ? h("th", null, extraHead || "Size") : null)),
     h("tbody", null, rows.map(r => h("tr", null, h("td", null, r.name), h("td", null, f(r.v)), ex ? h("td", null, r.extra || "") : null))));
 }
+/* ---------- crawler worker processes (4.8) ---------- */
+function workersTable(lv) {
+  const ws = lv.workers || [];
+  if (!ws.length) {
+    return h("div", { class: "muted small" }, "One process: the crawler runs inside the main program" +
+      (lv.dht_nodes != null ? ` (${fmtNum(lv.dht_nodes)} DHT nodes, ${fmtNum(lv.active_probes || 0)} probes, CPU ${fmtDec(lv.cpu || 0)} %).` : ".") +
+      " With more cores, set Worker processes in Admin → Settings (one libtorrent session and DHT port each).");
+  }
+  const kpi = h("p", { class: "muted small" }, `${lv.workers_alive}/${lv.workers_total} running · CPU ${fmtDec(lv.cpu || 0)} % of one core ` +
+    `(${fmtDec(lv.cpu_pct || 0)} % of ${fmtDec(lv.cpu_cores || 0)} cores) · store dispatch ${fmtDec(lv.dispatch_ms || 0)} ms per round` +
+    (lv.memory_level ? " · memory guard active" : ""));
+  const head = ["#", "DHT port", "State", "DHT nodes", "Probes", "CPU", "Loop", "↓ / ↑", "Incoming", "Memory"];
+  return h("div", null, kpi, h("div", { class: "tscroll" }, h("table", { class: "data wtbl" },
+    h("thead", null, h("tr", null, head.map(x => h("th", null, x)))),
+    h("tbody", null, ws.map(w => h("tr", { class: w.alive ? "" : "bad" },
+      h("td", null, String(w.i)), h("td", { class: "mono" }, String(w.port)),
+      h("td", { title: w.error || "" }, w.alive ? (w.restarts ? `up ${fmtDur(w.uptime)} · ${w.restarts} restart(s)` : `up ${fmtDur(w.uptime)}`)
+        : "down" + (w.error ? ": " + w.error : "")),
+      h("td", null, fmtNum(w.dht_nodes || 0)), h("td", null, fmtNum(w.probes || 0)),
+      h("td", { class: (w.cpu || 0) > 85 ? "warnv" : "" }, w.cpu != null ? fmtDec(w.cpu) + " %" : "—"),
+      h("td", { title: w.cpu_brake < 1 ? "CPU brake active" : "" }, w.loop_ms != null ? fmtDec(w.loop_ms) + " ms" + (w.cpu_brake < 1 ? " ⚠" : "") : "—"),
+      h("td", null, `${fmtRate(w.rx_bps || 0)} / ${fmtRate(w.tx_bps || 0)}`),
+      h("td", { class: w.incoming ? "" : "warnv", title: w.incoming ? "" : "No incoming connection: is this port forwarded?" }, fmtNum(w.incoming || 0)),
+      h("td", null, w.mem_mb != null ? fmtNum(w.mem_mb) + " MB" : "—")))))));
+}
+
 function topTable(rows) {
   if (!rows.length) return h("div", { class: "empty" }, "No seeder reached yet.");
   return h("table", { class: "data toptbl" }, h("thead", null, h("tr", null, h("th", null, "Torrent"), h("th", null, "Seeders ✓"), h("th", null, "Peers ✓"),

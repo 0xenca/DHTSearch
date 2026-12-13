@@ -2,6 +2,19 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 4.8.0 — 2026-12-13
+
+The crawler uses every core. It runs as several worker processes (`--workers`, `TS_WORKERS`, default 0 = cores − 1, at most 8 and one
+per ~150 MB of memory budget), each with its own libtorrent session and DHT node on its own port (DHT port + i: forward the whole range).
+The main process keeps the single data store and a coordinator that hands out the probes with the same rules as before and applies
+what the workers find, in batches. Known DHT nodes are split between workers; live settings, the memory guard level and BEP 51
+back-pressure reach every worker; their memory and CPU count in the budget and the charts. A worker that dies is restarted and its
+probes go back to the queue; each one saves its DHT routing table on stop (`dht_state-<i>.bin`, worker 0 keeps `dht_state.bin`).
+`install.sh` asks the number of workers, checks and opens the port range and sizes probes, attempts and connections per worker.
+Analytics → System: "Crawler processes" card, store dispatch time in the loop chart, new history gauges `workers`, `dispatch_ms`.
+Admin: workers in the scaling table, more/fewer workers suggestions, per-worker incoming-connection warnings. One process
+(`--workers 1`, and machines with 1–2 cores) works as in 4.7. No data conversion.
+
 ## 4.7.0 — 2026-12-13
 
 A compact admin panel that suggests and changes the configuration. Sub-tabs (Overview · Settings · Trackers · Hide rules · Hidden ·

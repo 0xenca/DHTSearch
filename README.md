@@ -14,11 +14,12 @@ sudo ./install.sh            # asks each setting; Enter keeps the default shown 
 | Service user | `torrentsearch` |
 | Listen on | `0.0.0.0` (every IPv4 interface); `::` = IPv4 + IPv6; `127.0.0.1` = behind a reverse proxy |
 | Web port (TCP) | `8080` |
-| DHT port (UDP) | `6881` — forward it on the router / Proxmox host |
+| DHT port (UDP) | `6881` — the first of a **range**, one port per worker process (6881…6881+W−1): forward the whole range on the router / Proxmox host |
 | Memory budget (MB) | 30 % of the machine/container RAM (22 % with the AI model), 256–1024 |
-| Simultaneous probes (`--max-probes`) | suggested 125 × cores, 150–600, at most the memory budget in MB |
-| Connection attempts per second (`--connection-speed`) | suggested 40 × cores, 30–300 |
-| Peer connections at once (`--connections-limit`) | suggested 3 × memory budget (MB), 3000–6000 |
+| Simultaneous probes (`--max-probes`) | suggested 125 × cores, 150 … 600 × workers, at most the memory budget in MB |
+| Connection attempts per second (`--connection-speed`) | suggested 40 × cores, 30 … 300 × workers |
+| Peer connections at once (`--connections-limit`) | suggested 3 × memory budget (MB), 3000 … 6000 × workers |
+| Worker processes (`--workers`) | `0` = auto: cores − 1 (1 with 1–2 cores, at most 8, ~150 MB of budget each) |
 | Admin password | random (printed at the end, stored in `/etc/torrent-search/env`, root only) |
 | Open firewall (ufw / firewalld, if active) · back up existing data | yes · yes |
 
@@ -26,7 +27,7 @@ It installs the packages (Debian/Ubuntu/Proxmox LXC, Fedora/RHEL), a virtualenv 
 writes `/etc/systemd/system/torrent-search.service`, runs the libtorrent self-test, starts the service and prints the URLs.
 **Running it again updates** the code and keeps the data; the current settings become the defaults.
 Unattended: `sudo ./install.sh --yes` (defaults, or environment variables `TS_DIR TS_DATA TS_USER TS_HOST TS_WEB_PORT
-TS_DHT_PORT TS_MAX_PROBES TS_CONNECTION_SPEED TS_CONNECTIONS_LIMIT TS_MEM_BUDGET TS_ADMIN_PASSWORD TS_FIREWALL TS_BACKUP`). `sudo ./install.sh --uninstall` removes the service
+TS_DHT_PORT TS_WORKERS TS_MAX_PROBES TS_CONNECTION_SPEED TS_CONNECTIONS_LIMIT TS_MEM_BUDGET TS_ADMIN_PASSWORD TS_FIREWALL TS_BACKUP`). `sudo ./install.sh --uninstall` removes the service
 and the code but keeps the data. **Cores** come from `nproc` limited by the cgroup CPU quota (Proxmox/Docker `cpu.max`); on an
 update the current values of the unit are kept and the summary says what is suggested for the cores now available (e.g. after
 going from 2 to 8 cores: `sudo env TS_MAX_PROBES=600 TS_CONNECTION_SPEED=300 ./install.sh --yes`). The service user (`TS_USER`, default `torrentsearch`) must be a lowercase name (letters, digits,
@@ -44,7 +45,7 @@ python app.py --demo                   # synthetic data, no network and no libto
 Options: `--dht-port 6881` (open UDP on the router; TCP is optional), `--max-probes 150` (simultaneous metadata downloads: the bottleneck),
 `--probe-timeout 90`, `--sample-qps 5` (BEP 51 queries/s), `--queue-max 5000`, `--refresh-share 0.15` (share of probes reserved for
 refreshing seeders/peers of what is already indexed), `--mem-budget MB` (see Memory), `--no-trackers`, `--no-refresh`,
-`--host 0.0.0.0` (local only by default), `--data-dir PATH`.
+`--host 0.0.0.0` (local only by default), `--data-dir PATH`, `--workers N` (crawler processes, 0 = auto; see Multi-core).
 `python app.py --help` lists them all.
 
 The running version number is shown in the web header, in the analytics tab and at `/api/version` (`{"version": "4.5.0"}`, nothing
@@ -138,6 +139,7 @@ Other directories: `--src DIR --dst DIR`.
 | `settings.json` | Settings changed in the admin panel (4.7); they win over the service options at start |
 | `admin_password.hash` | Admin password changed in the panel (PBKDF2 hash, 0600); wins over `TS_ADMIN_PASSWORD` |
 | `autotune.jsonl` | The last 200 auto-tune steps (what, from, to, why) |
+| `dht_state.bin`, `dht_state-<i>.bin` | DHT routing table of the crawler (worker 0, or the single process) and of worker *i* (4.8): a fast start after a restart |
 
 **Do not commit `data/` to a repository.**
 
@@ -223,8 +225,11 @@ remembered and only the visible one is loaded and refreshed. Long explanations a
   memory reaching the budget in < 30 days.
 - *Forecast*: health scans needed vs done per hour and the time to catch up (or how fast the backlog grows), torrents per day and
   the catalogue in 30 days, free disk and bytes per torrent, memory and its 24 h trend, CPU per core and crawler loop.
-- *Scaling*: probes, attempts/s, connections, re-scan slots and scan capacity per hour (slots × measured scans per slot and hour) for the
-  current settings and for 2, 4 and 8 cores (same formulas as `install.sh`), with the time each would take to catch up.
+- *Scaling*: worker processes, probes, attempts/s, connections, re-scan slots and scan capacity per hour (slots × measured scans per slot
+  and hour) for the current settings and for 2, 4 and 8 cores (same formulas as `install.sh`), with the time each would take to catch up.
+- *Workers (4.8)*: "More worker processes" when a worker (or the single process) uses a whole core and there are cores to spare, "Fewer
+  worker processes" when the memory guard is active (both need a restart, never automatic); warnings for a worker whose port gets no
+  incoming connections, workers that are down, and a data store that cannot keep up with the workers (dispatch > 150 ms per round).
 
 **Settings.** Every installer option (address, web and DHT ports, probes, connection attempts, connections, memory budget, AI server port
 and threads) plus the crawler knobs (metadata wait, give-up without peers, re-scan shares, batch scrape, BEP 51 rate and buffer, queue size)
@@ -499,12 +504,38 @@ torrents are used as above. TCP/uTP peers connecting to us during a probe alread
 libtorrent rejects a handshake for a torrent it does not have without saying which one. Announcing ourselves in every swarm to attract
 connections would pose as a peer with no data in other people's swarms (`--dht-announce`, off).
 
-**Scaling with cores.** Scanning is limited by the network, not the CPU: libtorrent runs its network in one thread and Python has the
-GIL, so what scales is the number of probe slots and connection attempts (cheap in CPU and RAM; the memory guard still caps them). The
-installer suggests values from the cores and the memory budget. CPU is measured (`live.cpu` = % of one core, `cpu_pct` = % of the
+**Scaling with cores.** libtorrent runs its network in one thread and Python has the GIL, so one crawler process never uses more than one
+core: since 4.8 the crawler runs as several **worker processes** (see Multi-core). The installer suggests values from the cores, the memory
+budget and the workers. CPU is measured (`live.cpu` = % of one core, `cpu_pct` = % of the
 cores available, `cpu_cores` from affinity and the cgroup quota, `loop_ms` = crawler loop work per iteration; history points `cpu`,
 `cpu_cores`, `loop_ms`; KPI and charts in Analytics → System). **CPU brake**: if the crawler loop works > 500 ms per iteration for a
 minute, probes drop by 25 % steps (down to 25 %), like the memory guard; < 200 ms for a minute brings them back (`live.cpu_brake`).
+
+## Multi-core: worker processes (4.8)
+
+```
+main process: data store (single writer) · web · batch scrape · memory guard · advisor · coordinator
+   ├── worker 0: libtorrent session · DHT node on DHT_PORT     · its share of the probes
+   ├── worker 1: libtorrent session · DHT node on DHT_PORT + 1 · …
+   └── …
+```
+- **One DHT node per worker**, each with its own node id, routing table and port: passive discovery (queries and announces that reach
+  each node) and BEP 51 sampling both scale; known nodes are split between workers by a hash of their address, so no node is asked twice.
+- **The data store stays single**, in the main process: workers send what they find (hashes, metadata, health, failures, nodes, peers,
+  counters, traffic) in batches every 0.2 s and the coordinator applies them with the same code as before. No data conversion; a hash a
+  worker has already reported twice is only counted.
+- **The coordinator hands out the probes** with the same rules as the single process (forced re-scans, adaptive re-scan share, pending,
+  re-scans), up to each worker's share of `--max-probes` × the memory guard × that worker's CPU brake; it slows down by itself when
+  applying the batches gets slow (`live.dispatch_ms`).
+- **Live settings** are split between workers (`connection_speed`, `connections_limit`, `sample_qps`, `max_probes`); the memory guard
+  level and BEP 51 back-pressure reach every worker. Memory and CPU of the workers are included in the budget, the KPIs and the charts.
+- **A worker that dies** is restarted (5 s, doubling up to 5 min) and its probes go back to the queue (`probes_requeued`, `worker_restarts`).
+  On stop every worker saves its DHT routing table (`dht_state-<i>.bin`; worker 0 keeps `dht_state.bin`).
+- `--workers 0` (default) = **cores − 1**, between 1 and 8, and no more than one per ~150 MB of memory budget; `--workers 1` = the single
+  process of ≤ 4.7. In the panel: Settings → Crawler → Worker processes (applied on restart).
+- **Ports**: worker *i* listens on `--dht-port` + *i* (UDP for the DHT, TCP for peers). `install.sh` checks the whole range is free,
+  opens it in ufw/firewalld and tells which range to forward. Analytics → System → **Crawler processes** shows each worker's port, state,
+  DHT nodes, probes, CPU, loop, traffic, incoming connections and memory; history gauges `workers`, `dispatch_ms`.
 
 ## Pending queue
 
@@ -546,6 +577,7 @@ python tests/test_sysload.py           # CPU meter, cgroup quota, loop brake
 python tests/test_install_sizing.py    # installer sizing by cores / memory, panel settings precedence (bash)
 python tests/test_settings.py          # 4.7 panel settings: validation, live apply, admin API, password, tools.py settings
 python tests/test_advisor.py           # suggestions, forecast, scaling, auto-tune, sizing parity with install.sh
+python tests/test_shards.py            # 4.8 worker processes (3 real processes, fake engine): dispatch, kill/restart, telemetry, stop
 N=20000 python tests/test_migration_perf.py   # migration from the old format and performance
 ```
 

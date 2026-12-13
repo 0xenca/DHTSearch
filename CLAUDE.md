@@ -45,6 +45,7 @@ CI (`.github/workflows/tests.yml`) runs every `tests/test_*.py` except `test_mig
 | File | Role |
 |---|---|
 | `app.py` | Flask app, routes (`/api/search`, `/api/torrent/<ih>`, `/api/stats`, `/api/history`, `/api/version`…), CLI flags, startup |
+| `shards.py` | Multi-core (4.8): `ShardedCrawler` (coordinator thread in the main process, same interface as `Crawler`), `worker_main`, `RemoteStore` (store facade inside a worker), `Link` (batches/telemetry), `WorkerCrawler`, `auto_workers`/`resolve_workers`/`worker_cfg`/`node_shard` |
 | `crawler.py` | libtorrent session: DHT sampling (BEP 51), metadata probes, health probes (scrape + direct connection), records history points; adaptive re-scan share, adaptive probe timeout, failure reasons, CPU brake |
 | `scraper.py` | Batch scrape thread (BEP 15 UDP, 70 hashes/packet): pre-scrape of pending hashes (promotion to `prio`) and light scan of dead/quiet/unanswered torrents |
 | `sysload.py` | `CpuMeter` (process CPU, cores from affinity + cgroup quota) and `LoopBrake` (crawler loop work → probe factor) |
@@ -73,7 +74,8 @@ CI (`.github/workflows/tests.yml`) runs every `tests/test_*.py` except `test_mig
 `conf_backfill`), `health-N.wal`, `health.bin` + `health.strings`, `index/`, `hashes.json(l)`, `hidden.json`, `stats.json`,
 `history_raw.jsonl`, `history_m5.jsonl`, `nodes.json`, `blocklist.txt`, `hidden_rules.json`, `peers.jsonl` (IPs: personal data),
 `ai.json`, `admin_secret.key` (secret), `settings.json` (panel settings), `admin_password.hash` (panel password, 0600),
-`autotune.jsonl`. `history_h1.jsonl` belongs to ≤ 4.4 and is deleted.
+`autotune.jsonl`, `dht_state.bin` (single process / worker 0) and `dht_state-<i>.bin` (worker i, 4.8).
+`history_h1.jsonl` belongs to ≤ 4.4 and is deleted.
 WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` light (batch-scrape) result.
 
 ## Health model (4.5)
@@ -111,8 +113,8 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
 - `checks.demand_per_h` (Σ 3600 / interval), `rate_per_h`, `light_scans` in analytics; live: `refresh_share_now`, `refresh_target`,
   `max_probes_now`, `probe_timeout_now`, `cpu`, `cpu_pct`, `cpu_cores`, `loop_ms`, `cpu_brake`, `batch_scrape`.
 - Installer sizing (`detect_cores`, `suggest_sizing`, `in_range` between the `# --- sizing` markers, tested by
-  `tests/test_install_sizing.py`): probes 125×cores (150–600, ≤ budget MB), attempts/s 40×cores (30–300), connections 3×budget
-  (3000–6000). On updates the unit's current values win; the summary warns when they are below the suggestion.
+  `tests/test_install_sizing.py`): probes 125×cores (150–600×W, ≤ budget MB), attempts/s 40×cores (30–300×W), connections 3×budget
+  (3000–6000×W), W = workers (4.8). On updates the unit's current values win; the summary warns when they are below the suggestion.
 
 ## Analytics and uptime
 
@@ -136,11 +138,38 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   so a change ends every other session (the changing one gets the new tag).
 - Advisor: `measures` (1 h / 24 h history: `chk`, `torrents`, `cpu`, `loop_ms`, `rprobes`, `mem_mb`, `overdue`), `suggest` (keyed and
   `safe` → auto-tune may apply), `advice` (warnings, no key), `forecast`, `scaling` (2/4/8 cores, `suggest_sizing` = install.sh's,
-  `tests/test_advisor.py` checks parity). Auto-tune: `AUTOTUNE_GAP` 30 min, one safe step (step downs first), undo within
+  `tests/test_advisor.py` checks parity; per worker since 4.8). Auto-tune: `AUTOTUNE_GAP` 30 min, one safe step (step downs first), undo within
   `UNDO_WINDOW` when the brake or guard trips, then `UNDO_COOLOFF` 6 h before raising that key again.
 - History gauges `mem_mb` and `rprobes` (4.7) feed the memory trend and the measured scans per slot.
 - Admin UI: sub-tabs (`SUBTABS`, `localStorage.admSub`); only the visible one loads/refreshes; settings refresh is skipped while the form has
   unsaved edits (`CFG.dirty`).
+
+## Worker processes (4.8, `shards.py`)
+
+- `app.py`: `n = resolve_workers(args.workers, cores, budget)`; n ≤ 1 → `crawler.Crawler` (unchanged, used by tests/demo/small hosts),
+  else `ShardedCrawler(store, ccfg, n)`. Auto = `clamp(cores − 1, 1, 8)` and ≤ budget_mb // 150 (`MB_PER_WORKER`); setting `workers` 0–16.
+- Processes use the **spawn** context + `Pipe`. Workers never import the Store or numpy. Worker i: port `port + i`, `state_file`
+  `dht_state-i.bin` (worker 0: `dht_state.bin`), `SPLIT_KEYS` (`connection_speed`, `connections_limit`, `sample_qps`, `max_probes`) split /N,
+  `alert_wait_ms` 100. BEP 51 nodes sharded by `crc32(addr) % N` (`WorkerCrawler._add_node`); seed nodes sent sharded at spawn.
+- **Engine contract** (what a worker runs, `ENGINES` or "module:Class"): `Engine(store, cfg)` with `run`, `stop`, `_start_job(ih, kind)`,
+  `jobs`, `live`, `tracker_stats`, `brake`, `apply_setting`, `set_memory_pressure`, `snapshot`; it must call `self._tick(now)` every loop
+  iteration (the worker sets it to `Link.tick`). `crawler.Crawler` satisfies it; `tests/fake_engine.py` is a minimal one.
+- `RemoteStore` turns every store write into an ordered event: `h` add_hash (LRU dedup: only 1st and 2nd sighting travel, later ones are
+  counted as `hash_events`), `m` save_torrent, `u` update_health, `f` mark_failed, `d` defer_refresh, `n` note_node, `p` note_peer,
+  `P` peers.note. Reads return what the job carried (`hp` known peers) or None.
+- Messages main → worker: `jobs` [(ih, kind, peers)], `cfg`, `mem`, `q` (length of the main `other` queue: BEP 51 back-pressure), `stop`.
+  Worker → main: `b` batches (ev, cnt deltas, ended, aborted, traffic, live every `LIVE_S` 2 s, trk) every `FLUSH_S` 0.2 s, `bye`.
+- Coordinator (`ShardedCrawler.run`): `_apply` (events to the Store; `P` with src a/d only when the ih is in flight or indexed), `_fill`
+  (global `_fill_probes` logic every `FILL_S`; per-worker cap = split(max_probes_now, alive) × worker cpu_brake; own `dispatch` brake),
+  `_aggregate` (sums; CPU = own + workers; loop = max; mem = own + `child_mem_mb()`), `_record_point` via `crawler.history_point`.
+- A dead worker: in-flight fetch probes → `Store.requeue_probe` (status probing → pending, front of the queue, `probes_requeued`),
+  restart after 5 s doubling to 300 s (`worker_restarts`). `stop()` blocks ≤ 60 s while workers save their DHT state, then kills.
+- `memguard.check` adds `crawler.child_mem_mb()`. Gauges `workers`, `dispatch_ms`. `live.workers` = per-worker rows (port, alive,
+  restarts, dht_nodes, probes, cpu, loop_ms, rx/tx, incoming, mem_mb, error) for the Analytics "Crawler processes" card.
+- Sizing per worker (bash `suggest_sizing CORES MEM [W]`, `auto_workers CORES MEM`; Python `advisor.suggest_sizing(cores, budget, workers)`):
+  probes `clamp(125·cores, 150, 600·W)` ≤ budget, attempts/s `clamp(40·cores, 30, 300·W)`, connections `clamp(3·budget, 3000, 6000·W)`.
+  `install.sh` validates the DHT range (≤ 65535, not the web/AI port, UDP free) and opens it (ufw `a:b`, firewalld `a-b`).
+- Tests: `tests/test_shards.py` runs 3 real worker processes with `tests/fake_engine.py` (ports 7000–7002, no network).
 
 ## Frontend conventions
 

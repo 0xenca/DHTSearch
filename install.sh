@@ -6,7 +6,7 @@
 #   sudo ./install.sh --uninstall  removes the service and the code; the data directory is KEPT
 #
 # Any setting can also be given as an environment variable (used as the default, or as the value with --yes):
-#   TS_DIR TS_DATA TS_USER TS_HOST TS_WEB_PORT TS_DHT_PORT TS_MAX_PROBES TS_CONNECTION_SPEED TS_CONNECTIONS_LIMIT
+#   TS_DIR TS_DATA TS_USER TS_HOST TS_WEB_PORT TS_DHT_PORT TS_WORKERS TS_MAX_PROBES TS_CONNECTION_SPEED TS_CONNECTIONS_LIMIT
 #   TS_MEM_BUDGET TS_ADMIN_PASSWORD TS_FIREWALL TS_BACKUP
 #   TS_AI (y/n: local AI moderation model) TS_AI_PORT TS_AI_THREADS TS_AI_LLAMA (llama.cpp .tar.gz file or URL)
 #   (TS_USER: lowercase letters, digits, - and _, not root; empty = torrentsearch)
@@ -102,14 +102,23 @@ detect_cores() {  # cores this machine/container may use: nproc (affinity) limit
   echo $n
 }
 clamp() { local v=$1; [ $v -lt $2 ] && v=$2; [ $v -gt $3 ] && v=$3; echo $v; }
-suggest_sizing() {  # suggest_sizing CORES MEM_BUDGET_MB -> "max_probes connection_speed connections_limit"
-  # The crawler is limited by the network, not the CPU (libtorrent: 1 network thread): probe slots and connection
-  # attempts are what scale. Probes are also capped by the memory budget (the memory guard still has the last word).
-  local cores=$1 mem=$2 probes speed conns
-  probes=$(clamp $(( 125 * cores )) 150 600); [ $probes -gt $mem ] && probes=$(clamp $mem 150 600)
-  speed=$(clamp $(( 40 * cores )) 30 300)
-  conns=$(clamp $(( 3 * mem )) 3000 6000)
+suggest_sizing() {  # suggest_sizing CORES MEM_BUDGET_MB [WORKERS] -> "max_probes connection_speed connections_limit"
+  # Probe slots and connection attempts are what scale; one libtorrent session (1 network thread) handles up to
+  # ~600 probes, 300 attempts/s and 6000 connections, so the caps grow with the worker processes. Probes are also capped
+  # by the memory budget (the memory guard still has the last word).
+  local cores=$1 mem=$2 w=${3:-1} probes speed conns
+  [ "$w" -ge 1 ] 2>/dev/null || w=1
+  probes=$(clamp $(( 125 * cores )) 150 $(( 600 * w ))); [ $probes -gt $mem ] && probes=$(clamp $mem 150 $(( 600 * w )))
+  speed=$(clamp $(( 40 * cores )) 30 $(( 300 * w )))
+  conns=$(clamp $(( 3 * mem )) 3000 $(( 6000 * w )))
   echo "$probes $speed $conns"
+}
+auto_workers() {    # auto_workers CORES MEM_BUDGET_MB -> worker processes for "0 = auto" (= shards.auto_workers)
+  local n m
+  n=$(clamp $(( $1 - 1 )) 1 8)
+  m=$(( $2 / 150 )); [ $m -lt 1 ] && m=1
+  [ $n -gt $m ] && n=$m
+  echo $n
 }
 in_range() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]; }
 # --- sizing (end)
@@ -117,7 +126,7 @@ in_range() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]; }
 # Settings saved in the admin panel (data/settings.json), read through `tools.py settings show --shell`: only known TS_*
 # keys, each validated here again; never eval'ed. Precedence for every default: TS_* > panel > installed unit > suggested.
 P_HOST=""; P_WEB_PORT=""; P_DHT_PORT=""; P_MAX_PROBES=""; P_CONN_SPEED=""; P_CONN_LIMIT=""; P_MEM_BUDGET=""
-P_AI_PORT=""; P_AI_THREADS=""; P_PASSWORD=0; P_LIST=""
+P_AI_PORT=""; P_AI_THREADS=""; P_WORKERS=""; P_PASSWORD=0; P_LIST=""
 parse_panel() {   # reads "TS_KEY=value" lines on stdin
   local k v
   while IFS='=' read -r k v; do
@@ -132,6 +141,7 @@ parse_panel() {   # reads "TS_KEY=value" lines on stdin
       TS_CONNECTIONS_LIMIT) in_range "$v" 100 100000 && P_CONN_LIMIT=$v ;;
       TS_MEM_BUDGET)        in_range "$v" 128 65536 && P_MEM_BUDGET=$v ;;    # 0 (automatic) is the service's business
       TS_AI_THREADS)        in_range "$v" 1 64 && P_AI_THREADS=$v ;;
+      TS_WORKERS)           in_range "$v" 0 16 && P_WORKERS=$v ;;
       TS_PANEL_PASSWORD)    [ "$v" = 1 ] && P_PASSWORD=1 ;;
       *) continue ;;
     esac
@@ -313,7 +323,9 @@ MEM_HIGH=$(( MEM_BUDGET * 2 )); MEM_MAX=$(( MEM_BUDGET * 5 / 2 ))
 
 echo
 CORES=$(detect_cores)
-read -r SUG_PROBES SUG_SPEED SUG_CONNS <<< "$(suggest_sizing $CORES $MEM_BUDGET)"
+AUTO_W=$(auto_workers $CORES $MEM_BUDGET)
+W_GUESS=${TS_WORKERS:-${P_WORKERS:-$(unit_arg workers || true)}}; [[ "${W_GUESS:-}" =~ ^[0-9]+$ ]] && [ "$W_GUESS" -ge 1 ] || W_GUESS=$AUTO_W
+read -r SUG_PROBES SUG_SPEED SUG_CONNS <<< "$(suggest_sizing $CORES $MEM_BUDGET $W_GUESS)"
 echo "  Crawler capacity: suggested for $CORES core(s) and a ${MEM_BUDGET} MB budget. More probe slots and connection"
 echo "  attempts = more torrents indexed and more health scans per hour (network load, little CPU/RAM)."
 while :; do
@@ -337,6 +349,32 @@ while :; do
   [ $YES -eq 1 ] && die "invalid TS_CONNECTIONS_LIMIT: $CONN_LIMIT (100-100000)"
   warn "a number between 100 and 100000, please"
 done
+echo
+echo "  Worker processes: each one is a crawler with its own libtorrent session (one CPU core) and its own DHT port"
+echo "  (DHT port + i): more cores = more probes and more DHT traffic. 0 = auto ($AUTO_W for $CORES core(s) and"
+echo "  ${MEM_BUDGET} MB); 1 = everything in one process. Forward the whole UDP/TCP port range on the router."
+while :; do
+  DEF=${TS_WORKERS:-${P_WORKERS:-$(unit_arg workers || true)}}
+  ask WORKERS "Worker processes (0 = auto)" "${DEF:-0}"
+  in_range "$WORKERS" 0 16 || { [ $YES -eq 1 ] && die "invalid TS_WORKERS: $WORKERS (0-16)"; warn "a number between 0 and 16"; continue; }
+  W_EFF=$WORKERS; [ "$W_EFF" -eq 0 ] && W_EFF=$AUTO_W
+  DHT_END=$(( DHT_PORT + W_EFF - 1 ))
+  bad=""
+  [ $DHT_END -le 65535 ] || bad="the DHT ports would go past 65535"
+  for (( p = DHT_PORT; p <= DHT_END; p++ )); do
+    [ -z "$bad" ] || break
+    [ "$p" != "$WEB_PORT" ] || bad="DHT port $p (worker $(( p - DHT_PORT ))) is the web port"
+    [ $INSTALL_AI != y ] || [ "$p" != "$AI_PORT" ] || bad="DHT port $p (worker $(( p - DHT_PORT ))) is the AI model port"
+    if [ -z "$bad" ] && [ $p -gt $DHT_PORT ] && port_busy "$p" udp && ! systemctl is-active -q $SERVICE; then
+      bad="UDP $p (worker $(( p - DHT_PORT ))) is already in use by another program"
+    fi
+  done
+  [ -z "$bad" ] && break
+  [ $YES -eq 1 ] && die "$bad: choose another TS_DHT_PORT or fewer TS_WORKERS"
+  warn "$bad: fewer workers, please (or run again with another DHT port)"
+done
+DHT_RANGE=$DHT_PORT; [ $DHT_END -gt $DHT_PORT ] && DHT_RANGE="$DHT_PORT-$DHT_END"
+read -r SUG_PROBES SUG_SPEED SUG_CONNS <<< "$(suggest_sizing $CORES $MEM_BUDGET $W_EFF)"
 [ $MEM_MAX -gt $(( MEM_TOTAL * 85 / 100 )) ] && MEM_MAX=$(( MEM_TOTAL * 85 / 100 ))
 [ $MEM_HIGH -gt $(( MEM_MAX * 9 / 10 )) ] && MEM_HIGH=$(( MEM_MAX * 9 / 10 ))
 
@@ -345,7 +383,7 @@ if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active
 elif command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then FW=firewalld; fi
 OPEN_FW=n
 if [ $FW != none ]; then
-  ask_yn "Open TCP $WEB_PORT and UDP+TCP $DHT_PORT in the firewall ($FW)" "${TS_FIREWALL:-y}" && OPEN_FW=y
+  ask_yn "Open TCP $WEB_PORT and UDP+TCP $DHT_RANGE in the firewall ($FW)" "${TS_FIREWALL:-y}" && OPEN_FW=y
 fi
 
 DO_BACKUP=n
@@ -361,7 +399,8 @@ fi
 echo
 say "Summary"
 echo "  version $VERSION -> $DIR  (data: $DATA, user: $SUSER)"
-echo "  web http://$HOST:$WEB_PORT   DHT UDP/TCP $DHT_PORT   firewall: $([ $OPEN_FW = y ] && echo "open in $FW" || echo unchanged)"
+echo "  web http://$HOST:$WEB_PORT   DHT UDP/TCP $DHT_RANGE   firewall: $([ $OPEN_FW = y ] && echo "open in $FW" || echo unchanged)"
+echo "  crawler processes: $W_EFF$([ "$WORKERS" -eq 0 ] && echo " (auto)" || true)$([ $W_EFF -gt 1 ] && echo " — forward UDP/TCP $DHT_RANGE on the router" || true)"
 echo "  crawler: $MAX_PROBES simultaneous probes, $CONN_SPEED connection attempts/s, $CONN_LIMIT connections at once"
 if [ "$MAX_PROBES" -lt "$SUG_PROBES" ] || [ "$CONN_SPEED" -lt "$SUG_SPEED" ]; then
   warn "suggested for $CORES core(s): $SUG_PROBES probes, $SUG_SPEED attempts/s, $SUG_CONNS connections (TS_MAX_PROBES=$SUG_PROBES TS_CONNECTION_SPEED=$SUG_SPEED)"
@@ -479,7 +518,7 @@ fi
 # Admin panel: the unit written below now carries the installer's settings, so their panel values are dropped (the
 # panel then shows these values as coming from the unit); the other panel settings stay. A password given now
 # replaces the one changed in the panel.
-PANEL_KEYS=(host web_port dht_port max_probes connection_speed connections_limit mem_budget)
+PANEL_KEYS=(host web_port dht_port workers max_probes connection_speed connections_limit mem_budget)
 [ $INSTALL_AI = y ] && PANEL_KEYS+=(ai_port ai_threads)
 if "${RUNAS[@]}" "$VENV/bin/python" "$DIR/tools.py" settings reset "${PANEL_KEYS[@]}" --data "$DATA" >/tmp/ts-settings.log 2>&1; then
   [ -n "$P_LIST" ] && ok "admin panel settings applied to the service unit"
@@ -513,7 +552,7 @@ Type=simple
 User=$SUSER
 Group=$SUSER
 WorkingDirectory=$DIR
-ExecStart=$VENV/bin/python $DIR/app.py --host $HOST --port $WEB_PORT --dht-port $DHT_PORT --max-probes $MAX_PROBES --connection-speed $CONN_SPEED --connections-limit $CONN_LIMIT --mem-budget $MEM_BUDGET --data-dir $DATA
+ExecStart=$VENV/bin/python $DIR/app.py --host $HOST --port $WEB_PORT --dht-port $DHT_PORT --workers $WORKERS --max-probes $MAX_PROBES --connection-speed $CONN_SPEED --connections-limit $CONN_LIMIT --mem-budget $MEM_BUDGET --data-dir $DATA
 # Admin password (not visible in ps or in this file)
 EnvironmentFile=-$ENVFILE
 Environment=PYTHONUNBUFFERED=1
@@ -550,11 +589,12 @@ ok "unit written: $UNIT"
 
 if [ $OPEN_FW = y ]; then
   if [ $FW = ufw ]; then
-    ufw allow "$WEB_PORT/tcp" >/dev/null; ufw allow "$DHT_PORT/udp" >/dev/null; ufw allow "$DHT_PORT/tcp" >/dev/null
+    UFW_R=$DHT_PORT; [ $DHT_END -gt $DHT_PORT ] && UFW_R="$DHT_PORT:$DHT_END"
+    ufw allow "$WEB_PORT/tcp" >/dev/null; ufw allow "$UFW_R/udp" >/dev/null; ufw allow "$UFW_R/tcp" >/dev/null
   else
-    firewall-cmd -q --permanent --add-port="$WEB_PORT/tcp" --add-port="$DHT_PORT/udp" --add-port="$DHT_PORT/tcp"; firewall-cmd -q --reload
+    firewall-cmd -q --permanent --add-port="$WEB_PORT/tcp" --add-port="$DHT_RANGE/udp" --add-port="$DHT_RANGE/tcp"; firewall-cmd -q --reload
   fi
-  ok "firewall: TCP $WEB_PORT, UDP/TCP $DHT_PORT open"
+  ok "firewall: TCP $WEB_PORT, UDP/TCP $DHT_RANGE open"
 fi
 
 # ------------------------------------------------------------------ optional: local AI moderation model (llama.cpp)
@@ -728,6 +768,7 @@ case "$HOST" in
   *) echo "  http://$HOST:$WEB_PORT" ;;
 esac
 echo "  Admin panel: press Ctrl+Alt+A on the web."
+[ $W_EFF -gt 1 ] && echo "  Crawler: $W_EFF worker processes on UDP/TCP $DHT_RANGE: forward that whole range to this machine."
 if [ $AI_OK = y ]; then echo "  AI moderation: installed and OFF. Switch it on in Admin -> AI moderation (test a few names first)."; fi
 [ $GENERATED_PW -eq 1 ] && echo "  Admin password: ${B}$ADMIN_PW${N}   (saved in $ENVFILE, readable by root only)"
 echo "  Logs:    journalctl -u $SERVICE -f"
@@ -739,5 +780,5 @@ if [ "$HOST" != 127.0.0.1 ] && [ "$HOST" != "::1" ]; then
   warn "For a public server put a reverse proxy with HTTPS in front (and then use 127.0.0.1 here)."
 fi
 command -v systemd-detect-virt >/dev/null && [ "$(systemd-detect-virt 2>/dev/null)" = lxc ] && \
-  warn "LXC container: forward UDP $DHT_PORT (and TCP $WEB_PORT) from the Proxmox host / router to this container."
+  warn "LXC container: forward UDP/TCP $DHT_RANGE (and TCP $WEB_PORT) from the Proxmox host / router to this container."
 exit 0

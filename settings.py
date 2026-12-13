@@ -37,6 +37,9 @@ _S = [
      "Peer connection attempts per second for all probes together."),
     ("connections_limit", int, 100, 100000, "Crawler", "live", "TS_CONNECTIONS_LIMIT", "connections_limit", "Connections at once",
      "Peer connections open at once (each costs some memory; the memory guard lowers it under pressure)."),
+    ("workers", int, 0, 16, "Crawler", "restart", "TS_WORKERS", "workers", "Worker processes",
+     "Crawler processes, one libtorrent session (one core) and one DHT port each (DHT port + i: forward the whole range). "
+     "0 = auto (cores - 1, up to 8, ~150 MB each); 1 = one process."),
     ("probe_timeout", int, 20, 600, "Crawler", "live", None, "probe_timeout", "Max metadata wait (s)",
      "Longest wait for metadata; the effective timeout adapts to recent successes (≥ 30 s)."),
     ("nopeer_giveup", int, 0, 600, "Crawler", "live", None, "nopeer_giveup", "Give up without peers (s)",

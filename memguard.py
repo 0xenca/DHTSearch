@@ -124,6 +124,9 @@ class MemGuard(threading.Thread):
         now = time.time()
         if anon_mb is None:
             anon_mb = process_memory().get("rss_anon_mb")
+            cr = self.get_crawler()
+            if anon_mb is not None and cr is not None and hasattr(cr, "child_mem_mb"):
+                anon_mb += cr.child_mem_mb()                # worker processes (shards.py): the budget covers them all
         if anon_mb is None:                                 # not Linux: only the periodic trim
             if now - self._last_trim >= 60:
                 trim()

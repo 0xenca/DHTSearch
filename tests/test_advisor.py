@@ -12,12 +12,14 @@ NOW = 1_800_000_000
 if shutil.which("bash"):
     src = open(os.path.join(ROOT, "install.sh")).read()
     block = re.search(r"# --- sizing \(begin.*?\n(.*?)# --- sizing \(end\)", src, re.S).group(1)
-    grid = [(c, b) for c in (1, 2, 3, 4, 6, 8, 16) for b in (128, 256, 384, 512, 768, 1024, 1536, 2048, 4096)]
-    cmd = "\n".join(f"suggest_sizing {c} {b}" for c, b in grid)
+    grid = [(c, b, w) for c in (1, 2, 3, 4, 6, 8, 16) for b in (128, 256, 384, 512, 768, 1024, 1536, 2048, 4096) for w in (1, 2, 3, 8)]
+    cmd = "\n".join(f"suggest_sizing {c} {b} {w}; auto_workers {c} {b}" for c, b, w in grid)
     out = subprocess.run(["bash", "-c", "set -euo pipefail\n" + block + "\n" + cmd], capture_output=True, text=True, check=True).stdout.split("\n")
-    for (c, b), line in zip(grid, out):
-        p = AD.suggest_sizing(c, b)
-        assert line.split() == [str(p["max_probes"]), str(p["connection_speed"]), str(p["connections_limit"])], (c, b, line, p)
+    import shards
+    for (c, b, w), line, aw in zip(grid, out[0::2], out[1::2]):
+        p = AD.suggest_sizing(c, b, w)
+        assert line.split() == [str(p["max_probes"]), str(p["connection_speed"]), str(p["connections_limit"])], (c, b, w, line, p)
+        assert int(aw) == AD.auto_workers(c, b) == shards.auto_workers(c, b), (c, b, aw)
     print(f"sizing identical in Python and bash for {len(grid)} core/budget pairs: OK")
 else:
     print("bash not available: sizing parity skipped")
@@ -136,10 +138,31 @@ sc = AD.scaling(snap(analytics={"torrents": 10000, "checks": {"demand_per_h": 80
 rows = {r["label"]: r for r in sc["rows"]}
 assert list(rows) == ["now", "2 cores", "4 cores (this machine)", "8 cores"], list(rows)
 assert rows["now"]["max_probes"] == 200 and rows["now"]["rescan_slots"] == 30 and rows["now"]["scans_h"] == 100
-assert rows["8 cores"]["max_probes"] == 600 and rows["8 cores"]["scans_h"] == int(600 * 0.15 * 100 / 30)
+assert rows["8 cores"]["workers"] == 6 and rows["8 cores"]["max_probes"] == 1000, rows["8 cores"]
+assert rows["8 cores"]["scans_h"] == int(1000 * 0.15 * 100 / 30) and rows["now"]["workers"] == 1 and rows["2 cores"]["workers"] == 1
 assert rows["2 cores"]["catch_up_h"] is not None and rows["8 cores"]["catch_up_h"] < rows["2 cores"]["catch_up_h"]
 assert [r["label"] for r in AD.scaling(snap(cores=1))["rows"]][1] == "1 core (this machine)"
 print("scaling table (current, 2/4/8 cores, projected scans and catch-up): OK")
+
+# ---------------------------------------------------------------- worker processes
+wl = lambda **kw: [dict({"i": i, "port": 6881 + i, "alive": True, "cpu": 40, "cpu_brake": 1.0, "incoming": 3, "uptime": 3600}, **kw)
+                   for i in range(3)]
+k = keys(AD.suggest(snap(cores=8, settings={"workers": 3}, live={"workers_total": 3, "workers": wl(cpu=95)})))
+assert k["workers"]["value"] == 4 and not k["workers"]["safe"], k.get("workers")
+assert "workers" not in keys(AD.suggest(snap(cores=8, settings={"workers": 3}, live={"workers_total": 3, "workers": wl()})))
+assert "workers" not in keys(AD.suggest(snap(cores=4, settings={"workers": 3}, live={"workers_total": 3, "workers": wl(cpu=95)}))), \
+    "already at auto for 4 cores"
+assert "workers" not in keys(AD.suggest(snap(cores=8, settings={"workers": 0}, live={"workers_total": 3, "workers": wl(cpu=95)}))), \
+    "auto decides by itself"
+k = keys(AD.suggest(snap(cores=8, settings={"workers": 3}, live={"workers_total": 3, "workers": wl()}, guard={"level": "high"})))
+assert k["workers"]["value"] == 2
+k = keys(AD.suggest(snap(cores=4, settings={"workers": 1}, history=hist(cpu=95))))
+assert k["workers"]["value"] == 2, "one process using a whole core with cores to spare"
+ws = wl(); ws[1].update(incoming=0); ws[2].update(alive=False, error="boom")
+t = titles(AD.suggest(snap(live={"workers_total": 3, "workers": ws, "dispatch_ms": 400})))
+assert "No incoming connections on port 6882" in t and "1 worker process(es) down" in t and "bottleneck" in t, t
+assert AD.suggest_sizing(8, 1024, 6)["max_probes"] == 1000 and AD.suggest_sizing(8, 1024)["max_probes"] == 600
+print("worker processes: more/fewer workers, closed ports per worker, workers down, store bottleneck: OK")
 
 
 # ---------------------------------------------------------------- auto-tune

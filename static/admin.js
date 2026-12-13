@@ -299,9 +299,9 @@
     const sca = d.scaling;
     if (!sca) return;
     E.ovScale.replaceChildren(h("div", { class: "tscroll" }, h("table", { class: "data adm-scale" },
-      h("thead", null, h("tr", null, ["", "Probes", "Attempts/s", "Connections", "Re-scan slots", ["Scan capacity/h", "Slots × measured scans per slot and hour"], ["Up to date in", "Backlog ÷ (capacity − needed)"]].map(x => Array.isArray(x) ? h("th", { title: x[1] }, x[0]) : h("th", null, x)))),
+      h("thead", null, h("tr", null, ["", "Workers", "Probes", "Attempts/s", "Connections", "Re-scan slots", ["Scan capacity/h", "Slots × measured scans per slot and hour"], ["Up to date in", "Backlog ÷ (capacity − needed)"]].map(x => Array.isArray(x) ? h("th", { title: x[1] }, x[0]) : h("th", null, x)))),
       h("tbody", null, sca.rows.map(r => h("tr", { class: r.label === "now" ? "cur" : "" },
-        h("th", null, r.label === "now" ? "Current settings" : r.label), h("td", null, fmtNum(r.max_probes)), h("td", null, fmtNum(r.connection_speed)),
+        h("th", null, r.label === "now" ? "Current settings" : r.label), h("td", null, fmtNum(r.workers || 1)), h("td", null, fmtNum(r.max_probes)), h("td", null, fmtNum(r.connection_speed)),
         h("td", null, fmtNum(r.connections_limit)), h("td", null, fmtNum(r.rescan_slots)), h("td", null, fmtNum(r.scans_h)),
         h("td", { class: r.catch_up_h == null && sc.overdue ? "bad" : "" }, r.catch_up_h == null ? (sc.overdue ? "never (grows)" : "—") : fmtH(r.catch_up_h))))))),
       h("p", { class: "muted small" }, `Re-scan share now ${fmtDec(sca.share * 100)} % · ≈ ${fmtDec(sca.per_slot_h)} scans per slot and hour (measured) · ` +

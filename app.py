@@ -188,6 +188,10 @@ def main():
                    help="memory the program may use (MB); above 75 %% / 90 %% of it the memory guard slows the crawler and "
                         "releases memory. 0 = auto: 30 %% of the container/service limit, 256-1024 MB. Also TS_MEM_BUDGET")
     p.add_argument("--connections-limit", type=int, default=3000, help="libtorrent peer connections at once (each costs memory)")
+    p.add_argument("--workers", type=int, default=int(os.environ.get("TS_WORKERS") or 0),
+                   help="crawler worker processes, each with its own libtorrent session (one core each) and DHT port "
+                        "(--dht-port + i). 0 = auto: cores - 1 (1-8, ~150 MB each from the memory budget); 1 = everything "
+                        "in one process. Also TS_WORKERS")
     p.add_argument("--demo", action="store_true", help="synthetic data, no network and no libtorrent")
     p.add_argument("--selftest", action="store_true", help="checks the libtorrent API and exits")
     args = p.parse_args()
@@ -228,19 +232,31 @@ def main():
         from demo import DemoCrawler
         crawler = DemoCrawler(store, {k: getattr(args, k) for k in ("max_probes", "connection_speed", "connections_limit",
                                                                      "probe_timeout", "nopeer_giveup", "refresh_share",
-                                                                     "refresh_share_max", "sample_qps", "bep51_buffer")})
+                                                                     "refresh_share_max", "sample_qps", "bep51_buffer", "workers")})
         STATE["mode"] = "demo"
     else:
         from crawler import Crawler, lt
         from trackers import load_trackers_file
         if lt is None:
             raise SystemExit("libtorrent is missing:  pip install libtorrent   (or use --demo to try the web)")
-        crawler = Crawler(store, {"port": args.dht_port, "max_probes": args.max_probes,
-                                  "probe_timeout": args.probe_timeout,
-                                  "connection_speed": args.connection_speed, "nopeer_giveup": args.nopeer_giveup, "dht_announce": args.dht_announce, "bep51_buffer": args.bep51_buffer, "sample_qps": args.sample_qps,
-                                  "refresh_share": args.refresh_share, "refresh_share_max": args.refresh_share_max, "trackers": args.tracker or load_trackers_file(os.path.join(data_dir, "trackers.txt")),
-                                  "use_trackers": not args.no_trackers, "refresh": not args.no_refresh,
-                                  "connections_limit": args.connections_limit})
+        ccfg = {"port": args.dht_port, "max_probes": args.max_probes,
+                "probe_timeout": args.probe_timeout,
+                "connection_speed": args.connection_speed, "nopeer_giveup": args.nopeer_giveup, "dht_announce": args.dht_announce, "bep51_buffer": args.bep51_buffer, "sample_qps": args.sample_qps,
+                "refresh_share": args.refresh_share, "refresh_share_max": args.refresh_share_max, "trackers": args.tracker or load_trackers_file(os.path.join(data_dir, "trackers.txt")),
+                "use_trackers": not args.no_trackers, "refresh": not args.no_refresh,
+                "connections_limit": args.connections_limit}
+        from memguard import auto_budget_mb
+        from shards import ShardedCrawler, resolve_workers
+        from sysload import available_cores
+        n_workers = resolve_workers(args.workers, available_cores(), args.mem_budget or auto_budget_mb())
+        if n_workers > 1:
+            crawler = ShardedCrawler(store, ccfg, n_workers)
+            logging.info("crawler: %d worker processes, DHT ports %d-%d (%s)", n_workers, args.dht_port,
+                         args.dht_port + n_workers - 1, "auto" if args.workers <= 0 else "--workers")
+        else:
+            crawler = Crawler(store, ccfg)
+            logging.info("crawler: one process (DHT port %d)", args.dht_port)
+        STATE["workers"] = n_workers
     STATE["crawler"] = crawler
     crawler.start()
     def scraper_pps(pps):
@@ -264,7 +280,8 @@ def main():
     if not _can_listen(args.host, port) and port != unit.get("web_port") and _can_listen(args.host, unit.get("web_port")):
         logging.error("web port %s (admin panel) is busy: listening on the unit's port %s instead", port, unit.get("web_port"))
         port = unit.get("web_port")
-    mgr = STATE["settings"] = SET.Manager(data_dir, unit, {"host": args.host, "web_port": port, "dht_port": args.dht_port},
+    mgr = STATE["settings"] = SET.Manager(data_dir, unit, {"host": args.host, "web_port": port, "dht_port": args.dht_port,
+                                                     "workers": args.workers},
                                          {"crawler": lambda: STATE.get("crawler"), "store": lambda: STATE.get("store"),
                                           "guard": lambda: STATE.get("guard"), "scraper_pps": scraper_pps})
     if port != args.port:
@@ -282,7 +299,7 @@ def main():
         stop.set()
         guard.stop()
         ai.stop()
-        crawler.stop()
+        crawler.stop()                             # worker processes: waits until they saved their DHT state
         if STATE.get("scraper") is not None:
             STATE["scraper"].stop()
         time.sleep(0.5)

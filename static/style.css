@@ -603,3 +603,9 @@ table.adm-set .chip { font-size: 11px; margin-right: 4px; }
 #view-admin .adm-list { gap: 6px; }
 @media (max-width: 560px) { .adm-tabs button { padding: 5px 7px; font-size: 12.5px; } table.adm-set input[type=number], table.adm-set input[type=text] { width: 80px; } }
 .adm-sg .mono { word-break: normal; overflow-wrap: anywhere; }
+
+/* crawler worker processes (4.8) */
+table.wtbl td, table.wtbl th { text-align: right; padding: 4px 8px; white-space: nowrap; }
+table.wtbl td:nth-child(3), table.wtbl th:nth-child(3) { text-align: left; white-space: normal; }
+table.wtbl tr.bad td { color: #e34948; }
+table.wtbl td.warnv { color: var(--warn); }

@@ -287,4 +287,14 @@ class DemoCrawler(threading.Thread):
             time.sleep(1)
 
     def snapshot(self):
-        return dict(self.live)
+        lv = dict(self.live)
+        n = int(self.cfg.get("workers") or 0)
+        if n > 1:                                   # --demo --workers N: what the Workers card shows with processes
+            now = time.time()
+            lv["workers"] = [{"i": i, "port": 6881 + i, "engine": "libtorrent", "alive": True, "restarts": int(i == 1),
+                              "uptime": int(now - self.t0), "dht_nodes": 180 + 37 * i, "probes": int(lv.get("active_probes", 40) / n),
+                              "loop_ms": round(8 + 6 * i + self.rng.random() * 4, 1), "cpu": round(25 + 20 * i + self.rng.random() * 10, 1),
+                              "cpu_brake": 1.0, "rx_bps": 120000 + 9000 * i, "tx_bps": 60000 + 4000 * i, "mem_mb": 95 + 7 * i,
+                              "incoming": 0 if i == n - 1 else 40 + i, "peers": 300 + 20 * i, "error": None} for i in range(n)]
+            lv.update(workers_alive=n, workers_total=n, dispatch_ms=round(4 + self.rng.random() * 3, 1))
+        return lv
