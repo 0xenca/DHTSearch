@@ -8,6 +8,7 @@
 # Any setting can also be given as an environment variable (used as the default, or as the value with --yes):
 #   TS_DIR TS_DATA TS_USER TS_HOST TS_WEB_PORT TS_DHT_PORT TS_MAX_PROBES TS_MEM_BUDGET TS_ADMIN_PASSWORD TS_FIREWALL TS_BACKUP
 #   TS_AI (y/n: local AI moderation model) TS_AI_PORT TS_AI_THREADS TS_AI_LLAMA (llama.cpp .tar.gz file or URL)
+#   (TS_USER: lowercase letters, digits, - and _, not root; empty = torrentsearch)
 #
 # What it does: installs the system packages, creates a service user and a Python virtualenv with the dependencies,
 # copies the code, writes the systemd unit (listening on every network interface by default), stores the admin
@@ -36,7 +37,7 @@ for a in "$@"; do
   case "$a" in
     -y|--yes) YES=1 ;;
     --uninstall) UNINSTALL=1 ;;
-    -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $a (see --help)"; exit 2 ;;
   esac
 done
@@ -70,9 +71,18 @@ port_busy() {  # port_busy PORT tcp|udp -> 0 if something else listens there
   local flag=-ltnH; [ "$2" = udp ] && flag=-lunH
   ss $flag "sport = :$1" 2>/dev/null | grep -q .
 }
+trim() {       # strips CR (unit edited on Windows) and surrounding blanks
+  local v=${1//$'\r'/}
+  v=${v#"${v%%[![:space:]]*}"}; v=${v%"${v##*[![:space:]]}"}
+  printf '%s' "$v"
+}
+unit_line() {  # unit_line Key -> value of "Key=" in the installed unit, trimmed ("" if absent)
+  [ -f $UNIT ] || return 0
+  trim "$(grep -E "^[[:space:]]*$1=" $UNIT 2>/dev/null | head -1 | cut -d= -f2- || true)"
+}
 unit_arg() {   # current value of --flag in the installed unit (for updates)
   [ -f $UNIT ] || return 0
-  grep -E '^ExecStart=' $UNIT | grep -oE -- "--$1[ =][^ ]+" | head -1 | sed -E "s/--$1[ =]//" || true
+  trim "$(tr -d '\r' < $UNIT | grep -E '^ExecStart=' | grep -oE -- "--$1[ =][^ ]+" | head -1 | sed -E "s/--$1[ =]//" || true)"
 }
 
 [ "$(id -u)" -eq 0 ] || die "run it as root:  sudo $0 $*"
@@ -80,7 +90,7 @@ command -v systemctl >/dev/null && [ -d /run/systemd/system ] || die "systemd is
 
 # ------------------------------------------------------------------ uninstall
 if [ $UNINSTALL -eq 1 ]; then
-  DIR=$(grep -E '^WorkingDirectory=' $UNIT 2>/dev/null | cut -d= -f2-); DIR=${DIR:-${TS_DIR:-/opt/torrentcrawler}}
+  DIR=$(unit_line WorkingDirectory); DIR=${DIR:-${TS_DIR:-/opt/torrentcrawler}}
   DATA=$(unit_arg data-dir); DATA=${DATA:-$DIR/data}
   say "Uninstalling $SERVICE (code in $DIR; the data in $DATA is KEPT)"
   ask_yn "Continue" n || exit 0
@@ -105,7 +115,7 @@ VERSION=$(sed -nE 's/^__version__ = "([^"]+)".*/\1/p' "$SRC/version.py")
 UPDATE=0; [ -f $UNIT ] && UPDATE=1
 OLD_VERSION=""
 if [ $UPDATE -eq 1 ]; then
-  OLD_DIR=$(grep -E '^WorkingDirectory=' $UNIT 2>/dev/null | cut -d= -f2- || true)
+  OLD_DIR=$(unit_line WorkingDirectory)
   OLD_VERSION=$(sed -nE 's/^__version__ = "([^"]+)".*/\1/p' "${OLD_DIR:-/nonexistent}/version.py" 2>/dev/null || true)
   echo "An existing installation was found: its current settings are the defaults."
   echo "Updating ${B}${OLD_VERSION:-unknown version}${N} -> ${B}$VERSION${N} (code, dependencies and data conversion)."
@@ -115,15 +125,28 @@ fi
 echo
 
 # ------------------------------------------------------------------ settings
-CUR_DIR=$(grep -E '^WorkingDirectory=' $UNIT 2>/dev/null | cut -d= -f2- || true)
-CUR_USER=$(grep -E '^User=' $UNIT 2>/dev/null | cut -d= -f2- || true)
+CUR_DIR=$(unit_line WorkingDirectory)
+CUR_USER=$(unit_line User)
 say "Settings (press Enter to keep the value in brackets)"
 ask DIR        "Install directory" "${TS_DIR:-${CUR_DIR:-/opt/torrentcrawler}}"
 DIR=$(realpath -m "$DIR")
 DEF_DATA=${TS_DATA:-$(unit_arg data-dir)}
 ask DATA       "Data directory (torrents, index, statistics)" "${DEF_DATA:-$DIR/data}"
 DATA=$(realpath -m "$DATA")
-ask SUSER      "System user that runs the service" "${TS_USER:-${CUR_USER:-torrentsearch}}"
+# the service user is validated BEFORE anything changes (an empty or odd name used to reach useradd and abort there)
+[ "$CUR_USER" = root ] && CUR_USER=""                 # an old hand-made unit running as root: move to a service user
+DEF_USER=$(trim "${TS_USER:-$CUR_USER}"); DEF_USER=${DEF_USER:-torrentsearch}
+while :; do
+  ask SUSER "System user that runs the service" "$DEF_USER"
+  SUSER=$(trim "$SUSER"); SUSER=${SUSER:-$DEF_USER}
+  [[ "$SUSER" =~ ^[a-z_][a-z0-9_-]{0,30}$ ]] && [ "$SUSER" != root ] && break
+  [ $YES -eq 1 ] && die "invalid service user '$SUSER' (TS_USER): lowercase letters, digits, - and _, starting with a letter; not root"
+  warn "invalid user name: lowercase letters, digits, - and _, starting with a letter (not root)"
+  DEF_USER=torrentsearch
+done
+if [ $UPDATE -eq 1 ] && [ -z "$CUR_USER" ]; then
+  warn "the installed unit ran as root (no User= or User=root): from now on it runs as '$SUSER' (data ownership is fixed)"
+fi
 
 echo
 echo "  Web address. 0.0.0.0 = every IPv4 interface; :: = every IPv4 AND IPv6 interface;"
@@ -273,6 +296,7 @@ if ! id "$SUSER" >/dev/null 2>&1; then
     || useradd -r -d "$DIR" -M -s /sbin/nologin "$SUSER"
   ok "user $SUSER created"
 fi
+id "$SUSER" >/dev/null 2>&1 || die "the service user '$SUSER' does not exist and could not be created (see the error above)."
 WAS_ACTIVE=0
 if systemctl is-active -q $SERVICE; then
   WAS_ACTIVE=1; echo "  stopping the service (it writes its checkpoint; may take up to a minute)…"

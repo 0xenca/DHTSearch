@@ -25,7 +25,8 @@ writes `/etc/systemd/system/torrent-search.service`, runs the libtorrent self-te
 **Running it again updates** the code and keeps the data; the current settings become the defaults.
 Unattended: `sudo ./install.sh --yes` (defaults, or environment variables `TS_DIR TS_DATA TS_USER TS_HOST TS_WEB_PORT
 TS_DHT_PORT TS_MAX_PROBES TS_MEM_BUDGET TS_ADMIN_PASSWORD TS_FIREWALL TS_BACKUP`). `sudo ./install.sh --uninstall` removes the service
-and the code but keeps the data.
+and the code but keeps the data. The service user (`TS_USER`, default `torrentsearch`) must be a lowercase name (letters, digits,
+`-`, `_`) and not root; the installer checks every answer before changing anything.
 
 ## Getting started (manual / development)
 

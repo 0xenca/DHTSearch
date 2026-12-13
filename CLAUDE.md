@@ -21,6 +21,9 @@ Never write public domains, deployment hosts/IPs, admin passwords or any other c
   `tools.py upgrade` (idempotent, offline) and, as a safety net, into the service's first start.
 - `install.sh` must do the whole update by itself: code (rsync), system packages, pip dependencies (`--upgrade`), self-test,
   data conversion (`tools.py upgrade` as the service user, with the service stopped), restart. Check with `bash -n install.sh`.
+- Installer inputs: every value read from the installed unit goes through `trim()`/`unit_line()`/`unit_arg()` (CR and
+  blanks removed) and every answer is validated **before** the first change to the system (user name, ports, sizes).
+- Never commit `__pycache__/` or `*.pyc` (ignored in `.gitignore`).
 - Develop on the branch the session names; no pull requests unless asked.
 
 ## Running

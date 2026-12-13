@@ -2,6 +2,13 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 4.5.1 — 2026-12-13
+
+Installer: an update could stop at "useradd: invalid user name ''" when the service user came out empty. The user name is now
+validated before anything changes (empty = torrentsearch, an old unit running as root moves to a service user, invalid
+names are asked again or rejected with --yes), and every value read from the installed unit (user, directories, flags) is
+cleaned of Windows line endings and blanks. Compiled Python files (`__pycache__`) are no longer in the repository.
+
 ## 4.5.0 — 2026-12-13
 
 Real figures and a compact web. Seeders/peers shown, sorted and filtered are those CONFIRMED by connecting (what trackers
