@@ -558,3 +558,48 @@ ul.downs li { margin: 1px 0; }
 .frow { font-size: 12.5px; padding-top: 2px; padding-bottom: 2px; }
 @media (min-width: 760px) { .chart.span2 { grid-column: span 2; } }
 @media (max-width: 560px) { #pill-text { display: none; } .pill { padding: 6px; } .top { gap: 8px; padding: 5px 10px; } .autoref select { max-width: 92px; } }
+
+/* admin panel (4.7): sub-tabs, compact cards, suggestions, forecast, settings */
+.adm-tabs { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid var(--line); margin: 0 0 10px; }
+.adm-tabs button { border: 0; background: none; padding: 6px 10px; font-size: 13px; color: var(--ink-2); cursor: pointer; border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.adm-tabs button:hover { color: var(--ink); }
+.adm-tabs button.on { color: var(--ink); border-bottom-color: var(--accent); font-weight: 600; }
+.adm-grid { gap: 10px; }
+.adm-head { margin-bottom: 6px; }
+.adm-help { margin: -2px 0 6px; }
+.adm-help summary { cursor: pointer; font-size: 12px; color: var(--ink-3); width: max-content; }
+.adm-help p { margin: 4px 0 0; }
+.adm-row.tight { margin: 0 0 6px; }
+.adm-row.tight h2 { margin: 0; }
+.adm-sugg { display: flex; flex-direction: column; gap: 6px; }
+.adm-sg { display: flex; gap: 10px; align-items: flex-start; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; font-size: 13px; }
+.adm-sg .chip { margin-left: 6px; font-size: 11px; }
+.sev { width: 9px; height: 9px; border-radius: 50%; flex: none; margin-top: 5px; background: var(--ink-3); }
+.sev.bad { background: #e34948; }
+.sev.warn { background: var(--warn); }
+.sev.info { background: var(--accent); }
+.adm-fc { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 8px; }
+.adm-fc .kpi { padding: 8px 10px; border-radius: 10px; }
+.adm-fc .kpi .v { font-size: 20px; }
+.adm-fc .kpi .v.warnv { color: var(--warn); }
+.adm-fc .kpi .v.bad { color: #e34948; }
+table.adm-scale tr.cur th, table.adm-scale tr.cur td { font-weight: 600; background: var(--surface-2); }
+table.adm-scale td, table.adm-scale th { text-align: right; padding: 4px 8px; white-space: nowrap; }
+table.adm-scale th:first-child, table.adm-scale td:first-child { text-align: left; }
+table.adm-set td, table.adm-set th { text-align: left; vertical-align: middle; padding: 4px 8px; }
+table.adm-set tr.grp th { background: var(--surface-2); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--ink-2); padding-top: 6px; }
+table.adm-set td .small, table.adm-set td.small { font-size: 12px; }
+table.adm-set input[type=number], table.adm-set input[type=text] { width: 110px; padding: 3px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); font-size: 13px; }
+table.adm-set .chip { font-size: 11px; margin-right: 4px; }
+.chip.live { background: color-mix(in srgb, var(--good) 18%, transparent); color: var(--good); }
+.chip.restart { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
+.chip.installer { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
+.src-panel { font-weight: 600; color: var(--accent); }
+.src-default { color: var(--ink-3); }
+.linklike { border: 0; background: none; color: var(--accent); cursor: pointer; padding: 0 2px; font-size: 12px; text-decoration: underline; }
+.adm-sticky { position: sticky; bottom: 0; background: var(--surface); padding: 6px 0; margin: 0; border-top: 1px solid var(--line); }
+#view-admin .tcard { padding: 10px 12px; }
+#view-admin .tcard h2 { font-size: 14px; margin: 0 0 6px; }
+#view-admin .adm-list { gap: 6px; }
+@media (max-width: 560px) { .adm-tabs button { padding: 5px 7px; font-size: 12.5px; } table.adm-set input[type=number], table.adm-set input[type=text] { width: 80px; } }
+.adm-sg .mono { word-break: normal; overflow-wrap: anywhere; }

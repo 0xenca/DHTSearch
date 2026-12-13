@@ -94,7 +94,8 @@ class MemGuard(threading.Thread):
         self.level = 0
         self.stop_evt = threading.Event()
         self.events = {"high": 0, "critical": 0}
-        self.last = {"anon_mb": None, "at": 0, "changed_at": 0}
+        self.last = {"anon_mb": None, "at": 0, "changed_at": 0, "event_at": 0}
+        self.advisor = None                                # advisor.Advisor: auto-tune runs in this thread (app.py)
         self._last_trim = 0.0
         self._last_ckpt = 0.0
         self._last_release, self._release_lvl = 0.0, 0
@@ -112,6 +113,11 @@ class MemGuard(threading.Thread):
                 self.check()
             except Exception:
                 log.exception("memory guard")
+            if self.advisor is not None:
+                try:
+                    self.advisor.tick(time.time())
+                except Exception:
+                    log.exception("auto-tune")
 
     def check(self, anon_mb=None):
         """One evaluation (also called by the tests with a made-up figure). Returns the level."""
@@ -137,6 +143,7 @@ class MemGuard(threading.Thread):
                         frac * 100, " -> releasing memory and slowing the crawler" if lvl > self.level else "")
             if lvl > self.level:
                 self.events[LEVELS[lvl]] += 1
+                self.last["event_at"] = int(now)
             self.level = lvl
             self.last["changed_at"] = int(now)
         cr = self.get_crawler()

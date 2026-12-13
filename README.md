@@ -135,6 +135,9 @@ Other directories: `--src DIR --dst DIR`.
 | `stats.json`, `history_raw.jsonl`, `history_m5.jsonl` | Counters, running ranges of the last 30 days (`life.runs`) and history at 2 resolutions (10 s · 24 h, 5 min · 30 days). `history_h1.jsonl` (≤ 4.4) is deleted |
 | `nodes.json`, `blocklist.txt`, `hidden_rules.json`, `peers.jsonl` | As before (`peers.jsonl` holds IPs: personal data) |
 | `admin_secret.key` | Session signing key — never share or commit it |
+| `settings.json` | Settings changed in the admin panel (4.7); they win over the service options at start |
+| `admin_password.hash` | Admin password changed in the panel (PBKDF2 hash, 0600); wins over `TS_ADMIN_PASSWORD` |
+| `autotune.jsonl` | The last 200 auto-tune steps (what, from, to, why) |
 
 **Do not commit `data/` to a repository.**
 
@@ -206,6 +209,49 @@ python app.py --admin-password 'something-long'      # works, but visible to any
 ```
 **The default is `admin`** and the log warns about it on every start. Behind a reverse proxy, serve the site over HTTPS (otherwise the
 password travels in clear text), and bind the app to `--host 127.0.0.1`.
+
+**Layout (4.7).** Sub-tabs: **Overview · Settings · Trackers · Hide rules · Hidden · Peers · AI moderation**; the last one opened is
+remembered and only the visible one is loaded and refreshed. Long explanations are folded under "How it works".
+
+**Overview: suggestions, forecast, scaling.** From the live figures and the last 24 h of history:
+- *Suggestions* with an **Apply** button (or "Apply all safe"): fewer probes when the CPU brake is on, the CPU is above 85 % or the memory
+  guard is active; more probes (×1.5 per step, up to the size suggested for the cores and memory) when work is overdue and CPU < 60 %,
+  crawler loop < 200 ms and memory < 70 % of the budget; connection attempts and connections up to the suggested sizing; a larger
+  maximum re-scan share when over 20 % has been overdue for 24 h with the share already at its maximum; batch scrape and give-up
+  without peers when switched off; a larger memory budget when the guard slowed the crawler (never automatic). Warnings without a setting:
+  default password, no incoming connections (DHT port not forwarded), trackers that almost never answer, disk full in < 30 days,
+  memory reaching the budget in < 30 days.
+- *Forecast*: health scans needed vs done per hour and the time to catch up (or how fast the backlog grows), torrents per day and
+  the catalogue in 30 days, free disk and bytes per torrent, memory and its 24 h trend, CPU per core and crawler loop.
+- *Scaling*: probes, attempts/s, connections, re-scan slots and scan capacity per hour (slots × measured scans per slot and hour) for the
+  current settings and for 2, 4 and 8 cores (same formulas as `install.sh`), with the time each would take to catch up.
+
+**Settings.** Every installer option (address, web and DHT ports, probes, connection attempts, connections, memory budget, AI server port
+and threads) plus the crawler knobs (metadata wait, give-up without peers, re-scan shares, batch scrape, BEP 51 rate and buffer, queue size)
+and auto-tune. Each row shows the value, when it applies (**live** = at once · **restart** · **installer**), where it comes from (**panel**,
+**unit** = the service options, **default**) and the suggested value. Everything is validated before anything is saved (one wrong value
+saves nothing). Values are kept in `data/settings.json` and win over the unit's options when the service starts; "reset" goes back to the
+unit's value. A web port saved in the panel that is busy at start falls back to the unit's port (noted in the panel) instead of a crash loop.
+"Restart service" appears for pending restart settings when running under systemd (the service flushes and exits; systemd starts it again).
+The memory budget can't exceed half of the container's memory limit.
+
+**Auto-tune** (Settings → Automation, off by default): every 30 min at most it applies ONE safe suggestion (step downs first); if the CPU
+brake or the memory guard trips within 30 min of an increase, the step is undone and that setting is not raised again for 6 h. Every step is
+listed in the panel ("Auto-tune log", `data/autotune.jsonl`).
+
+**Password.** Settings → Admin password (≥ 10 characters): stored as a PBKDF2 hash in `data/admin_password.hash`, it wins over
+`TS_ADMIN_PASSWORD`; every other session ends. Running `install.sh` keeps it unless a new password is given (`TS_ADMIN_PASSWORD` or typed).
+
+**Panel and installer.** `install.sh` reads the panel's settings (`tools.py settings show --shell`) and uses them as defaults with the
+precedence **TS_* variables > panel > installed unit > suggested**; the summary lists them ("configured in the admin panel"). After writing
+the unit it drops those panel values (the unit carries them now; the panel shows them as "unit"). Settings applied by the installer only
+(AI port/threads, firewall) need `sudo ./install.sh` after changing them.
+```bash
+python tools.py settings show [--shell] --data DIR      # what the panel saved
+python tools.py settings set max_probes=300 --data DIR  # validated (stop the service first)
+python tools.py settings reset max_probes --data DIR    # back to the unit's value
+python tools.py settings clear-password --data DIR      # forget the panel's password
+```
 
 **Hiding searches.** A rule = term + scope (name / files / both) + mode (whole word · substring · regular expression), case- and accent-insensitive.
 Use "Preview" before applying it. Matches are **not deleted** (unlike `blocklist.txt`): they stay indexed and measured, but disappear from
@@ -497,7 +543,9 @@ python tests/test_tools_upgrade.py     # tools.py upgrade on 4.4 data: confirmed
 python tests/test_schedule.py          # 4.6 re-scan schedule: backoff, relative lateness, announce boost, demand, adaptive share
 python tests/test_scraper.py           # batch scrape against fake UDP trackers on 127.0.0.1 (pre-scrape, light scan)
 python tests/test_sysload.py           # CPU meter, cgroup quota, loop brake
-python tests/test_install_sizing.py    # installer sizing by cores / memory (bash)
+python tests/test_install_sizing.py    # installer sizing by cores / memory, panel settings precedence (bash)
+python tests/test_settings.py          # 4.7 panel settings: validation, live apply, admin API, password, tools.py settings
+python tests/test_advisor.py           # suggestions, forecast, scaling, auto-tune, sizing parity with install.sh
 N=20000 python tests/test_migration_perf.py   # migration from the old format and performance
 ```
 

@@ -2,6 +2,21 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 4.7.0 — 2026-12-13
+
+A compact admin panel that suggests and changes the configuration. Sub-tabs (Overview · Settings · Trackers · Hide rules · Hidden ·
+Peers · AI moderation) with short help folded under "How it works". Overview: suggestions from the measured load (more or fewer
+probes, connection attempts and connections for the cores and memory, larger re-scan share, batch scrape, give-up without peers,
+memory budget; plus warnings: default password, no incoming connections, trackers that never answer, disk or memory running out),
+each with an "Apply" button; a forecast (scans needed vs done and time to catch up, indexing pace, days of disk, memory trend, CPU)
+and a scaling table of what 2 / 4 / 8 cores would do. Settings: every installer option and the crawler knobs in one dense form,
+saved in `data/settings.json`, most applied at once (ports and address on restart, with a "Restart service" button under systemd;
+the AI server's port and threads by `install.sh`); each value shows whether it comes from the panel, the unit or the default.
+Optional auto-tune (off by default): one safe step at most every 30 min, undone if the CPU brake or the memory guard trips.
+The admin password can be changed in the panel (hash in `data/admin_password.hash`, other sessions end). `install.sh` reads the
+panel's settings as defaults (TS_* > panel > unit > suggested), lists them in the summary and keeps the panel's password unless a
+new one is given. New history gauges `mem_mb`, `rprobes`. `tools.py settings show|set|reset|clear-password`. No data conversion.
+
 ## 4.6.0 — 2026-12-13
 
 Health scans that keep up with the catalogue. Unconfirmed and quiet torrents that nobody answers are spaced out (12 h → 24 h →

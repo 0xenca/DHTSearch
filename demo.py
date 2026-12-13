@@ -10,6 +10,8 @@ import random
 import threading
 import time
 
+from memstat import process_memory
+
 
 BASES = [
     ("Debian {v} amd64 netinst", ["debian-{v}-amd64-netinst.iso"], 650),
@@ -108,11 +110,18 @@ class DemoCrawler(threading.Thread):
         self.rx_total = self.tx_total = 0
         self.error = None
         self.t0 = time.time()
+        self.cfg = {"max_probes": 150, "connection_speed": 30, "connections_limit": 3000, "probe_timeout": 90,
+                    "nopeer_giveup": 30, "refresh_share": 0.15, "refresh_share_max": 0.40, "sample_qps": 5,
+                    "bep51_buffer": 2000, "trackers": list(self.DEMO_TRACKERS)}
+        self.cfg.update(cfg or {})
         from sysload import CpuMeter
         self.cpu = CpuMeter()                   # the real CPU of this process (the demo is cheap: low figures)
 
     def stop(self):
         self.stop_evt.set()
+
+    def apply_setting(self, key, value):              # the admin panel works in the demo too (nothing to tune)
+        self.cfg[key] = value
 
     from trackers import DEFAULT_TRACKERS as DEMO_TRACKERS
 
@@ -273,6 +282,7 @@ class DemoCrawler(threading.Thread):
                     "verified": a["health_verified"],
                     "chk": a["counters"].get("health_checks", 0), "overdue": a["checks"]["coverage"]["overdue"],
                     "cpu": lv["cpu"], "cpu_cores": lv["cpu_cores"], "loop_ms": lv["loop_ms"],
+                    "mem_mb": (process_memory().get("rss_anon_mb") or 0), "rprobes": self.rng.randint(15, 30),
                 })
             time.sleep(1)
 

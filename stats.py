@@ -26,7 +26,7 @@ from collections import Counter
 from jsonio import atomic_write, load_json, read_jsonl
 
 GAUGES = ("rx_bps", "tx_bps", "dht_nodes", "peers", "connections", "probes", "pending", "overdue", "cpu", "cpu_cores",
-          "loop_ms")
+          "loop_ms", "mem_mb", "rprobes")
 CUMULATIVE = ("torrents", "files", "hashes", "ok", "fail", "drop", "bq", "br", "rxb", "txb", "verified", "chk")
 HISTORY_MAX = 30 * 86400         # the longest range the analytics show (and keep)
 # name, step (s), retention (s)

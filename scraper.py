@@ -270,11 +270,11 @@ class BatchScraper(threading.Thread):
                 if now - last_sync >= 60:
                     last_sync = now
                     self._sync()
-                n = self.round() if self.trackers else 0
+                n = self.round() if self.trackers and self.pps > 0 else 0       # pps 0 (admin panel): paused
                 if n:
                     self._rate.append((now, n))
                 self.live["batch_scrape"] = self.snapshot(now)
-                wait = 1.0 / self.pps if n else 5.0
+                wait = 1.0 / self.pps if n and self.pps > 0 else 5.0
             except Exception:
                 log.exception("batch scrape round")
                 wait = 10.0

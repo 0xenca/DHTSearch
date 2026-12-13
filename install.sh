@@ -113,6 +113,33 @@ suggest_sizing() {  # suggest_sizing CORES MEM_BUDGET_MB -> "max_probes connecti
 }
 in_range() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]; }
 # --- sizing (end)
+# --- panel (begin: tests/test_install_sizing.py extracts this block)
+# Settings saved in the admin panel (data/settings.json), read through `tools.py settings show --shell`: only known TS_*
+# keys, each validated here again; never eval'ed. Precedence for every default: TS_* > panel > installed unit > suggested.
+P_HOST=""; P_WEB_PORT=""; P_DHT_PORT=""; P_MAX_PROBES=""; P_CONN_SPEED=""; P_CONN_LIMIT=""; P_MEM_BUDGET=""
+P_AI_PORT=""; P_AI_THREADS=""; P_PASSWORD=0; P_LIST=""
+parse_panel() {   # reads "TS_KEY=value" lines on stdin
+  local k v
+  while IFS='=' read -r k v; do
+    k=$(trim "$k"); v=$(trim "$v")
+    case "$k" in
+      TS_HOST)              [[ "$v" =~ ^[0-9A-Fa-f.:]{2,45}$ ]] && P_HOST=$v ;;
+      TS_WEB_PORT)          valid_port "$v" && P_WEB_PORT=$v ;;
+      TS_DHT_PORT)          valid_port "$v" && P_DHT_PORT=$v ;;
+      TS_AI_PORT)           valid_port "$v" && P_AI_PORT=$v ;;
+      TS_MAX_PROBES)        in_range "$v" 1 5000 && P_MAX_PROBES=$v ;;
+      TS_CONNECTION_SPEED)  in_range "$v" 1 1000 && P_CONN_SPEED=$v ;;
+      TS_CONNECTIONS_LIMIT) in_range "$v" 100 100000 && P_CONN_LIMIT=$v ;;
+      TS_MEM_BUDGET)        in_range "$v" 128 65536 && P_MEM_BUDGET=$v ;;    # 0 (automatic) is the service's business
+      TS_AI_THREADS)        in_range "$v" 1 64 && P_AI_THREADS=$v ;;
+      TS_PANEL_PASSWORD)    [ "$v" = 1 ] && P_PASSWORD=1 ;;
+      *) continue ;;
+    esac
+    case "$k" in TS_PANEL_PASSWORD) ;; *) P_LIST="$P_LIST ${k#TS_}=$v" ;; esac
+  done
+  return 0
+}
+# --- panel (end)
 
 [ "$(id -u)" -eq 0 ] || die "run it as root:  sudo $0 $*"
 command -v systemctl >/dev/null && [ -d /run/systemd/system ] || die "systemd is required (this system does not run it)."
@@ -162,6 +189,15 @@ DIR=$(realpath -m "$DIR")
 DEF_DATA=${TS_DATA:-$(unit_arg data-dir)}
 ask DATA       "Data directory (torrents, index, statistics)" "${DEF_DATA:-$DIR/data}"
 DATA=$(realpath -m "$DATA")
+if [ -f "$DATA/settings.json" ] || [ -f "$DATA/admin_password.hash" ]; then
+  if command -v python3 >/dev/null; then
+    parse_panel < <(python3 -B -s "$SRC/tools.py" settings show --shell --data "$DATA" 2>/dev/null || true)
+    [ -n "$P_LIST" ] && ok "settings changed in the admin panel (used as defaults):$P_LIST"
+    [ $P_PASSWORD -eq 1 ] && ok "the admin password was changed in the admin panel (kept unless you give a new one)"
+  else
+    warn "python3 is not installed yet: the settings saved in the admin panel cannot be read this time"
+  fi
+fi
 # the service user is validated BEFORE anything changes (an empty or odd name used to reach useradd and abort there)
 [ "$CUR_USER" = root ] && CUR_USER=""                 # an old hand-made unit running as root: move to a service user
 DEF_USER=$(trim "${TS_USER:-$CUR_USER}"); DEF_USER=${DEF_USER:-torrentsearch}
@@ -180,7 +216,7 @@ fi
 echo
 echo "  Web address. 0.0.0.0 = every IPv4 interface; :: = every IPv4 AND IPv6 interface;"
 echo "  127.0.0.1 = this machine only (use it behind a reverse proxy such as nginx/Caddy)."
-DEF_HOST=${TS_HOST:-$(unit_arg host || true)}; DEF_HOST=${DEF_HOST:-0.0.0.0}
+DEF_HOST=${TS_HOST:-${P_HOST:-$(unit_arg host || true)}}; DEF_HOST=${DEF_HOST:-0.0.0.0}
 while :; do
   ask HOST "Listen on" "$DEF_HOST"
   if [ "$HOST" = "::" ] && [ ! -f /proc/net/if_inet6 ]; then
@@ -190,7 +226,7 @@ while :; do
   break
 done
 while :; do
-  DEF=${TS_WEB_PORT:-$(unit_arg port || true)}
+  DEF=${TS_WEB_PORT:-${P_WEB_PORT:-$(unit_arg port || true)}}
   ask WEB_PORT "Web port (TCP)" "${DEF:-8080}"
   valid_port "$WEB_PORT" || { [ $YES -eq 1 ] && die "invalid web port: $WEB_PORT"; warn "not a valid port (1-65535)"; continue; }
   if port_busy "$WEB_PORT" tcp && ! systemctl is-active -q $SERVICE; then warn "TCP $WEB_PORT is already in use by another program"; [ $YES -eq 1 ] && die "choose another TS_WEB_PORT"; continue; fi
@@ -200,7 +236,7 @@ echo
 echo "  DHT port: UDP port used to talk to the BitTorrent DHT (TCP on the same number is optional)."
 echo "  Forward it on your router / Proxmox host to this machine for best results."
 while :; do
-  DEF=${TS_DHT_PORT:-$(unit_arg dht-port || true)}
+  DEF=${TS_DHT_PORT:-${P_DHT_PORT:-$(unit_arg dht-port || true)}}
   ask DHT_PORT "DHT port (UDP)" "${DEF:-6881}"
   valid_port "$DHT_PORT" || { [ $YES -eq 1 ] && die "invalid DHT port: $DHT_PORT"; warn "not a valid port (1-65535)"; continue; }
   [ "$DHT_PORT" != "$WEB_PORT" ] || { [ $YES -eq 1 ] && die "the DHT port must differ from the web port"; warn "must be different from the web port"; continue; }
@@ -211,18 +247,30 @@ done
 echo
 OLD_PW=$(sed -nE 's/^TS_ADMIN_PASSWORD=//p' $ENVFILE 2>/dev/null | head -1 || true)
 GENERATED_PW=0
+NEW_PW=0          # 1 = a password was given now: it replaces the one changed in the admin panel
 if [ -n "${TS_ADMIN_PASSWORD:-}" ]; then
-  ADMIN_PW=$TS_ADMIN_PASSWORD; ok "admin password taken from TS_ADMIN_PASSWORD"
+  ADMIN_PW=$TS_ADMIN_PASSWORD; NEW_PW=1; ok "admin password taken from TS_ADMIN_PASSWORD"
+elif [ $P_PASSWORD -eq 1 ] && [ $YES -eq 1 ]; then
+  ADMIN_PW=$OLD_PW; ok "admin password: the one set in the admin panel (kept)"
 elif [ $YES -eq 1 ]; then
   if [ -n "$OLD_PW" ]; then ADMIN_PW=$OLD_PW; ok "admin password: kept"
   else GENERATED_PW=1; ADMIN_PW=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 20 || true); ok "admin password: generated (shown at the end)"; fi
 else
-  hint=$([ -n "$OLD_PW" ] && echo "Enter = keep the current one" || echo "Enter = generate a random one")
+  if [ $P_PASSWORD -eq 1 ]; then hint="Enter = keep the one set in the admin panel"
+  elif [ -n "$OLD_PW" ]; then hint="Enter = keep the current one"
+  else hint="Enter = generate a random one"; fi
   read -r -s -p "  Admin panel password (Ctrl+Alt+A on the web) [$hint]: " ADMIN_PW < $TTY || true; echo
-  if [ -z "$ADMIN_PW" ] && [ -n "$OLD_PW" ]; then ADMIN_PW=$OLD_PW
+  [ -n "$ADMIN_PW" ] && NEW_PW=1
+  if [ -z "$ADMIN_PW" ] && { [ -n "$OLD_PW" ] || [ $P_PASSWORD -eq 1 ]; }; then ADMIN_PW=$OLD_PW
   elif [ -z "$ADMIN_PW" ]; then GENERATED_PW=1; ADMIN_PW=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 20 || true)
   elif [ ${#ADMIN_PW} -lt 8 ]; then warn "short password: fine for testing, change it for a public server"; fi
 fi
+# the panel's password (a hash in the data directory) wins over this one; never leave the variable empty
+[ -n "$ADMIN_PW" ] || ADMIN_PW=$(tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 20 || true)
+if [ $NEW_PW -eq 1 ]; then PW_NOTE="new$([ $P_PASSWORD -eq 1 ] && echo ", replaces the one set in the admin panel" || true)"
+elif [ $P_PASSWORD -eq 1 ]; then PW_NOTE="the one set in the admin panel"
+elif [ $GENERATED_PW -eq 1 ]; then PW_NOTE="generated (shown at the end)"
+else PW_NOTE="kept"; fi
 
 echo
 echo "  Optional AI moderation: a small safety model (Qwen3Guard-Gen-0.6B via llama.cpp, ~0.5 GB download) classifies"
@@ -236,12 +284,12 @@ if ask_yn "Install the local AI moderation model" "$AI_DEF"; then
   CUR_AI_PORT=$(grep -oE -- '--port [0-9]+' $AI_UNIT 2>/dev/null | awk '{print $2}' || true)
   CUR_AI_T=$(grep -oE -- ' -t [0-9]+' $AI_UNIT 2>/dev/null | awk '{print $2}' || true)
   while :; do
-    ask AI_PORT "AI model port (local only, 127.0.0.1)" "${TS_AI_PORT:-${CUR_AI_PORT:-8091}}"
+    ask AI_PORT "AI model port (local only, 127.0.0.1)" "${TS_AI_PORT:-${P_AI_PORT:-${CUR_AI_PORT:-8091}}}"
     valid_port "$AI_PORT" && [ "$AI_PORT" != "$WEB_PORT" ] && [ "$AI_PORT" != "$DHT_PORT" ] && break
     [ $YES -eq 1 ] && die "invalid TS_AI_PORT: $AI_PORT"; warn "a free port different from the web and DHT ports"
   done
   while :; do
-    ask AI_THREADS "CPU threads for the model" "${TS_AI_THREADS:-${CUR_AI_T:-1}}"
+    ask AI_THREADS "CPU threads for the model" "${TS_AI_THREADS:-${P_AI_THREADS:-${CUR_AI_T:-1}}}"
     [[ "$AI_THREADS" =~ ^[0-9]+$ ]] && [ "$AI_THREADS" -ge 1 ] && break
     [ $YES -eq 1 ] && die "invalid TS_AI_THREADS"; warn "a positive number"
   done
@@ -255,7 +303,7 @@ AUTO_BUDGET=$(( MEM_TOTAL * PCT / 100 )); [ $AUTO_BUDGET -lt 256 ] && AUTO_BUDGE
 echo "  Memory budget: the program memory the search service may use. Above 75 % of it the crawler slows down and"
 echo "  memory is released; systemd also stops the service from ever taking the whole machine/container (${MEM_TOTAL} MB)."
 while :; do
-  DEF=${TS_MEM_BUDGET:-$(unit_arg mem-budget || true)}
+  DEF=${TS_MEM_BUDGET:-${P_MEM_BUDGET:-$(unit_arg mem-budget || true)}}
   ask MEM_BUDGET "Memory budget in MB" "${DEF:-$AUTO_BUDGET}"
   [[ "$MEM_BUDGET" =~ ^[0-9]+$ ]] && [ "$MEM_BUDGET" -ge 128 ] && break
   [ $YES -eq 1 ] && die "invalid TS_MEM_BUDGET: $MEM_BUDGET"
@@ -269,21 +317,21 @@ read -r SUG_PROBES SUG_SPEED SUG_CONNS <<< "$(suggest_sizing $CORES $MEM_BUDGET)
 echo "  Crawler capacity: suggested for $CORES core(s) and a ${MEM_BUDGET} MB budget. More probe slots and connection"
 echo "  attempts = more torrents indexed and more health scans per hour (network load, little CPU/RAM)."
 while :; do
-  DEF=${TS_MAX_PROBES:-$(unit_arg max-probes || true)}
+  DEF=${TS_MAX_PROBES:-${P_MAX_PROBES:-$(unit_arg max-probes || true)}}
   ask MAX_PROBES "Simultaneous probes (metadata downloads + health scans)" "${DEF:-$SUG_PROBES}"
   in_range "$MAX_PROBES" 1 5000 && break
   [ $YES -eq 1 ] && die "invalid TS_MAX_PROBES: $MAX_PROBES (1-5000)"
   warn "a number between 1 and 5000, please"
 done
 while :; do
-  DEF=${TS_CONNECTION_SPEED:-$(unit_arg connection-speed || true)}
+  DEF=${TS_CONNECTION_SPEED:-${P_CONN_SPEED:-$(unit_arg connection-speed || true)}}
   ask CONN_SPEED "Peer connection attempts per second (all probes together)" "${DEF:-$SUG_SPEED}"
   in_range "$CONN_SPEED" 1 1000 && break
   [ $YES -eq 1 ] && die "invalid TS_CONNECTION_SPEED: $CONN_SPEED (1-1000)"
   warn "a number between 1 and 1000, please"
 done
 while :; do
-  DEF=${TS_CONNECTIONS_LIMIT:-$(unit_arg connections-limit || true)}
+  DEF=${TS_CONNECTIONS_LIMIT:-${P_CONN_LIMIT:-$(unit_arg connections-limit || true)}}
   ask CONN_LIMIT "Peer connections open at once" "${DEF:-$SUG_CONNS}"
   in_range "$CONN_LIMIT" 100 100000 && break
   [ $YES -eq 1 ] && die "invalid TS_CONNECTIONS_LIMIT: $CONN_LIMIT (100-100000)"
@@ -319,6 +367,8 @@ if [ "$MAX_PROBES" -lt "$SUG_PROBES" ] || [ "$CONN_SPEED" -lt "$SUG_SPEED" ]; th
   warn "suggested for $CORES core(s): $SUG_PROBES probes, $SUG_SPEED attempts/s, $SUG_CONNS connections (TS_MAX_PROBES=$SUG_PROBES TS_CONNECTION_SPEED=$SUG_SPEED)"
 fi
 echo "  memory: budget ${MEM_BUDGET} MB (systemd: reclaim above ${MEM_HIGH} MB, hard limit ${MEM_MAX} MB incl. file cache)"
+echo "  admin password: $PW_NOTE"
+[ -n "$P_LIST" ] && echo "  configured in the admin panel:$P_LIST  (TS_* variables and your answers win)"
 if [ $INSTALL_AI = y ]; then echo "  AI moderation model: llama.cpp + Qwen3Guard-Gen-0.6B on 127.0.0.1:$AI_PORT ($AI_THREADS thread(s); off until enabled in Admin)"; fi
 [ $YES -eq 1 ] || ask_yn "Install with these settings" y || { echo "Cancelled: nothing was changed."; exit 0; }
 
@@ -425,6 +475,21 @@ else
   tail -n 40 /tmp/ts-upgrade.log
   [ "${BK:-}" ] && warn "your data before this update is in $BK"
   die "the data conversion failed (log above, full log in /tmp/ts-upgrade.log). The service was left stopped."
+fi
+# Admin panel: the unit written below now carries the installer's settings, so their panel values are dropped (the
+# panel then shows these values as coming from the unit); the other panel settings stay. A password given now
+# replaces the one changed in the panel.
+PANEL_KEYS=(host web_port dht_port max_probes connection_speed connections_limit mem_budget)
+[ $INSTALL_AI = y ] && PANEL_KEYS+=(ai_port ai_threads)
+if "${RUNAS[@]}" "$VENV/bin/python" "$DIR/tools.py" settings reset "${PANEL_KEYS[@]}" --data "$DATA" >/tmp/ts-settings.log 2>&1; then
+  [ -n "$P_LIST" ] && ok "admin panel settings applied to the service unit"
+else
+  warn "could not update the admin panel settings (/tmp/ts-settings.log); the panel values still win at start"
+fi
+if [ $NEW_PW -eq 1 ] && [ $P_PASSWORD -eq 1 ]; then
+  "${RUNAS[@]}" "$VENV/bin/python" "$DIR/tools.py" settings clear-password --data "$DATA" >/dev/null 2>&1 \
+    && ok "the admin password changed in the panel was replaced by the new one" \
+    || warn "could not remove $DATA/admin_password.hash: the panel's password still wins"
 fi
 
 # ------------------------------------------------------------------ admin password + systemd unit
@@ -666,7 +731,8 @@ echo "  Admin panel: press Ctrl+Alt+A on the web."
 if [ $AI_OK = y ]; then echo "  AI moderation: installed and OFF. Switch it on in Admin -> AI moderation (test a few names first)."; fi
 [ $GENERATED_PW -eq 1 ] && echo "  Admin password: ${B}$ADMIN_PW${N}   (saved in $ENVFILE, readable by root only)"
 echo "  Logs:    journalctl -u $SERVICE -f"
-echo "  Config:  run this installer again (current settings are kept as defaults); uninstall: $0 --uninstall"
+echo "  Config:  Admin -> Settings (most apply at once; suggestions in Admin -> Overview), or run this installer again"
+echo "           (the panel's and the current settings are the defaults); uninstall: $0 --uninstall"
 if [ "$HOST" != 127.0.0.1 ] && [ "$HOST" != "::1" ]; then
   echo
   warn "The web is reachable from the network over plain HTTP: the admin password travels unencrypted."

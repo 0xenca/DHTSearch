@@ -21,6 +21,8 @@ Never write public domains, deployment hosts/IPs, admin passwords or any other c
   `tools.py upgrade` (idempotent, offline) and, as a safety net, into the service's first start.
 - `install.sh` must do the whole update by itself: code (rsync), system packages, pip dependencies (`--upgrade`), self-test,
   data conversion (`tools.py upgrade` as the service user, with the service stopped), restart. Check with `bash -n install.sh`.
+- **Every `install.sh` option has an entry in `settings.SPEC`** (env `TS_*`, apply `live`/`restart`/`installer`) so it can be
+  seen and changed in Admin → Settings; a new installer question needs its SPEC row, its `parse_panel` case and its precedence.
 - Installer inputs: every value read from the installed unit goes through `trim()`/`unit_line()`/`unit_arg()` (CR and
   blanks removed) and every answer is validated **before** the first change to the system (user name, ports, sizes).
 - Never commit `__pycache__/` or `*.pyc` (ignored in `.gitignore`).
@@ -54,7 +56,9 @@ CI (`.github/workflows/tests.yml`) runs every `tests/test_*.py` except `test_mig
 | `search.py` | Query parser/operators, filters, sorting, ranking, facets, related; works on whole columns |
 | `segindex.py` | Log-structured inverted index on disk (`data/index/`) |
 | `stats.py` | Persistent counters, history tiers (`raw` 10 s · 24 h, `m5` 5 min · 30 d), HyperLogLog, uptime runs / 30-day availability |
-| `admin.py`, `hiderules.py`, `aimod.py`, `peers.py` | Admin panel API, hide rules, AI moderation (local llama.cpp model), peers per torrent |
+| `admin.py`, `hiderules.py`, `aimod.py`, `peers.py` | Admin panel API (incl. `/config`, `/config/reset`, `/password`, `/restart`), hide rules, AI moderation (local llama.cpp model), peers per torrent |
+| `settings.py` | Panel settings: `SPEC` (type, range, group, apply, env, CLI dest), `validate`/`check_consistency`, `settings.json`, password hash, auto-tune log, `Manager` (effective values, live apply, update/reset, describe) |
+| `advisor.py` | Suggestions, forecast, scaling table and auto-tune from a snapshot dict (pure functions + `Advisor.tick` called by the memory guard thread) |
 | `memguard.py`, `memstat.py` | Memory budget enforcement and accounting |
 | `metalog.py`, `jsonio.py`, `textutil.py`, `trackers.py` | Immutable metadata log, JSON helpers, text/categories, default trackers |
 | `verify.py` | Independent pure-Python seeder verification (scrape, announce, DHT, handshakes) |
@@ -68,7 +72,8 @@ CI (`.github/workflows/tests.yml`) runs every `tests/test_*.py` except `test_mig
 `meta.log` (immutable metadata), `names.dat`, `state.bin` (+`.prev`, column checkpoint; its JSON header carries extras such as
 `conf_backfill`), `health-N.wal`, `health.bin` + `health.strings`, `index/`, `hashes.json(l)`, `hidden.json`, `stats.json`,
 `history_raw.jsonl`, `history_m5.jsonl`, `nodes.json`, `blocklist.txt`, `hidden_rules.json`, `peers.jsonl` (IPs: personal data),
-`ai.json`, `admin_secret.key` (secret). `history_h1.jsonl` belongs to ≤ 4.4 and is deleted.
+`ai.json`, `admin_secret.key` (secret), `settings.json` (panel settings), `admin_password.hash` (panel password, 0600),
+`autotune.jsonl`. `history_h1.jsonl` belongs to ≤ 4.4 and is deleted.
 WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` light (batch-scrape) result.
 
 ## Health model (4.5)
@@ -118,12 +123,32 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   `runs_since` marks since when they are known (rebuilt from `m5`/`raw` history the first time). `uptime_30d()` gives
   `availability_30d`, `uptime_30d`, `window_30d`, `downtimes_30d`, `outages_30d`; the running session's range reaches "now".
 
+## Admin settings, advice and auto-tune (4.7)
+
+- Precedence: service = panel (`data/settings.json`) > command line; installer = `TS_*` > panel > unit > suggested. `app.main` applies
+  the panel over `args` right after parsing (`SET.unit_values` keeps the unit's values for "reset" and the source column). A busy
+  panel web port falls back to the unit's (`_can_listen`, note in the panel). After writing the unit, `install.sh` runs
+  `tools.py settings reset` for the keys it manages (the unit carries them) and `clear-password` when a new password was given.
+- Apply: `live` via `Manager.apply_live` (crawler `apply_setting`, store `queue_max`, guard budget, `scraper_pps` hook),
+  `restart` (pending until restart; `/api/admin/restart` only under systemd: SIGUSR1 → exit 75 → `Restart=on-failure`),
+  `installer` (AI port/threads). `Manager.update` validates everything before saving anything. `mem_budget` ≤ half the memory limit.
+- Password: `admin_password.hash` (PBKDF2) wins over `TS_ADMIN_PASSWORD`; `admin._set_password_state` derives the session tag from it,
+  so a change ends every other session (the changing one gets the new tag).
+- Advisor: `measures` (1 h / 24 h history: `chk`, `torrents`, `cpu`, `loop_ms`, `rprobes`, `mem_mb`, `overdue`), `suggest` (keyed and
+  `safe` → auto-tune may apply), `advice` (warnings, no key), `forecast`, `scaling` (2/4/8 cores, `suggest_sizing` = install.sh's,
+  `tests/test_advisor.py` checks parity). Auto-tune: `AUTOTUNE_GAP` 30 min, one safe step (step downs first), undo within
+  `UNDO_WINDOW` when the brake or guard trips, then `UNDO_COOLOFF` 6 h before raising that key again.
+- History gauges `mem_mb` and `rprobes` (4.7) feed the memory trend and the measured scans per slot.
+- Admin UI: sub-tabs (`SUBTABS`, `localStorage.admSub`); only the visible one loads/refreshes; settings refresh is skipped while the form has
+  unsaved edits (`CFG.dirty`).
+
 ## Frontend conventions
 
 - Auto-refresh is global and **off by default**: `<select id="auto-refresh">` + `#refresh-now` in the header of every page,
   stored in `localStorage.autoRefresh`; each page registers one handler with `autoRefresh.set(fn)` (search re-runs silently
   keeping scroll and expanded rows and never while typing; analytics `loadStats`; torrent page repaints only the health cards;
   admin `window.onAdminRefresh`). Nothing else may poll on a timer.
+- Admin panel styles: `.adm-tabs`, `.adm-sg` + `.sev` (bad/warn/info), `.adm-fc`, `.adm-scale`, `.adm-set`, `.adm-help` (`<details>`).
 - Results are a dense table (`resultsTable`/`resultRows` in `app.js`); expanded rows survive refreshes (`openRows`).
 - Analytics cards are built once (`DEFS` in `app.js`) and repainted in place; kinds: line, bars, top, life, coverage, matrix.
 - Same CSS variables for light and dark themes; compact overrides live at the end of `style.css`.

@@ -38,6 +38,15 @@ from sysload import CpuMeter, LoopBrake  # noqa: E402
 BOOTSTRAP = "router.bittorrent.com:6881,router.utorrent.com:6881,dht.transmissionbt.com:6881,dht.libtorrent.org:25401"
 
 
+def _mem_mb():
+    """Program memory (anonymous RSS, MB) for the history: the advisor's memory trend (advisor.py)."""
+    try:
+        from memstat import process_memory
+        return process_memory().get("rss_anon_mb") or 0
+    except Exception:
+        return 0
+
+
 def _val(obj, name, default=None):
     """Attribute or zero-argument method (bindings differ between versions)."""
     try:
@@ -672,6 +681,20 @@ class Crawler(threading.Thread):
             log.debug("apply_settings: %s", e)
         self.live["memory_level"] = level
 
+    def apply_setting(self, key, value):
+        """A setting changed in the admin panel (settings.py), applied at once."""
+        self.cfg[key] = value
+        try:
+            if key == "connection_speed" and self.ses is not None:
+                self.ses.apply_settings({"connection_speed": int(value)})
+            elif key == "connections_limit" and self.ses is not None:
+                lim = int(int(value) * (1.0, 0.5, 0.25)[self.mem_level])
+                self.ses.apply_settings({"connections_limit": max(lim, 50)})
+        except Exception as e:
+            log.debug("apply_settings %s: %s", key, e)
+        if key == "probe_timeout":
+            self._update_timeout()
+
     def _note_loop(self, ms):
         before = self.brake.factor
         f = self.brake.note(ms)
@@ -942,6 +965,7 @@ class Crawler(threading.Thread):
             "verified": a["health_verified"],
             "chk": a["counters"].get("health_checks", 0), "overdue": a["checks"]["coverage"]["overdue"],
             "cpu": lv.get("cpu", 0), "cpu_cores": lv.get("cpu_cores", 0), "loop_ms": lv.get("loop_ms", 0),
+            "mem_mb": _mem_mb(), "rprobes": sum(1 for j in self.jobs.values() if j.kind == "refresh"),
         })
 
     def snapshot(self):

@@ -200,6 +200,13 @@ def main():
         raise SystemExit(selftest())
 
     data_dir = args.data_dir or os.path.join(ROOT, "data-demo" if args.demo else "data")
+    os.makedirs(data_dir, exist_ok=True)
+    import settings as SET
+    unit = SET.unit_values(args)                       # the options of the systemd unit / command line…
+    panel = SET.load(data_dir)                         # …and what was saved in the admin panel, which wins
+    over = SET.apply_to_args(args, panel)
+    if over:
+        logging.info("admin panel settings over the unit's: %s", ", ".join(f"{k}={panel[k]} (unit {v})" for k, v in over.items()))
     t0 = time.time()
     store = Store(data_dir, {"enabled": not args.no_peers, "ttl_days": args.peer_ttl_days, "max_entries": args.peer_max,
                              "persist_dht": args.persist_dht_peers, "keep_dht": args.keep_dht_peers})
@@ -207,8 +214,9 @@ def main():
     STATE["store"] = store
     from aimod import AIModerator
     ai = STATE["ai"] = AIModerator(store, data_dir)
-    admin.init(app, lambda: STATE["store"], args.admin_password, data_dir, lambda: STATE.get("crawler"), lambda: STATE.get("ai"))
-    if args.admin_password == "admin":
+    admin.init(app, lambda: STATE["store"], args.admin_password, data_dir, lambda: STATE.get("crawler"), lambda: STATE.get("ai"),
+               lambda: STATE.get("settings"), lambda: STATE.get("advisor"))
+    if args.admin_password == "admin" and not SET.read_password_hash(data_dir):
         logging.warning("admin panel with the DEFAULT password (\"admin\"). Change it with --admin-password "
                         "or TS_ADMIN_PASSWORD%s", " — and you are listening on " + args.host + "!" if args.host not in ("127.0.0.1", "localhost", "::1") else "")
     trim_memory()
@@ -218,7 +226,9 @@ def main():
 
     if args.demo:
         from demo import DemoCrawler
-        crawler = DemoCrawler(store)
+        crawler = DemoCrawler(store, {k: getattr(args, k) for k in ("max_probes", "connection_speed", "connections_limit",
+                                                                     "probe_timeout", "nopeer_giveup", "refresh_share",
+                                                                     "refresh_share_max", "sample_qps", "bep51_buffer")})
         STATE["mode"] = "demo"
     else:
         from crawler import Crawler, lt
@@ -233,18 +243,37 @@ def main():
                                   "connections_limit": args.connections_limit})
     STATE["crawler"] = crawler
     crawler.start()
-    scraper = None
-    if not args.demo and not args.no_trackers and args.batch_scrape_pps > 0:
-        from scraper import BatchScraper, udp_trackers
-        scraper = STATE["scraper"] = BatchScraper(store, lambda: udp_trackers(crawler.cfg["trackers"], crawler.tracker_stats),
-                                                  args.batch_scrape_pps, live=crawler.live)
-        scraper.start()
+    def scraper_pps(pps):
+        """Starts the batch scrape, or changes its rate (0 = paused): at startup and from the admin panel."""
+        sc = STATE.get("scraper")
+        if sc is not None:
+            sc.pps = float(pps)
+        elif pps > 0 and not args.demo and not args.no_trackers:
+            from scraper import BatchScraper, udp_trackers
+            sc = STATE["scraper"] = BatchScraper(store, lambda: udp_trackers(crawler.cfg["trackers"], crawler.tracker_stats),
+                                                 pps, live=crawler.live)
+            sc.start()
+    scraper_pps(args.batch_scrape_pps)
     from memguard import MemGuard
     guard = STATE["guard"] = MemGuard(store, lambda: STATE.get("crawler"), args.mem_budget)
     guard.start()
     logging.info("memory guard: budget %d MB%s (program now %s MB)", guard.budget, " (auto)" if guard.auto else "",
                  process_memory().get("rss_anon_mb"))
     ai.start()                                     # does nothing until it is enabled in the admin panel
+    port = args.port
+    if not _can_listen(args.host, port) and port != unit.get("web_port") and _can_listen(args.host, unit.get("web_port")):
+        logging.error("web port %s (admin panel) is busy: listening on the unit's port %s instead", port, unit.get("web_port"))
+        port = unit.get("web_port")
+    mgr = STATE["settings"] = SET.Manager(data_dir, unit, {"host": args.host, "web_port": port, "dht_port": args.dht_port},
+                                         {"crawler": lambda: STATE.get("crawler"), "store": lambda: STATE.get("store"),
+                                          "guard": lambda: STATE.get("guard"), "scraper_pps": scraper_pps})
+    if port != args.port:
+        mgr.notes.append(f"The web port {args.port} saved in the panel was busy: listening on {port} (the unit's).")
+    from advisor import Advisor
+    STATE["advisor"] = guard.advisor = Advisor({    # suggestions + forecast (admin panel); auto-tune in the guard's thread
+        "store": lambda: STATE.get("store"), "crawler": lambda: STATE.get("crawler"), "guard": lambda: STATE.get("guard"),
+        "settings": lambda: STATE.get("settings"), "data_dir": data_dir, "default_password": admin.default_password,
+        "uptime": lambda: time.time() - STATE["started"]})
 
     stop = threading.Event()
     threading.Thread(target=_flusher, args=(store, stop), daemon=True).start()
@@ -254,17 +283,35 @@ def main():
         guard.stop()
         ai.stop()
         crawler.stop()
-        if scraper is not None:
-            scraper.stop()
+        if STATE.get("scraper") is not None:
+            STATE["scraper"].stop()
         time.sleep(0.5)
         store.close()
     atexit.register(shutdown)
     # systemctl stop sends SIGTERM: turn it into a normal exit so atexit flushes everything
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    # restart from the admin panel: flush (atexit) and exit with a code systemd's Restart=on-failure restarts
+    if hasattr(signal, "SIGUSR1"):
+        signal.signal(signal.SIGUSR1, lambda *_: sys.exit(75))
 
     logging.info("DHT Search %s (%s) · web on http://%s:%s   (data in %s, mode %s)", __version__, VERSION_DATE,
-                 args.host, args.port, data_dir, STATE["mode"])
-    app.run(host=args.host, port=args.port, threaded=True, debug=False)
+                 args.host, port, data_dir, STATE["mode"])
+    app.run(host=args.host, port=port, threaded=True, debug=False)
+
+
+def _can_listen(host, port):
+    """Can the web server bind host:port? (A port saved in the panel may be taken: fall back instead of crash-looping.)"""
+    import socket
+    if not port:
+        return False
+    try:
+        fam = socket.AF_INET6 if ":" in str(host) else socket.AF_INET
+        with socket.socket(fam, socket.SOCK_STREAM) as s:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind((host, int(port)))
+        return True
+    except OSError:
+        return False
 
 
 if __name__ == "__main__":

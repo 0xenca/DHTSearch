@@ -7,6 +7,11 @@ Maintenance tools for the data directory (stop the service first for anything th
   python tools.py export-v3  [--data DIR] [--apply]       ROLL BACK to 3.x: writes torrents.jsonl (3.x format) and moves the
                                                           4.x files to DIR/v4-moved-<date>/ (nothing is deleted)
   python tools.py export-v3 --legacy-categories --apply   the same for 2.x (Spanish category names)
+  python tools.py settings show [--shell] [--data DIR]    settings saved in the admin panel (data/settings.json);
+                                                          --shell: TS_*=value lines for install.sh (validated)
+  python tools.py settings set KEY=VALUE… [--data DIR]    writes settings (install.sh, with the final answers)
+  python tools.py settings reset KEY… [--data DIR]        forgets panel values (install.sh: the unit now carries them)
+  python tools.py settings clear-password [--data DIR]    forgets the admin password changed in the panel
 
 Starting 4.x again on the rolled-back directory converts torrents.jsonl again (whatever 3.x indexed meanwhile is kept).
 """
@@ -182,16 +187,68 @@ def match_owner(paths, ref_dir):
                     pass
 
 
+def settings_cmd(dst, args, shell=False):
+    import settings as SET
+    sub = args[0] if args else "show"
+    if sub == "show":
+        vals = SET.load(dst) if os.path.isdir(dst) else {}
+        has_pw = bool(SET.read_password_hash(dst)) if os.path.isdir(dst) else False
+        if shell:
+            for line in SET.shell_lines(vals):
+                print(line)
+            if has_pw:
+                print("TS_PANEL_PASSWORD=1")
+        else:
+            print(json.dumps({"values": vals, "panel_password": has_pw}, indent=2))
+        return vals
+    if sub == "set":
+        vals = SET.load(dst)
+        for kv in args[1:]:
+            k, sep, v = kv.partition("=")
+            if not sep:
+                raise SystemExit(f"settings set: KEY=VALUE expected, got {kv!r}")
+            try:
+                vals[k] = SET.validate(k, v)
+            except SET.SettingError as e:
+                raise SystemExit(f"settings set: {e}")
+        try:
+            SET.check_consistency(vals)
+        except SET.SettingError as e:
+            raise SystemExit(f"settings set: {e}")
+        SET.save(dst, vals)
+        match_owner([os.path.join(dst, SET.FILE)], dst)
+        print(json.dumps({"values": vals}, indent=2))
+        return vals
+    if sub == "reset":
+        vals = SET.load(dst)
+        for k in args[1:]:
+            if k not in SET.SPEC:
+                raise SystemExit(f"settings reset: unknown setting {k!r}")
+            vals.pop(k, None)
+        SET.save(dst, vals)
+        match_owner([os.path.join(dst, SET.FILE)], dst)
+        print(json.dumps({"values": vals}, indent=2))
+        return vals
+    if sub == "clear-password":
+        print("panel password removed" if SET.clear_password(dst) else "no panel password")
+        return {}
+    raise SystemExit(f"settings: unknown subcommand {sub!r} (show | set | reset | clear-password)")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="DHT Search data tools", formatter_class=argparse.RawDescriptionHelpFormatter,
                                  epilog=__doc__)
-    ap.add_argument("command", choices=["info", "export-v3", "upgrade"])
+    ap.add_argument("command", choices=["info", "export-v3", "upgrade", "settings"])
+    ap.add_argument("args", nargs="*", help="settings: show | set KEY=VALUE… | reset KEY… | clear-password")
+    ap.add_argument("--shell", action="store_true", help="settings show: TS_*=value lines")
     ap.add_argument("--data", default=os.path.join(ROOT, "data"))
     ap.add_argument("--apply", action="store_true", help="write (without it: dry run)")
     ap.add_argument("--legacy-categories", action="store_true", help="Spanish category names (for 2.x)")
     ap.add_argument("--force", action="store_true", help="skip the 'service is running' check")
     a = ap.parse_args(argv)
     dst = os.path.abspath(a.data)
+    if a.command == "settings":
+        return settings_cmd(dst, a.args, a.shell)
     if a.command == "info":
         rep = info(dst)
     elif a.command == "upgrade":

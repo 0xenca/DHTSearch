@@ -1,0 +1,396 @@
+"""
+Settings editable from the admin panel (data/settings.json).
+
+EVERY option of install.sh has an entry in SPEC (CLAUDE.md rule): the panel shows them all, the service applies
+data/settings.json over the command-line options of its systemd unit when it starts, and install.sh reads it (as the
+default of each question, after an explicit TS_* variable) and writes the final answers back, so unit and panel agree.
+
+When a setting takes effect (`apply`):
+  live       at once (crawler, batch scrape, memory guard, store) and at every start
+  restart    when the service restarts (listening address and ports: the web port falls back to the unit's if busy)
+  installer  the next time install.sh runs (local AI model server: its own systemd unit, written as root)
+
+The admin password changed in the panel is stored as a salted PBKDF2 hash in data/admin_password.hash (0600) and wins
+over --admin-password / TS_ADMIN_PASSWORD until install.sh is given a new one.
+"""
+import hashlib
+import hmac
+import ipaddress
+import json
+import logging
+import os
+import time
+
+from jsonio import atomic_write, load_json
+
+log = logging.getLogger("settings")
+
+FILE, PWD_FILE, AUTOTUNE_LOG = "settings.json", "admin_password.hash", "autotune.jsonl"
+PWD_MIN = 10
+PBKDF2_ITER = 200_000
+
+# key, type, min, max, group, apply, installer variable, argparse dest (None = not a service option), label, help
+_S = [
+    ("max_probes", int, 1, 5000, "Crawler", "live", "TS_MAX_PROBES", "max_probes", "Simultaneous probes",
+     "Metadata downloads + health scans at once. The main capacity knob: network load, little CPU/RAM."),
+    ("connection_speed", int, 1, 1000, "Crawler", "live", "TS_CONNECTION_SPEED", "connection_speed", "Connection attempts / s",
+     "Peer connection attempts per second for all probes together."),
+    ("connections_limit", int, 100, 100000, "Crawler", "live", "TS_CONNECTIONS_LIMIT", "connections_limit", "Connections at once",
+     "Peer connections open at once (each costs some memory; the memory guard lowers it under pressure)."),
+    ("probe_timeout", int, 20, 600, "Crawler", "live", None, "probe_timeout", "Max metadata wait (s)",
+     "Longest wait for metadata; the effective timeout adapts to recent successes (≥ 30 s)."),
+    ("nopeer_giveup", int, 0, 600, "Crawler", "live", None, "nopeer_giveup", "Give up without peers (s)",
+     "Abandon a probe that has no candidate peer at all after this many seconds (0 = never)."),
+    ("refresh_share", float, 0.0, 0.9, "Health scans", "live", None, "refresh_share", "Re-scan share (base)",
+     "Share of probe slots for health re-scans while almost nothing is overdue."),
+    ("refresh_share_max", float, 0.0, 0.9, "Health scans", "live", None, "refresh_share_max", "Re-scan share (max)",
+     "Share reached when ≥ 20 % of the catalogue is overdue (linear in between)."),
+    ("batch_scrape_pps", float, 0.0, 20.0, "Health scans", "live", None, "batch_scrape_pps", "Batch scrape packets / s",
+     "UDP scrape packets (70 torrents each) per second to each tracker; 0 = off."),
+    ("sample_qps", float, 0.0, 100.0, "Discovery", "live", None, "sample_qps", "BEP 51 queries / s",
+     "DHT sampling queries per second (discovery of new infohashes)."),
+    ("bep51_buffer", int, 0, 100000, "Discovery", "live", None, "bep51_buffer", "BEP 51 buffer",
+     "Stop sampling while this many sampled hashes wait (0 = always sample)."),
+    ("queue_max", int, 100, 100000, "Discovery", "live", None, "queue_max", "Queue size (each)",
+     "Pending infohashes kept per queue (4 queues); the oldest are dropped when full."),
+    ("mem_budget", int, 0, 65536, "Memory", "live", "TS_MEM_BUDGET", "mem_budget", "Memory budget (MB)",
+     "Program memory the service may use; the memory guard slows the crawler above 75 %. 0 = automatic."),
+    ("autotune", bool, None, None, "Automation", "live", None, None, "Auto-tune",
+     "Apply the safe suggestions by itself (one step at most every 30 min, undone if CPU or memory suffer)."),
+    ("host", str, None, None, "Network", "restart", "TS_HOST", "host", "Listen on",
+     "Web listening address: 0.0.0.0 every IPv4 interface, :: IPv4+IPv6, 127.0.0.1 behind a reverse proxy."),
+    ("web_port", int, 1, 65535, "Network", "restart", "TS_WEB_PORT", "port", "Web port (TCP)",
+     "Run install.sh afterwards to open the firewall."),
+    ("dht_port", int, 1, 65535, "Network", "restart", "TS_DHT_PORT", "dht_port", "DHT port (UDP/TCP)",
+     "Forward it on the router; run install.sh afterwards to open the firewall."),
+    ("ai_port", int, 1, 65535, "AI model server", "installer", "TS_AI_PORT", None, "AI model port",
+     "Port of the local llama.cpp server (127.0.0.1). Applied by install.sh."),
+    ("ai_threads", int, 1, 64, "AI model server", "installer", "TS_AI_THREADS", None, "AI model threads",
+     "CPU threads of the local model server. Applied by install.sh."),
+]
+SPEC = {k: {"key": k, "type": t, "min": lo, "max": hi, "group": g, "apply": ap, "env": env, "dest": dest,
+            "label": lab, "help": hlp} for k, t, lo, hi, g, ap, env, dest, lab, hlp in _S}
+LIVE = tuple(k for k, s in SPEC.items() if s["apply"] == "live")
+GROUPS = tuple(dict.fromkeys(s["group"] for s in SPEC.values()))
+
+
+class SettingError(ValueError):
+    pass
+
+
+def validate(key, value, limits=None):
+    """The value converted to its type, or SettingError. limits = {key: max} narrows a maximum (e.g. memory)."""
+    s = SPEC.get(key)
+    if s is None:
+        raise SettingError(f"unknown setting: {key}")
+    t = s["type"]
+    if t is bool:
+        if isinstance(value, bool):
+            return value
+        if str(value).strip().lower() in ("1", "true", "yes", "y", "on"):
+            return True
+        if str(value).strip().lower() in ("0", "false", "no", "n", "off"):
+            return False
+        raise SettingError(f"{key}: expected true/false")
+    if t is str:
+        v = str(value).strip()
+        if key == "host":
+            try:
+                ipaddress.ip_address(v)
+            except ValueError:
+                raise SettingError(f"{key}: an IP address (0.0.0.0, ::, 127.0.0.1…)") from None
+        return v
+    try:
+        if isinstance(value, bool):
+            raise ValueError
+        v = t(str(value).strip()) if t is int else float(value)
+        if t is int and isinstance(value, float) and value != int(value):
+            raise ValueError
+    except (TypeError, ValueError):
+        raise SettingError(f"{key}: expected a {'whole ' if t is int else ''}number") from None
+    if v != v:                                                      # NaN
+        raise SettingError(f"{key}: expected a number")
+    hi = s["max"]
+    if limits and key in limits and limits[key] is not None:
+        hi = min(hi, limits[key])
+    if v < s["min"] or v > hi:
+        raise SettingError(f"{key}: between {s['min']} and {hi}")
+    if key == "mem_budget" and 0 < v < 128:
+        raise SettingError("mem_budget: 0 (automatic) or at least 128 MB")
+    return round(v, 3) if t is float else v
+
+
+def check_consistency(values):
+    """Cross-checks of a full set of values (ports must differ)."""
+    ports = [(k, values.get(k)) for k in ("web_port", "dht_port", "ai_port") if values.get(k) is not None]
+    seen = {}
+    for k, p in ports:
+        if p in seen:
+            raise SettingError(f"{k} and {seen[p]} must be different ports")
+        seen[p] = k
+    sh, sm = values.get("refresh_share"), values.get("refresh_share_max")
+    if sh is not None and sm is not None and sm < sh:
+        raise SettingError("refresh_share_max must be at least refresh_share")
+
+
+def load(data_dir):
+    """The settings saved in the panel ({key: value}); unknown or invalid entries are ignored (and logged)."""
+    raw = load_json(os.path.join(data_dir, FILE), {})
+    out = {}
+    for k, v in (raw.get("values", {}) if isinstance(raw, dict) else {}).items():
+        try:
+            out[k] = validate(k, v)
+        except SettingError as e:
+            log.warning("settings.json: %s (ignored)", e)
+    return out
+
+
+def save(data_dir, values):
+    clean = {k: validate(k, v) for k, v in values.items()}
+    atomic_write(os.path.join(data_dir, FILE), {"values": clean, "saved_at": int(time.time())})
+    return clean
+
+
+def apply_to_args(args, values):
+    """Startup: panel values over the command-line options. Returns {key: unit value} of what was overridden."""
+    unit = {}
+    for k, v in values.items():
+        dest = SPEC[k]["dest"]
+        if dest and hasattr(args, dest):
+            old = getattr(args, dest)
+            if old != v:
+                unit[k] = old
+                setattr(args, dest, v)
+    return unit
+
+
+def unit_values(args):
+    """{key: value} of the service options as given on the command line (before the panel)."""
+    return {k: getattr(args, s["dest"]) for k, s in SPEC.items() if s["dest"] and hasattr(args, s["dest"])}
+
+
+def shell_lines(values):
+    """install.sh: KEY=value lines for the installer variables (validated, no shell syntax possible)."""
+    out = []
+    for k, v in sorted(values.items()):
+        env = SPEC[k]["env"]
+        v = validate(k, v)
+        if env and (SPEC[k]["type"] is not str or all(c.isalnum() or c in ".:-_" for c in v)):
+            out.append(f"{env}={str(v).lower() if isinstance(v, bool) else v}")
+    return out
+
+
+# ------------------------------------------------------------------ admin password (hash in the data directory)
+def _pwd_path(data_dir):
+    return os.path.join(data_dir, PWD_FILE)
+
+
+def password_hash(pw, salt=None, it=PBKDF2_ITER):
+    salt = salt or os.urandom(16).hex()
+    return f"pbkdf2_sha256${it}${salt}${hashlib.pbkdf2_hmac('sha256', pw.encode(), salt.encode(), it).hex()}"
+
+
+def check_hash(stored, pw):
+    try:
+        _algo, it, salt, h = stored.split("$")
+        return hmac.compare_digest(password_hash(pw, salt, int(it)).split("$")[3], h)
+    except (ValueError, AttributeError):
+        return False
+
+
+def read_password_hash(data_dir):
+    try:
+        with open(_pwd_path(data_dir)) as f:
+            v = f.read().strip()
+        return v if v.startswith("pbkdf2_sha256$") else None
+    except OSError:
+        return None
+
+
+def set_password(data_dir, pw):
+    if len(pw) < PWD_MIN:
+        raise SettingError(f"the password needs at least {PWD_MIN} characters")
+    path = _pwd_path(data_dir)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(password_hash(pw) + "\n")
+    os.replace(tmp, path)
+    return read_password_hash(data_dir)
+
+
+def clear_password(data_dir):
+    try:
+        os.remove(_pwd_path(data_dir))
+        return True
+    except FileNotFoundError:
+        return False
+
+
+# ------------------------------------------------------------------ auto-tune log
+def log_autotune(data_dir, entry, keep=200):
+    path = os.path.join(data_dir, AUTOTUNE_LOG)
+    lines = read_autotune(data_dir, keep - 1)
+    lines.append(entry)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        for e in lines:
+            f.write(json.dumps(e, ensure_ascii=False, separators=(",", ":")) + "\n")
+    os.replace(tmp, path)
+
+
+def read_autotune(data_dir, n=200):
+    out = []
+    try:
+        with open(os.path.join(data_dir, AUTOTUNE_LOG), encoding="utf-8") as f:
+            for line in f:
+                try:
+                    out.append(json.loads(line))
+                except ValueError:
+                    pass
+    except OSError:
+        pass
+    return out[-n:] if n > 0 else []
+
+
+# ------------------------------------------------------------------ runtime (the running service)
+DEFAULTS = {"autotune": False, "ai_port": 8091, "ai_threads": 1}
+AI_UNIT = "/etc/systemd/system/torrent-search-ai.service"
+
+
+def ai_unit_values(path=AI_UNIT):
+    """Port and threads of the installed local AI model server (its unit is world-readable), or {}."""
+    import re
+    try:
+        with open(path) as f:
+            ex = next((ln for ln in f if ln.startswith("ExecStart=")), "")
+    except OSError:
+        return {}
+    out = {}
+    m = re.search(r"--port\s+(\d+)", ex)
+    if m:
+        out["ai_port"] = int(m.group(1))
+    m = re.search(r"\s-t\s+(\d+)", ex)
+    if m:
+        out["ai_threads"] = int(m.group(1))
+    return out
+
+
+class Manager:
+    """Settings of the running service: panel values over the unit's, applied live where possible.
+    unit = {key: value from the command line}; running = {key: value this process started with};
+    hooks = {"crawler": fn, "scraper_pps": fn(pps), "guard": fn, "store": fn} (callables, may return None)."""
+
+    def __init__(self, data_dir, unit, running=None, hooks=None, ai_unit=None):
+        self.dir = data_dir
+        self.unit = dict(unit or {})
+        self.unit.update(ai_unit if ai_unit is not None else ai_unit_values())
+        self.values = load(data_dir)
+        self.running = dict(running or {})
+        self.hooks = hooks or {}
+        self.notes = []                                  # startup notes for the panel (e.g. web port fallback)
+
+    def effective(self, key):
+        if key in self.values:
+            return self.values[key]
+        if key in self.unit:
+            return self.unit[key]
+        return DEFAULTS.get(key)
+
+    def all_effective(self):
+        return {k: self.effective(k) for k in SPEC}
+
+    def limits(self):
+        try:
+            from memguard import memory_limit_mb
+            lim = memory_limit_mb()
+        except Exception:
+            lim = None
+        return {"mem_budget": max(128, lim // 2) if lim else None}
+
+    def _hook(self, name):
+        fn = self.hooks.get(name)
+        try:
+            return fn() if fn else None
+        except Exception:
+            return None
+
+    def apply_live(self, key, value):
+        """Applies one live setting to the running objects."""
+        if SPEC[key]["apply"] != "live":
+            return False
+        if key == "queue_max":
+            st = self._hook("store")
+            if st is not None:
+                st.queue_max = int(value)
+        elif key == "mem_budget":
+            g = self._hook("guard")
+            if g is not None:
+                from memguard import auto_budget_mb
+                g.auto = not value
+                g.budget = int(value) if value else auto_budget_mb()
+        elif key == "batch_scrape_pps":
+            fn = self.hooks.get("scraper_pps")
+            if fn:
+                fn(float(value))
+        elif key == "autotune":
+            pass
+        else:
+            cr = self._hook("crawler")
+            if cr is not None and hasattr(cr, "apply_setting"):
+                cr.apply_setting(key, value)
+        return True
+
+    def update(self, changes, who="panel"):
+        """Validates EVERYTHING first (nothing is saved if one value is wrong), saves, applies the live ones.
+        Returns {"applied": [...], "restart": [...], "installer": [...]}."""
+        lim = self.limits()
+        clean = {k: validate(k, v, lim) for k, v in (changes or {}).items()}
+        merged = self.all_effective()
+        merged.update(clean)
+        check_consistency(merged)
+        self.values.update(clean)
+        save(self.dir, self.values)
+        out = {"applied": [], "restart": [], "installer": []}
+        for k, v in clean.items():
+            ap = SPEC[k]["apply"]
+            if ap == "live":
+                self.apply_live(k, v)
+                out["applied"].append(k)
+            elif ap == "restart":
+                out["restart"].append(k)
+            else:
+                out["installer"].append(k)
+        if clean:
+            log.info("settings changed (%s): %s", who, ", ".join(f"{k}={v}" for k, v in clean.items()))
+        return out
+
+    def reset(self, keys):
+        """Back to the unit's value (the panel value is forgotten)."""
+        keys = [k for k in keys if k in SPEC]
+        for k in keys:
+            self.values.pop(k, None)
+        save(self.dir, self.values)
+        for k in keys:
+            if SPEC[k]["apply"] == "live":
+                self.apply_live(k, self.effective(k))
+        return keys
+
+    def pending_restart(self):
+        return [k for k, s in SPEC.items() if s["apply"] == "restart" and k in self.running
+                and self.effective(k) != self.running[k]]
+
+    def describe(self):
+        rows = []
+        lim = self.limits()
+        for k, s in SPEC.items():
+            src = "panel" if k in self.values else "unit" if k in self.unit else "default"
+            hi = s["max"]
+            if lim.get(k) is not None:
+                hi = min(hi, lim[k])
+            rows.append({"key": k, "label": s["label"], "help": s["help"], "group": s["group"], "apply": s["apply"],
+                         "type": s["type"].__name__, "min": s["min"], "max": hi, "env": s["env"],
+                         "value": self.effective(k), "source": src, "unit_value": self.unit.get(k, DEFAULTS.get(k)),
+                         "running": self.running.get(k),
+                         "pending": s["apply"] == "restart" and k in self.running and self.effective(k) != self.running[k]})
+        return rows

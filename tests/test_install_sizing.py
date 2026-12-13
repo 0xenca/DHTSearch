@@ -45,4 +45,55 @@ for v, ok in (("250", True), ("1", True), ("5000", True), ("0", False), ("5001",
               ("-3", False), (" 9", False)):
     assert (sh(f"in_range '{v}' 1 5000 && echo y || echo n") == "y") == ok, v
 print("answer validation: OK")
+
+# --- admin panel settings read by the installer (tools.py settings show --shell -> parse_panel), precedence
+panel = re.search(r"# --- panel \(begin.*?\n(.*?)# --- panel \(end\)", src, re.S).group(1)
+helpers = re.search(r"^(valid_port\(\) \{[^\n]*\})$", src, re.M).group(1) + "\n" + \
+          re.search(r"^(trim\(\) \{.*?^\})", src, re.S | re.M).group(1)
+
+
+def psh(lines, cmd):
+    script = "set -euo pipefail\n" + helpers + "\n" + block + "\n" + panel + "\nparse_panel <<'PANEL'\n" + lines + "\nPANEL\n" + cmd
+    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    assert r.returncode == 0, (cmd, r.stderr)
+    return r.stdout.strip()
+
+
+good = "TS_HOST=127.0.0.1\nTS_WEB_PORT=8081\nTS_DHT_PORT=6882\nTS_MAX_PROBES=300\nTS_CONNECTION_SPEED=90\n" \
+       "TS_CONNECTIONS_LIMIT=4000\nTS_MEM_BUDGET=768\nTS_AI_PORT=8092\nTS_AI_THREADS=2\nTS_PANEL_PASSWORD=1"
+out = psh(good, 'echo "$P_HOST $P_WEB_PORT $P_DHT_PORT $P_MAX_PROBES $P_CONN_SPEED $P_CONN_LIMIT $P_MEM_BUDGET $P_AI_PORT $P_AI_THREADS $P_PASSWORD"')
+assert out == "127.0.0.1 8081 6882 300 90 4000 768 8092 2 1", out
+assert "WEB_PORT=8081" in psh(good, 'echo "$P_LIST"') and "PANEL_PASSWORD" not in psh(good, 'echo "$P_LIST"')
+bad = "TS_HOST=$(touch /tmp/x)\nTS_WEB_PORT=70000\nTS_MAX_PROBES=0\nTS_MEM_BUDGET=0\nTS_CONNECTION_SPEED=9a\nTS_EVIL=1\n" \
+      "TS_AI_THREADS=999\nTS_PANEL_PASSWORD=yes\nnot a line\nTS_DHT_PORT=6883\r"
+out = psh(bad, 'echo "[$P_HOST][$P_WEB_PORT][$P_MAX_PROBES][$P_MEM_BUDGET][$P_CONN_SPEED][$P_AI_THREADS][$P_PASSWORD][$P_DHT_PORT]"')
+assert out == "[][][][][][][0][6883]", out          # invalid values ignored, CR stripped, nothing executed
+assert psh("", 'echo "[$P_LIST]"') == "[]"
+# precedence for a default: TS_* > panel > installed unit > suggested (same expansion as in install.sh)
+expr = 'DEF=${TS_MAX_PROBES:-${P_MAX_PROBES:-$UNIT}}; echo "${DEF:-$SUG}"'
+assert psh(good, "TS_MAX_PROBES=999 UNIT=200 SUG=150; " + expr) == "999"
+assert psh(good, "TS_MAX_PROBES= UNIT=200 SUG=150; " + expr) == "300"
+assert psh("", "TS_MAX_PROBES= UNIT=200 SUG=150; " + expr) == "200"
+assert psh("", "TS_MAX_PROBES= UNIT= SUG=150; " + expr) == "150"
+for var in ("TS_HOST:-${P_HOST", "TS_WEB_PORT:-${P_WEB_PORT", "TS_DHT_PORT:-${P_DHT_PORT", "TS_MAX_PROBES:-${P_MAX_PROBES",
+            "TS_CONNECTION_SPEED:-${P_CONN_SPEED", "TS_CONNECTIONS_LIMIT:-${P_CONN_LIMIT", "TS_MEM_BUDGET:-${P_MEM_BUDGET",
+            "TS_AI_PORT:-${P_AI_PORT", "TS_AI_THREADS:-${P_AI_THREADS"):
+    assert "${" + var in src, var + " not used as a default in install.sh"
+
+# the real tools.py output feeds parse_panel
+sys.path.insert(0, ROOT)
+import settings as SET
+d = tempfile.mkdtemp()
+SET.save(d, {"max_probes": 320, "web_port": 8085, "host": "::", "mem_budget": 0, "probe_timeout": 120, "autotune": True})
+SET.set_password(d, "a-long-password")
+shell = subprocess.run([sys.executable, "-B", os.path.join(ROOT, "tools.py"), "settings", "show", "--shell", "--data", d],
+                       capture_output=True, text=True, check=True).stdout
+out = psh(shell.strip(), 'echo "$P_MAX_PROBES $P_WEB_PORT $P_HOST [$P_MEM_BUDGET] $P_PASSWORD"')
+assert out == "320 8085 :: [] 1", (shell, out)
+# every installer variable has a panel setting
+envs = {s["env"] for s in SET.SPEC.values() if s["env"]}
+for env in ("TS_HOST", "TS_WEB_PORT", "TS_DHT_PORT", "TS_MAX_PROBES", "TS_CONNECTION_SPEED", "TS_CONNECTIONS_LIMIT",
+            "TS_MEM_BUDGET", "TS_AI_PORT", "TS_AI_THREADS"):
+    assert env in envs, env + " missing from settings.SPEC"
+print("admin panel settings in the installer (parse, validation, precedence, tools.py output): OK")
 print("ALL OK (install sizing)")
