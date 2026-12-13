@@ -8,6 +8,10 @@ BitTorrent DHT crawler + web search engine + persistent analytics. Data is store
 sudo ./install.sh            # asks each setting; Enter keeps the default shown in [brackets]
 ```
 
+Run it from a **complete copy of the repository** (`git clone`/`git pull`, or the branch's zip), with its folders `pyengine/` and
+`static/`: the installer checks every file the service needs (`REQUIRED_FILES`) before asking anything and stops, listing what is
+missing, without changing the system.
+
 | Question | Default |
 |---|---|
 | Install directory / data directory | `/opt/torrentcrawler` / `/opt/torrentcrawler/data` |
@@ -58,6 +62,11 @@ else). The version history is in `CHANGELOG.md` (it travels with the code but is
 backup of `data/`, stops the service, copies the code, reinstalls/upgrades the Python dependencies, runs the libtorrent self-test and then
 **converts the data offline** with `tools.py upgrade` (as the service user) before starting it again. If the conversion fails it stops,
 prints the log and leaves the service stopped (the backup path is shown).
+
+**A failed update does not leave the service down (4.9.1).** Before copying, the code being replaced is kept in `<dir>.prev` (e.g.
+`/opt/torrentcrawler.prev`, without data or virtualenv). If a step fails before the data conversion (dependencies, self-test…), the
+previous code is put back and the service is started again; after the conversion the new version is started (the previous code must
+not read converted data); a failed conversion leaves it stopped as above. `<dir>.prev` is removed when the update finishes.
 
 `tools.py upgrade` can also be run by hand, with the service stopped (idempotent; a second run changes nothing):
 ```bash
@@ -602,6 +611,7 @@ python tests/test_schedule.py          # 4.6 re-scan schedule: backoff, relative
 python tests/test_scraper.py           # batch scrape against fake UDP trackers on 127.0.0.1 (pre-scrape, light scan)
 python tests/test_sysload.py           # CPU meter, cgroup quota, loop brake
 python tests/test_install_sizing.py    # installer sizing by cores / memory, panel settings precedence (bash)
+python tests/test_install_files.py     # installer: required files list = repository, incomplete copy, roll-back by stage (bash)
 python tests/test_settings.py          # 4.7 panel settings: validation, live apply, admin API, password, tools.py settings
 python tests/test_advisor.py           # suggestions, forecast, scaling, auto-tune, sizing parity with install.sh
 python tests/test_pyengine.py          # 4.9 own engine on 127.0.0.1: bencode, MSE, BEP 42, DHT lookups, peer wire, engine probes, sharded

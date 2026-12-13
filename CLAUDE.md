@@ -21,6 +21,11 @@ Never write public domains, deployment hosts/IPs, admin passwords or any other c
   `tools.py upgrade` (idempotent, offline) and, as a safety net, into the service's first start.
 - `install.sh` must do the whole update by itself: code (rsync), system packages, pip dependencies (`--upgrade`), self-test,
   data conversion (`tools.py upgrade` as the service user, with the service stopped), restart. Check with `bash -n install.sh`.
+- **A new module, package file or static file goes into `REQUIRED_FILES` in `install.sh`** (block `# --- files`): the installer
+  refuses an incomplete copy before changing anything, and `tests/test_install_files.py` fails until the list matches the repository
+  (top-level `*.py`, `pyengine/*.py`, `static/*`, `requirements.txt`).
+- Roll-back in `install.sh` (`on_exit` trap, `STAGE`): stopped → start again; copied → restore `<dir>.prev` (rsync `--checksum`) and
+  start; converting → leave stopped; converted → start the new version; done → nothing. Keep `STAGE` updated if steps move.
 - **Every `install.sh` option has an entry in `settings.SPEC`** (env `TS_*`, apply `live`/`restart`/`installer`) so it can be
   seen and changed in Admin → Settings; a new installer question needs its SPEC row, its `parse_panel` case and its precedence.
 - Installer inputs: every value read from the installed unit goes through `trim()`/`unit_line()`/`unit_arg()` (CR and

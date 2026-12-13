@@ -85,6 +85,23 @@ unit_arg() {   # current value of --flag in the installed unit (for updates)
   [ -f $UNIT ] || return 0
   trim "$(tr -d '\r' < $UNIT | grep -E '^ExecStart=' | grep -oE -- "--$1[ =][^ ]+" | head -1 | sed -E "s/--$1[ =]//" || true)"
 }
+# --- files (begin: tests/test_install_files.py extracts this block)
+# Every file the service needs. Listed by hand on purpose: an incomplete copy cannot tell what it lacks. A new module, page
+# or package goes here too (the test fails until it does).
+REQUIRED_FILES=(
+  requirements.txt
+  admin.py advisor.py aimod.py app.py colstore.py crawler.py demo.py hiderules.py jsonio.py memguard.py memstat.py metalog.py
+  migrate_es.py packing.py peers.py records.py scraper.py search.py segindex.py settings.py shards.py slots.py stats.py store.py
+  sysload.py textutil.py tools.py trackers.py verify.py version.py
+  pyengine/__init__.py pyengine/bencode.py pyengine/engine.py pyengine/krpc.py pyengine/mse.py pyengine/peerwire.py
+  pyengine/selftest.py pyengine/trackers.py
+  static/admin.js static/app.js static/common.js static/index.html static/style.css static/torrent.html static/torrent.js
+)
+missing_files() {   # missing_files DIR -> the required files DIR lacks, one per line
+  local f
+  for f in "${REQUIRED_FILES[@]}"; do [ -f "$1/$f" ] || echo "$f"; done
+}
+# --- files (end)
 # --- sizing (begin: tests/test_install_sizing.py extracts this block)
 detect_cores() {  # cores this machine/container may use: nproc (affinity) limited by the cgroup CPU quota
   local root=${1:-/sys/fs/cgroup} n q p c
@@ -178,6 +195,12 @@ fi
 echo
 echo "${B}DHT Search installer${N}  (source: $SRC)"
 [ -f "$SRC/app.py" ] && [ -f "$SRC/requirements.txt" ] || die "run install.sh from the project directory (app.py not found in $SRC)."
+MISSING=$(missing_files "$SRC")
+if [ -n "$MISSING" ]; then
+  echo "$MISSING" | sed 's/^/  missing: /' >&2
+  die "the copy in $SRC is incomplete ($(echo "$MISSING" | wc -l) files missing, above). Copy the WHOLE repository there (git clone /
+       git pull, or the branch's zip), including the folders pyengine/ and static/, and run install.sh again. Nothing was changed."
+fi
 VERSION=$(sed -nE 's/^__version__ = "([^"]+)".*/\1/p' "$SRC/version.py")
 UPDATE=0; [ -f $UNIT ] && UPDATE=1
 OLD_VERSION=""
@@ -454,6 +477,36 @@ if ! id "$SUSER" >/dev/null 2>&1; then
 fi
 id "$SUSER" >/dev/null 2>&1 || die "the service user '$SUSER' does not exist and could not be created (see the error above)."
 WAS_ACTIVE=0
+# From here on a failure must not leave the service down: on exit without finishing, on_exit puts things back by STAGE.
+#   stopped    -> start the service again (nothing was replaced)
+#   copied     -> restore the previous code from $PREV and start it (the data is untouched until the conversion)
+#   converting -> leave it stopped (the conversion failed: see its message; the backup is kept)
+#   converted  -> start this version (the data is already in its format: the previous code must not read it)
+STAGE=stopped; PREV=""; KEEP=()
+RSYNC_EX=(--exclude 'data/' --exclude 'data-demo/' --exclude 'data.bak*' --exclude '.venv/' --exclude 'venv/'
+          --exclude '__pycache__/' --exclude '*.pyc' --exclude '.git/')
+on_exit() {
+  local rc=$?
+  trap - EXIT
+  case "$STAGE" in
+    done|converting) exit $rc ;;
+  esac
+  echo
+  if [ "$STAGE" = copied ] && [ -n "$PREV" ] && [ -d "$PREV" ]; then
+    if rsync -a --checksum --delete "${KEEP[@]}" "${RSYNC_EX[@]}" "$PREV/" "$DIR/"; then   # checksum: same size+time differs too
+      ok "the previous code (${OLD_VERSION:-previous version}) was restored in $DIR"; rm -rf "$PREV"
+    else
+      warn "could not restore the previous code: it is still in $PREV"
+    fi
+  elif [ "$STAGE" = converted ]; then
+    warn "the data is already converted to $VERSION: starting $VERSION (the previous code is not restored)"
+  fi
+  if [ $WAS_ACTIVE -eq 1 ]; then
+    systemctl start $SERVICE && ok "the service is running again" || warn "the service did not start: journalctl -u $SERVICE -n 50"
+  fi
+  exit $rc
+}
+trap on_exit EXIT
 if systemctl is-active -q $SERVICE; then
   WAS_ACTIVE=1; echo "  stopping the service (it writes its checkpoint; may take up to a minute)…"
   systemctl stop $SERVICE
@@ -466,11 +519,13 @@ fi
 mkdir -p "$DIR" "$DATA"
 if [ "$(realpath "$SRC")" != "$(realpath "$DIR")" ]; then
   KEEP=(); case "$DATA/" in "$DIR"/*) KEEP=(--exclude "/${DATA#"$DIR"/}/");; esac    # never touch a data dir inside DIR
+  if [ -f "$DIR/app.py" ]; then                     # the code being replaced, to put it back if a later step fails
+    PREV="${DIR%/}.prev"
+    rsync -a --delete "${KEEP[@]}" "${RSYNC_EX[@]}" "$DIR/" "$PREV/"
+  fi
+  STAGE=copied
   # CHANGELOG.md travels with the code (version history for the operator; the web only shows the version number)
-  rsync -a --delete "${KEEP[@]}" \
-    --exclude 'data/' --exclude 'data-demo/' --exclude 'data.bak*' --exclude '.venv/' --exclude 'venv/' \
-    --exclude '__pycache__/' --exclude '*.pyc' --exclude '.git/' \
-    "$SRC/" "$DIR/"
+  rsync -a --delete "${KEEP[@]}" "${RSYNC_EX[@]}" "$SRC/" "$DIR/"
   ok "code copied to $DIR"
 else
   ok "installing in place ($DIR)"
@@ -517,7 +572,9 @@ ok "dependencies installed in $VENV"
 say "Data conversion"
 if systemctl is-active -q $SERVICE; then systemctl stop $SERVICE; fi
 RUNAS=(runuser -u "$SUSER" --); command -v runuser >/dev/null || RUNAS=(su -s /bin/sh "$SUSER" -c '"$0" "$@"')
+STAGE=converting
 if "${RUNAS[@]}" "$VENV/bin/python" "$DIR/tools.py" upgrade --data "$DATA" --force >/tmp/ts-upgrade.log 2>&1; then
+  STAGE=converted
   RES=$(sed -nE 's/^ *"result": "([^"]*)".*/\1/p' /tmp/ts-upgrade.log | tail -1)
   TOR=$(sed -nE 's/^ *"torrents": ([0-9]+).*/\1/p' /tmp/ts-upgrade.log | tail -1)
   FIL=$(sed -nE 's/^ *"confirmed_filled": ([0-9]+).*/\1/p' /tmp/ts-upgrade.log | tail -1)
@@ -754,6 +811,7 @@ fi
 say "Starting"
 systemctl enable -q $SERVICE
 systemctl restart $SERVICE
+STAGE=done; [ -n "$PREV" ] && rm -rf "$PREV"
 CHECK_HOST=127.0.0.1; [ "$HOST" = "::" ] && CHECK_HOST="[::1]"; [[ "$HOST" =~ ^[0-9.]+$ ]] && [ "$HOST" != 0.0.0.0 ] && CHECK_HOST=$HOST
 up=0
 for i in $(seq 1 90); do

@@ -2,6 +2,14 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 4.9.1 — 2026-12-13
+
+Installer fixes after an update from an incomplete copy (without `pyengine/`) stopped at the self-test and left the service down.
+`install.sh` now checks, before asking anything or changing the system, that every file the service needs is there (list
+`REQUIRED_FILES`) and stops listing the missing ones. A step that fails after the service was stopped no longer leaves it down:
+before the data conversion the previous code is restored from `<dir>.prev` and started again; after it, the new version is started;
+a failed conversion still leaves it stopped with the backup. No data conversion.
+
 ## 4.9.0 — 2026-12-13
 
 An own crawler engine, without libtorrent (`pyengine/`, pure Python with asyncio, standard library only), selectable with the new
