@@ -6,8 +6,8 @@
 #   sudo ./install.sh --uninstall  removes the service and the code; the data directory is KEPT
 #
 # Any setting can also be given as an environment variable (used as the default, or as the value with --yes):
-#   TS_DIR TS_DATA TS_USER TS_HOST TS_WEB_PORT TS_DHT_PORT TS_WORKERS TS_MAX_PROBES TS_CONNECTION_SPEED TS_CONNECTIONS_LIMIT
-#   TS_MEM_BUDGET TS_ADMIN_PASSWORD TS_FIREWALL TS_BACKUP
+#   TS_DIR TS_DATA TS_USER TS_HOST TS_WEB_PORT TS_DHT_PORT TS_ENGINE TS_WORKERS TS_MAX_PROBES TS_CONNECTION_SPEED
+#   TS_CONNECTIONS_LIMIT TS_MEM_BUDGET TS_ADMIN_PASSWORD TS_FIREWALL TS_BACKUP
 #   TS_AI (y/n: local AI moderation model) TS_AI_PORT TS_AI_THREADS TS_AI_LLAMA (llama.cpp .tar.gz file or URL)
 #   (TS_USER: lowercase letters, digits, - and _, not root; empty = torrentsearch)
 #
@@ -126,7 +126,7 @@ in_range() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]; }
 # Settings saved in the admin panel (data/settings.json), read through `tools.py settings show --shell`: only known TS_*
 # keys, each validated here again; never eval'ed. Precedence for every default: TS_* > panel > installed unit > suggested.
 P_HOST=""; P_WEB_PORT=""; P_DHT_PORT=""; P_MAX_PROBES=""; P_CONN_SPEED=""; P_CONN_LIMIT=""; P_MEM_BUDGET=""
-P_AI_PORT=""; P_AI_THREADS=""; P_WORKERS=""; P_PASSWORD=0; P_LIST=""
+P_AI_PORT=""; P_AI_THREADS=""; P_WORKERS=""; P_ENGINE=""; P_PASSWORD=0; P_LIST=""
 parse_panel() {   # reads "TS_KEY=value" lines on stdin
   local k v
   while IFS='=' read -r k v; do
@@ -142,6 +142,7 @@ parse_panel() {   # reads "TS_KEY=value" lines on stdin
       TS_MEM_BUDGET)        in_range "$v" 128 65536 && P_MEM_BUDGET=$v ;;    # 0 (automatic) is the service's business
       TS_AI_THREADS)        in_range "$v" 1 64 && P_AI_THREADS=$v ;;
       TS_WORKERS)           in_range "$v" 0 16 && P_WORKERS=$v ;;
+      TS_ENGINE)            [[ "$v" =~ ^(libtorrent|own|mixed)$ ]] && P_ENGINE=$v ;;
       TS_PANEL_PASSWORD)    [ "$v" = 1 ] && P_PASSWORD=1 ;;
       *) continue ;;
     esac
@@ -350,6 +351,17 @@ while :; do
   warn "a number between 100 and 100000, please"
 done
 echo
+echo "  Crawler engine: libtorrent; own = the pure-Python engine of this program (DHT, metadata and encryption without"
+echo "  libtorrent; no uTP); mixed = both, alternating worker by worker (at least 2), compared in Analytics → Engines."
+while :; do
+  DEF=${TS_ENGINE:-${P_ENGINE:-$(unit_arg engine || true)}}
+  ask ENGINE "Crawler engine (libtorrent/own/mixed)" "${DEF:-libtorrent}"
+  ENGINE=$(trim "$ENGINE")
+  [[ "$ENGINE" =~ ^(libtorrent|own|mixed)$ ]] && break
+  [ $YES -eq 1 ] && die "invalid TS_ENGINE: $ENGINE (libtorrent, own or mixed)"
+  warn "libtorrent, own or mixed, please"
+done
+echo
 echo "  Worker processes: each one is a crawler with its own libtorrent session (one CPU core) and its own DHT port"
 echo "  (DHT port + i): more cores = more probes and more DHT traffic. 0 = auto ($AUTO_W for $CORES core(s) and"
 echo "  ${MEM_BUDGET} MB); 1 = everything in one process. Forward the whole UDP/TCP port range on the router."
@@ -358,6 +370,7 @@ while :; do
   ask WORKERS "Worker processes (0 = auto)" "${DEF:-0}"
   in_range "$WORKERS" 0 16 || { [ $YES -eq 1 ] && die "invalid TS_WORKERS: $WORKERS (0-16)"; warn "a number between 0 and 16"; continue; }
   W_EFF=$WORKERS; [ "$W_EFF" -eq 0 ] && W_EFF=$AUTO_W
+  [ "$ENGINE" = mixed ] && [ "$W_EFF" -lt 2 ] && W_EFF=2           # mixed: one worker of each engine at least
   DHT_END=$(( DHT_PORT + W_EFF - 1 ))
   bad=""
   [ $DHT_END -le 65535 ] || bad="the DHT ports would go past 65535"
@@ -400,6 +413,7 @@ echo
 say "Summary"
 echo "  version $VERSION -> $DIR  (data: $DATA, user: $SUSER)"
 echo "  web http://$HOST:$WEB_PORT   DHT UDP/TCP $DHT_RANGE   firewall: $([ $OPEN_FW = y ] && echo "open in $FW" || echo unchanged)"
+echo "  crawler engine: $ENGINE"
 echo "  crawler processes: $W_EFF$([ "$WORKERS" -eq 0 ] && echo " (auto)" || true)$([ $W_EFF -gt 1 ] && echo " — forward UDP/TCP $DHT_RANGE on the router" || true)"
 echo "  crawler: $MAX_PROBES simultaneous probes, $CONN_SPEED connection attempts/s, $CONN_LIMIT connections at once"
 if [ "$MAX_PROBES" -lt "$SUG_PROBES" ] || [ "$CONN_SPEED" -lt "$SUG_SPEED" ]; then
@@ -492,8 +506,8 @@ if [ "$LT_OK" != ok ]; then
   "$VENV/bin/pip" install -q "libtorrent>=2.0.9" || warn "pip could not install libtorrent (no wheel for this Python/CPU?)"
 fi
 "$VENV/bin/python" "$DIR/app.py" --selftest >/tmp/ts-selftest.log 2>&1 \
-  && ok "libtorrent self-test passed ($(grep -oE 'libtorrent [0-9.]+' /tmp/ts-selftest.log | head -1))" \
-  || { cat /tmp/ts-selftest.log; die "libtorrent self-test failed (see above). The web alone can be tried with: $VENV/bin/python $DIR/app.py --demo"; }
+  && ok "self-test passed: $(grep -oE 'libtorrent [0-9.]+' /tmp/ts-selftest.log | head -1) and the own engine" \
+  || { cat /tmp/ts-selftest.log; die "self-test failed (see above). The web alone can be tried with: $VENV/bin/python $DIR/app.py --demo"; }
 ok "dependencies installed in $VENV"
 
 # ------------------------------------------------------------------ data conversion (service stopped)
@@ -518,7 +532,7 @@ fi
 # Admin panel: the unit written below now carries the installer's settings, so their panel values are dropped (the
 # panel then shows these values as coming from the unit); the other panel settings stay. A password given now
 # replaces the one changed in the panel.
-PANEL_KEYS=(host web_port dht_port workers max_probes connection_speed connections_limit mem_budget)
+PANEL_KEYS=(host web_port dht_port engine workers max_probes connection_speed connections_limit mem_budget)
 [ $INSTALL_AI = y ] && PANEL_KEYS+=(ai_port ai_threads)
 if "${RUNAS[@]}" "$VENV/bin/python" "$DIR/tools.py" settings reset "${PANEL_KEYS[@]}" --data "$DATA" >/tmp/ts-settings.log 2>&1; then
   [ -n "$P_LIST" ] && ok "admin panel settings applied to the service unit"
@@ -552,7 +566,7 @@ Type=simple
 User=$SUSER
 Group=$SUSER
 WorkingDirectory=$DIR
-ExecStart=$VENV/bin/python $DIR/app.py --host $HOST --port $WEB_PORT --dht-port $DHT_PORT --workers $WORKERS --max-probes $MAX_PROBES --connection-speed $CONN_SPEED --connections-limit $CONN_LIMIT --mem-budget $MEM_BUDGET --data-dir $DATA
+ExecStart=$VENV/bin/python $DIR/app.py --host $HOST --port $WEB_PORT --dht-port $DHT_PORT --engine $ENGINE --workers $WORKERS --max-probes $MAX_PROBES --connection-speed $CONN_SPEED --connections-limit $CONN_LIMIT --mem-budget $MEM_BUDGET --data-dir $DATA
 # Admin password (not visible in ps or in this file)
 EnvironmentFile=-$ENVFILE
 Environment=PYTHONUNBUFFERED=1

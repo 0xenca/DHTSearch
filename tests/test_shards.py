@@ -27,6 +27,9 @@ def main():
     assert S.auto_workers(1) == 1 and S.auto_workers(2) == 1 and S.auto_workers(4) == 3 and S.auto_workers(16) == 8
     assert S.auto_workers(8, 400) == 2, "~150 MB per worker from the memory budget"
     assert S.resolve_workers(0, 4, 1024) == 3 and S.resolve_workers(5, 2) == 5 and S.resolve_workers(99, 2) == S.WORKERS_MAX
+    assert S.resolve_workers(1, 4, 0, "mixed") == 2 and S.resolve_workers(0, 1, 0, "own") == 1
+    assert [S.engine_of("mixed", i) for i in range(3)] == ["libtorrent", "own", "libtorrent"]
+    assert S.engine_of("own", 5) == "own" and S.engine_of("bogus", 0) == "libtorrent" and S.engine_of("m:C", 0) == "m:C"
     assert [S.split(10, 3, i) for i in range(3)] == [4, 3, 3] and sum(S.split(601, 4, i) for i in range(4)) == 601
     c = S.worker_cfg({"port": 6881, "data_dir": "/d", "connection_speed": 90, "connections_limit": 3000, "sample_qps": 6.0,
                       "max_probes": 10, "probe_timeout": 90}, 2, 3)

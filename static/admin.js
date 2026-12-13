@@ -381,6 +381,10 @@
     const input = r => {
       let el;
       if (r.type === "bool") { el = h("input", { type: "checkbox", "aria-label": r.label }); el.checked = !!r.value; }
+      else if (r.choices) {
+        el = h("select", { "aria-label": r.label }, ...r.choices.map(c => h("option", { value: c }, c)));
+        el.value = r.value == null ? r.choices[0] : String(r.value);
+      }
       else if (r.type === "str") el = h("input", { type: "text", value: r.value == null ? "" : String(r.value), "aria-label": r.label, size: "14" });
       else el = h("input", { type: "number", value: r.value == null ? "" : String(r.value), min: String(r.min), max: String(r.max),
                              step: r.type === "float" ? (r.max > 1 ? "0.5" : "0.01") : "1", "aria-label": r.label });

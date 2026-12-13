@@ -38,7 +38,11 @@ LRU_MAX = 200_000               # hashes a worker remembers having sent (repeats
 RESTART_MIN, RESTART_MAX = 5, 300
 STOP_WAIT = 60
 SPLIT_KEYS = ("connection_speed", "connections_limit", "sample_qps", "max_probes")   # totals divided among the workers
-ENGINES = {"libtorrent": "shards:WorkerCrawler"}
+ENGINES = {"libtorrent": "shards:WorkerCrawler", "own": "pyengine.engine:OwnEngine"}
+ENGINE_KEY = {"libtorrent": "lt", "own": "own"}           # short names in the per-engine counters (eng_<key>_<counter>)
+# counters every engine produces that are also kept per engine (Analytics → Engines)
+ENGINE_COUNTERS = ("metadata_ok", "fail_nopeers", "fail_noconnect", "fail_nometa", "probe_nopeers",
+                   "meta_t_lt10", "meta_t_lt20", "meta_t_lt30", "meta_t_lt45", "meta_t_lt60", "meta_t_lt90", "meta_t_ge90")
 
 
 # ------------------------------------------------------------------ sizing helpers (also used by advisor/app)
@@ -50,9 +54,19 @@ def auto_workers(cores, budget_mb=0):
     return n
 
 
-def resolve_workers(setting, cores, budget_mb=0):
+def resolve_workers(setting, cores, budget_mb=0, engine="libtorrent"):
     s = int(setting or 0)
-    return auto_workers(cores, budget_mb) if s <= 0 else min(s, WORKERS_MAX)
+    n = auto_workers(cores, budget_mb) if s <= 0 else min(s, WORKERS_MAX)
+    return max(n, 2) if engine == "mixed" else n       # mixed compares engines: one worker of each at least
+
+
+def engine_of(setting, i):
+    """The engine of worker i: mixed alternates (worker 0 libtorrent, 1 own, 2 libtorrent…)."""
+    if setting == "mixed":
+        return "own" if i % 2 else "libtorrent"
+    if setting in ENGINES or (isinstance(setting, str) and ":" in setting):     # "module:Class" (tests)
+        return setting
+    return "libtorrent"
 
 
 def split(total, n, i):
@@ -383,6 +397,7 @@ class Worker:
         self.started_at = 0.0
         self.error = None
         self.alive = False
+        self.engine = "libtorrent"
 
 
 class ShardedCrawler(threading.Thread):
@@ -482,7 +497,7 @@ class ShardedCrawler(threading.Thread):
         out = []
         for w in self.workers:
             lv = w.live
-            out.append({"i": w.i, "port": int(self.cfg["port"]) + w.i, "engine": self.cfg.get("engine", "libtorrent"),
+            out.append({"i": w.i, "port": int(self.cfg["port"]) + w.i, "engine": w.engine,
                         "alive": w.alive, "restarts": w.restarts, "pid": w.proc.pid if w.proc else None,
                         "uptime": int(now - w.started_at) if w.alive else 0,
                         "dht_nodes": lv.get("dht_nodes", lv.get("dht_nodes_metric", 0)), "probes": len(w.inflight),
@@ -512,6 +527,7 @@ class ShardedCrawler(threading.Thread):
         parent, child = self._ctx.Pipe(duplex=True)
         cfg = worker_cfg(self.cfg, w.i, self.n)
         cfg["workers"] = self.n
+        cfg["engine"] = w.engine = engine_of(self.cfg.get("engine", "libtorrent"), w.i)
         nodes = list(getattr(self.store, "nodes", ()))
         cfg["seed_nodes"] = [a for a in nodes if node_shard(a, self.n) == w.i][:20000]
         cfg["peers_enabled"] = bool(getattr(getattr(self.store, "peers", None), "enabled", True))
@@ -523,7 +539,7 @@ class ShardedCrawler(threading.Thread):
         w.started_at = time.time()
         if self.mem_level:
             self._send(w, ("mem", self.mem_level))
-        log.info("worker %d started (pid %d, DHT port %d)", w.i, p.pid, cfg["port"])
+        log.info("worker %d started (pid %d, %s engine, DHT port %d)", w.i, p.pid, w.engine, cfg["port"])
 
     def _send(self, w, msg):
         if w.conn is None or not w.alive:
@@ -629,6 +645,7 @@ class ShardedCrawler(threading.Thread):
         st = self.store
         inflight = w.inflight
         peers = getattr(st, "peers", None)
+        ek = "eng_" + ENGINE_KEY.get(w.engine, w.engine) + "_"
         for e in b.get("ev", ()):
             t = e[0]
             try:
@@ -638,6 +655,13 @@ class ShardedCrawler(threading.Thread):
                     st.save_torrent(e[1], e[2])
                 elif t == "u":
                     st.update_health(e[1], e[2], e[3], e[4], e[5], detail=e[6])
+                    d = e[6] or {}
+                    st.counters[ek + "scans"] += 1
+                    if d.get("cs", 0) or d.get("cp", 0) or d.get("ci", 0):
+                        st.counters[ek + "scans_reached"] += 1
+                    if d.get("cs", 0):
+                        st.counters[ek + "scans_seeded"] += 1
+                        st.counters[ek + "seeds_reached"] += int(d["cs"])
                 elif t == "f":
                     st.mark_failed(e[1])
                 elif t == "d":
@@ -655,6 +679,8 @@ class ShardedCrawler(threading.Thread):
                 log.exception("applying %s from worker %d", t, w.i)
         for k, v in (b.get("cnt") or {}).items():
             st.counters[k] += v
+            if k in ENGINE_COUNTERS:
+                st.counters[ek + k] += v
         rx, tx = b.get("traffic") or (0, 0)
         if (rx or tx) and hasattr(st, "stats"):
             st.stats.add_traffic(rx, tx)
@@ -717,6 +743,7 @@ class ShardedCrawler(threading.Thread):
                 n_ref += 1
             busy.add(ih)
             w.inflight[ih] = kind
+            st.counters["eng_" + ENGINE_KEY.get(w.engine, w.engine) + "_probes_" + kind] += 1
             out[w.i].append((ih, kind, peers))
         for w in alive:
             if out[w.i] and not self._send(w, ("jobs", out[w.i])):
@@ -745,6 +772,19 @@ class ShardedCrawler(threading.Thread):
         lv["sampling"] = any(w.live.get("sampling") for w in alive)
         lv["bep51_paused"] = any(w.live.get("bep51_paused") for w in alive)
         lv["workers_alive"], lv["workers_total"] = len(alive), self.n
+        engs = {}
+        for w in alive:                          # running figures per engine (Analytics → Engines)
+            e = engs.setdefault(ENGINE_KEY.get(w.engine, w.engine), {"workers": 0, "cpu": 0.0, "probes": 0, "dht_nodes": 0,
+                                                                      "rx_bps": 0.0, "tx_bps": 0.0, "mem_mb": 0, "incoming": 0})
+            e["workers"] += 1
+            e["cpu"] = round(e["cpu"] + float(w.live.get("cpu") or 0), 1)
+            e["probes"] += len(w.inflight)
+            e["dht_nodes"] += int(w.live.get("dht_nodes", w.live.get("dht_nodes_metric", 0)) or 0)
+            e["rx_bps"] += float(w.live.get("rx_bps") or 0)
+            e["tx_bps"] += float(w.live.get("tx_bps") or 0)
+            e["mem_mb"] += int(w.live.get("mem_mb") or 0)
+            e["incoming"] += int(w.live.get("incoming_connections") or 0)
+        lv["engines"] = engs
         own_mem = _own_mem_mb()
         lv["mem_mb"] = (own_mem or 0) + self.child_mem_mb() if own_mem is not None else None
         errs = [f"worker {w.i}: {w.error or w.live.get('error')}" for w in self.workers if w.error or w.live.get("error")]

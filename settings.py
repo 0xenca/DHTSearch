@@ -40,6 +40,9 @@ _S = [
     ("workers", int, 0, 16, "Crawler", "restart", "TS_WORKERS", "workers", "Worker processes",
      "Crawler processes, one libtorrent session (one core) and one DHT port each (DHT port + i: forward the whole range). "
      "0 = auto (cores - 1, up to 8, ~150 MB each); 1 = one process."),
+    ("engine", str, None, None, "Crawler", "restart", "TS_ENGINE", "engine", "Crawler engine",
+     "libtorrent; own = the pure-Python engine (pyengine: DHT, ut_metadata, MSE; no uTP); mixed = both, alternating "
+     "worker by worker (at least 2 workers) to compare them in Analytics → Engines."),
     ("probe_timeout", int, 20, 600, "Crawler", "live", None, "probe_timeout", "Max metadata wait (s)",
      "Longest wait for metadata; the effective timeout adapts to recent successes (≥ 30 s)."),
     ("nopeer_giveup", int, 0, 600, "Crawler", "live", None, "nopeer_giveup", "Give up without peers (s)",
@@ -73,6 +76,7 @@ _S = [
 ]
 SPEC = {k: {"key": k, "type": t, "min": lo, "max": hi, "group": g, "apply": ap, "env": env, "dest": dest,
             "label": lab, "help": hlp} for k, t, lo, hi, g, ap, env, dest, lab, hlp in _S}
+CHOICES = {"engine": ("libtorrent", "own", "mixed")}
 LIVE = tuple(k for k, s in SPEC.items() if s["apply"] == "live")
 GROUPS = tuple(dict.fromkeys(s["group"] for s in SPEC.values()))
 
@@ -97,6 +101,8 @@ def validate(key, value, limits=None):
         raise SettingError(f"{key}: expected true/false")
     if t is str:
         v = str(value).strip()
+        if key in CHOICES and v not in CHOICES[key]:
+            raise SettingError(f"{key}: one of {', '.join(CHOICES[key])}")
         if key == "host":
             try:
                 ipaddress.ip_address(v)
@@ -393,6 +399,7 @@ class Manager:
                 hi = min(hi, lim[k])
             rows.append({"key": k, "label": s["label"], "help": s["help"], "group": s["group"], "apply": s["apply"],
                          "type": s["type"].__name__, "min": s["min"], "max": hi, "env": s["env"],
+                         "choices": list(CHOICES.get(k, ())) or None,
                          "value": self.effective(k), "source": src, "unit_value": self.unit.get(k, DEFAULTS.get(k)),
                          "running": self.running.get(k),
                          "pending": s["apply"] == "restart" and k in self.running and self.effective(k) != self.running[k]})

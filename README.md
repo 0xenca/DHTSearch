@@ -19,6 +19,7 @@ sudo ./install.sh            # asks each setting; Enter keeps the default shown 
 | Simultaneous probes (`--max-probes`) | suggested 125 × cores, 150 … 600 × workers, at most the memory budget in MB |
 | Connection attempts per second (`--connection-speed`) | suggested 40 × cores, 30 … 300 × workers |
 | Peer connections at once (`--connections-limit`) | suggested 3 × memory budget (MB), 3000 … 6000 × workers |
+| Crawler engine (`--engine`) | `libtorrent`; `own` = the program's own engine (pure Python, no libtorrent); `mixed` = both, to compare |
 | Worker processes (`--workers`) | `0` = auto: cores − 1 (1 with 1–2 cores, at most 8, ~150 MB of budget each) |
 | Admin password | random (printed at the end, stored in `/etc/torrent-search/env`, root only) |
 | Open firewall (ufw / firewalld, if active) · back up existing data | yes · yes |
@@ -27,7 +28,7 @@ It installs the packages (Debian/Ubuntu/Proxmox LXC, Fedora/RHEL), a virtualenv 
 writes `/etc/systemd/system/torrent-search.service`, runs the libtorrent self-test, starts the service and prints the URLs.
 **Running it again updates** the code and keeps the data; the current settings become the defaults.
 Unattended: `sudo ./install.sh --yes` (defaults, or environment variables `TS_DIR TS_DATA TS_USER TS_HOST TS_WEB_PORT
-TS_DHT_PORT TS_WORKERS TS_MAX_PROBES TS_CONNECTION_SPEED TS_CONNECTIONS_LIMIT TS_MEM_BUDGET TS_ADMIN_PASSWORD TS_FIREWALL TS_BACKUP`). `sudo ./install.sh --uninstall` removes the service
+TS_DHT_PORT TS_ENGINE TS_WORKERS TS_MAX_PROBES TS_CONNECTION_SPEED TS_CONNECTIONS_LIMIT TS_MEM_BUDGET TS_ADMIN_PASSWORD TS_FIREWALL TS_BACKUP`). `sudo ./install.sh --uninstall` removes the service
 and the code but keeps the data. **Cores** come from `nproc` limited by the cgroup CPU quota (Proxmox/Docker `cpu.max`); on an
 update the current values of the unit are kept and the summary says what is suggested for the cores now available (e.g. after
 going from 2 to 8 cores: `sudo env TS_MAX_PROBES=600 TS_CONNECTION_SPEED=300 ./install.sh --yes`). The service user (`TS_USER`, default `torrentsearch`) must be a lowercase name (letters, digits,
@@ -45,7 +46,7 @@ python app.py --demo                   # synthetic data, no network and no libto
 Options: `--dht-port 6881` (open UDP on the router; TCP is optional), `--max-probes 150` (simultaneous metadata downloads: the bottleneck),
 `--probe-timeout 90`, `--sample-qps 5` (BEP 51 queries/s), `--queue-max 5000`, `--refresh-share 0.15` (share of probes reserved for
 refreshing seeders/peers of what is already indexed), `--mem-budget MB` (see Memory), `--no-trackers`, `--no-refresh`,
-`--host 0.0.0.0` (local only by default), `--data-dir PATH`, `--workers N` (crawler processes, 0 = auto; see Multi-core).
+`--host 0.0.0.0` (local only by default), `--data-dir PATH`, `--workers N` (crawler processes, 0 = auto; see Multi-core), `--engine libtorrent|own|mixed` (see Own engine).
 `python app.py --help` lists them all.
 
 The running version number is shown in the web header, in the analytics tab and at `/api/version` (`{"version": "4.5.0"}`, nothing
@@ -140,6 +141,7 @@ Other directories: `--src DIR --dst DIR`.
 | `admin_password.hash` | Admin password changed in the panel (PBKDF2 hash, 0600); wins over `TS_ADMIN_PASSWORD` |
 | `autotune.jsonl` | The last 200 auto-tune steps (what, from, to, why) |
 | `dht_state.bin`, `dht_state-<i>.bin` | DHT routing table of the crawler (worker 0, or the single process) and of worker *i* (4.8): a fast start after a restart |
+| `dht_own-<i>.bin` | The same for workers running the own engine (4.9): node id + routing table (its own format, never libtorrent's file) |
 
 **Do not commit `data/` to a repository.**
 
@@ -537,6 +539,31 @@ main process: data store (single writer) · web · batch scrape · memory guard 
   opens it in ufw/firewalld and tells which range to forward. Analytics → System → **Crawler processes** shows each worker's port, state,
   DHT nodes, probes, CPU, loop, traffic, incoming connections and memory; history gauges `workers`, `dispatch_ms`.
 
+## Own engine (4.9): `pyengine/`
+
+A second crawler engine written for this program in pure Python (asyncio, standard library only), run by worker processes with the
+same probe rules as the libtorrent one, so both can run side by side and be compared.
+
+| Module | Does |
+|---|---|
+| `krpc.py` | DHT node (BEP 5): routing table with larger far buckets, answers ping / find_node / get_peers (tokens) / announce_peer / sample_infohashes, iterative lookups, BEP 42 node id, BEP 51 queries |
+| `peerwire.py` | Peer connection: handshake, BEP 10 extensions, BEP 9 ut_metadata (SHA-1 checked), have_all / bitfield / have → seeder or leecher, client name |
+| `mse.py` | Message Stream Encryption (DH 768 bits + RC4): tried first, plain again if the peer refuses it; also accepted on incoming connections |
+| `trackers.py` | UDP scrapes batched per tick (70 hashes per packet), UDP announces (peers to connect to, then "stopped"), batched HTTP scrapes |
+| `engine.py` | `OwnEngine`: probes, connection budget (`connection_speed` per second, `connections_limit`), health breakdown, BEP 51 sampling, telemetry |
+| `selftest.py` | Checks on 127.0.0.1 run by `app.py --selftest` (and so by `install.sh`): MSE, DHT queries, metadata plain/encrypted, corrupt metadata |
+
+- **Choose it** in Admin → Settings → Crawler engine (applied on restart), `--engine`, or `TS_ENGINE` for `install.sh`: `libtorrent`
+  (default), `own`, or `mixed` (worker 0 libtorrent, 1 own, 2 libtorrent…; at least 2 workers). The own engine always runs in worker
+  processes (even with one) and does not need libtorrent installed.
+- **Compare** in Analytics → System → **Engines compared**: metadata found and how fast, why probes failed, health measurements that
+  reached a peer / a seeder and seeders per measurement, CPU per running probe, DHT nodes, incoming, traffic and memory per engine
+  (counters `eng_lt_*` / `eng_own_*`). After 500 finished metadata probes of each, the panel says when one finds ≥ 10 points more.
+- **Counted the same**: trackers' scrapes per URL, DHT addresses, peers reached by connecting (`cs`/`cp`/`ci`), `md`, the failure reasons
+  and the adaptive timeout. Difference: the own engine counts distinct peers reached during the probe, libtorrent the most at once.
+- **Reachability**: incoming = TCP peers plus DHT queries from nodes it never wrote to (they only arrive if the port is reachable).
+- **Not done yet**: uTP (peers that only speak uTP are missed), PEX, the IPv6 DHT, HTTP announces. RC4 runs in Python: fine for metadata.
+
 ## Pending queue
 
 BEP 51 sampling discovers thousands of infohashes per minute, far more than can be resolved. The queue is bounded (`--queue-max`) and
@@ -577,6 +604,7 @@ python tests/test_sysload.py           # CPU meter, cgroup quota, loop brake
 python tests/test_install_sizing.py    # installer sizing by cores / memory, panel settings precedence (bash)
 python tests/test_settings.py          # 4.7 panel settings: validation, live apply, admin API, password, tools.py settings
 python tests/test_advisor.py           # suggestions, forecast, scaling, auto-tune, sizing parity with install.sh
+python tests/test_pyengine.py          # 4.9 own engine on 127.0.0.1: bencode, MSE, BEP 42, DHT lookups, peer wire, engine probes, sharded
 python tests/test_shards.py            # 4.8 worker processes (3 real processes, fake engine): dispatch, kill/restart, telemetry, stop
 N=20000 python tests/test_migration_perf.py   # migration from the old format and performance
 ```

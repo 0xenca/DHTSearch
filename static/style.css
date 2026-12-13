@@ -589,6 +589,7 @@ table.adm-scale th:first-child, table.adm-scale td:first-child { text-align: lef
 table.adm-set td, table.adm-set th { text-align: left; vertical-align: middle; padding: 4px 8px; }
 table.adm-set tr.grp th { background: var(--surface-2); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--ink-2); padding-top: 6px; }
 table.adm-set td .small, table.adm-set td.small { font-size: 12px; }
+table.adm-set select { width: 110px; padding: 3px 4px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); font-size: 13px; }
 table.adm-set input[type=number], table.adm-set input[type=text] { width: 110px; padding: 3px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); font-size: 13px; }
 table.adm-set .chip { font-size: 11px; margin-right: 4px; }
 .chip.live { background: color-mix(in srgb, var(--good) 18%, transparent); color: var(--good); }
@@ -606,6 +607,6 @@ table.adm-set .chip { font-size: 11px; margin-right: 4px; }
 
 /* crawler worker processes (4.8) */
 table.wtbl td, table.wtbl th { text-align: right; padding: 4px 8px; white-space: nowrap; }
-table.wtbl td:nth-child(3), table.wtbl th:nth-child(3) { text-align: left; white-space: normal; }
+table.wtbl .l { text-align: left; white-space: normal; }
 table.wtbl tr.bad td { color: #e34948; }
 table.wtbl td.warnv { color: var(--warn); }

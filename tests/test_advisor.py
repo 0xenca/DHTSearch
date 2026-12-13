@@ -225,4 +225,11 @@ assert e["undo"] and e["reason"] == "memory guard" and mgr2.values["max_probes"]
 g2.level = 0
 assert adv2.tick(NOW + AD.UNDO_WINDOW + 60) is None or adv2.state["last"]["key"] != "max_probes"
 print("auto-tune: off by default, safe steps only, 30-min gap, undo on CPU brake / memory guard, cool-off, log: OK")
+c = {"eng_lt_metadata_ok": 300, "eng_lt_fail_nometa": 300, "eng_own_metadata_ok": 200, "eng_own_fail_nopeers": 400}
+t = AD.engine_comparison(c)
+assert t and "libtorrent engine" in t[0] and "libtorrent 50 % · own 33 %" in t[1], t
+assert AD.engine_comparison({**c, "eng_own_metadata_ok": 270, "eng_own_fail_nopeers": 330}) is None, "< 10 points apart"
+assert AD.engine_comparison({"eng_lt_metadata_ok": 900, "eng_own_metadata_ok": 10}) is None, "too few probes of one engine"
+assert any("engine finds more" in x["title"] for x in AD.advice({"analytics": {"counters": c}}, {}))
+print("engine comparison (mixed): OK")
 print("ALL OK (advisor)")

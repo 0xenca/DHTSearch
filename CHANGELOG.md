@@ -2,6 +2,20 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 4.9.0 — 2026-12-13
+
+An own crawler engine, without libtorrent (`pyengine/`, pure Python with asyncio, standard library only), selectable with the new
+setting Crawler engine (`--engine`, `TS_ENGINE`, panel and installer): `libtorrent` (default), `own`, or `mixed` (alternating worker
+by worker, at least 2) to compare them. It is a DHT node of its own (answers ping, find_node, get_peers, announce_peer and
+sample_infohashes so other nodes keep sending traffic; iterative lookups; BEP 42 node id from the external IP voted by 10 different
+nodes; BEP 51 sampling), connects to peers with encryption (MSE/PE, plain again if refused) or plain, reads have_all / bitfield to
+tell seeders and fetches the metadata with ut_metadata, checking its SHA-1. Trackers: batched UDP scrapes, UDP announces (peers to
+connect to, "stopped" afterwards), batched HTTP scrapes. Same probe rules, timeouts, health breakdown and failure reasons as the
+libtorrent engine; its DHT state goes to `dht_own-<i>.bin`. Not done: uTP, PEX, IPv6 DHT. Analytics → System: "Engines compared"
+card (metadata success, time, failure reasons, peers and seeders reached, CPU per probe) from new per-engine counters
+`eng_<lt|own>_*`; the Crawler processes card shows each worker's engine. The advisor says which engine finds more metadata after
+500 probes each. `app.py --selftest` (run by install.sh) also checks the own engine on 127.0.0.1. No data conversion.
+
 ## 4.8.0 — 2026-12-13
 
 The crawler uses every core. It runs as several worker processes (`--workers`, `TS_WORKERS`, default 0 = cores − 1, at most 8 and one
