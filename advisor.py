@@ -7,7 +7,7 @@ Everything is computed from a SNAPSHOT dict (pure functions, easy to test):
   guard       MemGuard.info()    (budget_mb, level, anon_mb, event_at)
   history     history points of the last 24 h (stats.py: t, torrents, chk, overdue, cpu, cpu_cores, mem_mb, rprobes…)
   settings    effective settings (settings.Manager.all_effective())
-  cores, mem_limit_mb, disk {free, total, data}, trackers (crawler.tracker_report()), default_password, uptime, now
+  cores, mem_limit_mb (machine / container memory, without the service's own limit), disk {free, total, data}, trackers (crawler.tracker_report()), default_password, uptime, now
 
 Sizing uses the SAME formulas as install.sh (suggest_sizing; tests/test_advisor.py checks they agree).
 A suggestion is `safe` when auto-tune may apply it: one bounded step on a knob the guards can undo.
@@ -108,6 +108,7 @@ def measures(snap):
         "loop_ms": _avg(h1, "loop_ms") if _avg(h1, "loop_ms") is not None else lv.get("loop_ms"),
         "rprobes": _avg(h1, "rprobes"),
         "mem_slope_day": _slope_per_day(h24, "mem_mb"),
+        "mem_slope_8h": _slope_per_day(_window(hist, 8 * 3600, now), "mem_mb"),
         "overdue_min_24h": None,
     }
     if h24 and h24[-1]["t"] - h24[0]["t"] >= 20 * 3600:
@@ -184,16 +185,67 @@ def suggest(snap, m=None):
                         "forwarded on the router.", False))
     if w_now > 1 and level != "normal":
         out.append(_sug("workers", w_now, w_now - 1, "warn", "Fewer worker processes",
-                        f"The memory guard is active and every worker needs ~150 MB: {w_now - 1} would leave more room.", False))
+                        f"The memory guard is active and every worker needs ~{WORKER_MB_TYPICAL} MB under load: {w_now - 1} would leave more room.", False))
     lim = snap.get("mem_limit_mb")
-    if (level != "normal" or (g.get("event_at") or 0) > (snap.get("now") or time.time()) - 86400) and lim:
-        new = int(budget * 1.25)
-        if new <= lim // 2:
+    verdict = memory_verdict(snap, m)
+    if (level != "normal" or (g.get("event_at") or 0) > (snap.get("now") or time.time()) - 86400) and lim \
+            and verdict["kind"] != "leak":                   # more budget never fixes a leak
+        new, top = int(budget * 1.25), _max_budget(lim)
+        if new <= top:
             out.append(_sug("mem_budget", budget, new, "warn", "Larger memory budget",
-                            f"The memory guard slowed the crawler in the last 24 h; the machine allows up to {lim // 2} MB "
-                            "(half of its limit).", False))
+                            f"The memory guard slowed the crawler in the last 24 h; the machine allows up to {top} MB "
+                            "(60 % of its memory).", False))
     out.extend(advice(snap, m))
     return out
+
+
+WORKER_MB_TYPICAL = 100        # MB a worker needs under high load once its caches are full (4.10: caps split by N)
+MAIN_MB_TYPICAL = 160          # MB of the main process (Store, web, index delta) with millions of torrents
+LEAK_MB_H = 0.03               # sustained growth above this share of the budget per hour (8 h) = a leak, not load
+HIGH_SHARE_RAM = 0.10          # guard at high/critical more than this share of 24 h, without a leak = not enough RAM
+
+
+def _max_budget(container_mb):
+    from settings import max_budget
+    return max_budget(container_mb)
+
+
+def memory_verdict(snap, m=None):
+    """Is the memory a BUG (something grows: worker recycles, sustained growth at a steady load) or does the configuration
+    NEED MORE RAM (the guard keeps slowing the crawler and nothing leaks)? {"kind": ok|leak|ram, "title", "text", "need_mb"}.
+    Nothing in this program should grow with time: the catalogue lives in files (mmap, page cache the kernel frees) and
+    every in-memory structure is capped, so steady growth is a leak."""
+    m = m or measures(snap)
+    lv, g = snap.get("live") or {}, snap.get("guard") or {}
+    budget = int(g.get("effective_mb") or g.get("budget_mb") or 0)
+    wl = [w for w in (lv.get("workers") or []) if isinstance(w, dict)]
+    n = max(len(wl), 1)
+    recycles = sum(int(w.get("recycles") or 0) for w in wl)
+    up_h = max((snap.get("uptime") or 0) / 3600.0, 1 / 60)
+    need = int((MAIN_MB_TYPICAL + n * WORKER_MB_TYPICAL) / 0.85) + 1
+    lim = snap.get("mem_limit_mb")
+    ram_for = int(need / 0.6) + 1                               # the budget is at most 60 % of the machine
+    slope_h = (m.get("mem_slope_8h") or 0) / 24.0
+    if recycles:
+        worst = max(wl, key=lambda w: int(w.get("recycles") or 0))
+        return {"kind": "leak", "need_mb": need, "title": "Memory leak in the crawler (bug)",
+                "text": f"{recycles} worker recycle(s) in {up_h:.1f} h (most: worker {worst.get('i')}, {worst.get('recycles')}): "
+                        f"a worker grew past its cap of {worst.get('cap_mb') or '?'} MB and was restarted to protect the "
+                        "service. Memory should stay flat: send `journalctl -u torrent-search | grep \"memory:\"` to fix it."}
+    if budget and slope_h > budget * LEAK_MB_H and abs(m.get("rprobes") or 0) > 0:
+        return {"kind": "leak", "need_mb": need, "title": "Memory keeps growing (probable bug)",
+                "text": f"+{slope_h:.0f} MB/h for 8 h at a steady load. Nothing should grow with time: send the "
+                        "worker diagnostics (`journalctl -u torrent-search | grep \"memory:\"`)."}
+    cap = int(lv.get("worker_cap_mb") or 0)
+    short = (g.get("checks_24h") or 0) >= 360 and (g.get("high_share_24h") or 0) > HIGH_SHARE_RAM
+    if short or (cap and cap < WORKER_MB_TYPICAL and len(wl) > 1):
+        why = (f"the memory guard slowed the crawler {100 * (g.get('high_share_24h') or 0):.0f} % of the last 24 h"
+               if short else f"each worker only gets {cap} MB")
+        more = f" (this machine has {lim} MB)" if lim else ""
+        return {"kind": "ram", "need_mb": need, "title": "Not enough memory for this configuration",
+                "text": f"No leak, but {why}. {n} worker(s) need ~{need} MB of budget: give the machine ~{ram_for} MB of RAM"
+                        f"{more}, or use {max(n - 1, 1)} worker(s)."}
+    return {"kind": "ok", "need_mb": need, "title": "", "text": ""}
 
 
 ENGINE_MIN_PROBES = 500        # finished metadata probes per engine before comparing them
@@ -253,7 +305,10 @@ def advice(snap, m):
     if f["disk"]["days_left"] is not None and f["disk"]["days_left"] < 30:
         out.append(_sug(None, None, None, "bad", "Disk almost full",
                         f"At the current pace the data disk fills in about {f['disk']['days_left']:.0f} days.", False))
-    if f["memory"]["days_to_budget"] is not None and f["memory"]["days_to_budget"] < 30:
+    v = memory_verdict(snap, m)
+    if v["kind"] != "ok":
+        out.append(_sug(None, None, None, "bad" if v["kind"] == "leak" else "warn", v["title"], v["text"], False))
+    elif f["memory"]["days_to_budget"] is not None and f["memory"]["days_to_budget"] < 30:
         out.append(_sug(None, None, None, "warn", "Memory growing",
                         f"Program memory reaches the budget in about {f['memory']['days_to_budget']:.0f} days at the 24 h trend.", False))
     return out
@@ -371,7 +426,7 @@ class Advisor:
         return {"now": now, "analytics": st.analytics() if st is not None else {}, "live": live,
                 "guard": g.info() if g is not None else {}, "history": st.get_history(86400) if st is not None else [],
                 "settings": mgr.all_effective() if mgr is not None else {}, "cores": available_cores(),
-                "mem_limit_mb": memory_limit_mb(), "disk": self.disk(), "trackers": trk,
+                "mem_limit_mb": memory_limit_mb(skip_own=True), "disk": self.disk(), "trackers": trk,
                 "default_password": bool(self._get("default_password")), "uptime": self._get("uptime") or 0}
 
     def report(self):

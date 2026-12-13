@@ -38,6 +38,17 @@ def main():
     assert c["connections_limit"] == 1000 and c["sample_qps"] == 2.0 and c["max_probes"] == 3 and c["probe_timeout"] == 90
     shard = [S.node_shard(f"10.0.{i // 250}.{i % 250}:6881", 4) for i in range(4000)]
     assert all(700 < shard.count(k) < 1300 for k in range(4)), "BEP 51 nodes split evenly"
+    # long-lived structures are TOTALS shared by the workers, not one full copy per worker (4.10)
+    c7 = [S.worker_cfg({"port": 6881, "data_dir": "/d"}, i, 7) for i in range(7)]
+    assert sum(x["nodes_max"] for x in c7) <= 30_000 and c7[0]["nodes_max"] == 30_000 // 7
+    assert c7[0]["lru_max"] == S.LRU_MAX // 7 and c7[0]["dht_max_torrents"] == 200 and c7[0]["dht_max_peers"] == 100
+    assert S.worker_cfg({"port": 1, "data_dir": "/d"}, 0, 1)["nodes_max"] == 30_000
+    assert S.worker_cfg({"port": 1, "data_dir": "/d"}, 0, 16)["lru_max"] == S.LRU_MIN
+    lru = S._LRU(3)
+    assert [lru.hit("ab" * 20), lru.hit("AB" * 20 if False else "ab" * 20)] == [1, 2] and bytes.fromhex("ab" * 20) in lru.d
+    for k in ("01" * 20, "02" * 20, "03" * 20):
+        lru.hit(k)
+    assert len(lru.d) == 3 and bytes.fromhex("ab" * 20) not in lru.d, "capped, oldest out"
     rs = S.RemoteStore("/d")
     sent = [rs.add_hash("AB" * 20, "get_peers") for _ in range(5)]
     assert sent == [True, True, False, False, False] and rs.counters["hash_events"] == 3, "1st and 2nd sighting travel"
@@ -104,6 +115,9 @@ def main():
     assert wait(lambda: all(x in st.hashes or x in st.torrents for x in own))
     assert st.counters["hash_events"] >= 30 + 3
     print("3 workers: every hash probed once, metadata and health in the Store, failures marked, discovery: OK", started)
+    assert all((w.live.get("diag") or {}).get("heavy") == 0 for w in cr.workers), [w.live.get("diag") for w in cr.workers]
+    assert all((w.live.get("diag") or {}).get("hp") == 0 and (w.live.get("diag") or {}).get("known") == 0 for w in cr.workers)
+    print("workers do not load the web/Store/numpy (main script not re-run); no peer lists left behind: OK")
 
     # re-scans requested from the panel go out as forced refreshes
     before = st.counters.get("health_checks", 0)
@@ -147,6 +161,22 @@ def main():
     assert wait(lambda: all(H(i) in st.torrents for i in range(200, 230)), 40), [H(i) in st.torrents for i in range(200, 230)]
     assert all(ih in st.torrents for ih in lost) and st.counters["worker_restarts"] == 1
     print(f"worker killed with {len(lost)} probes in flight: restarted, probes requeued and indexed: OK")
+
+    # memory safety net: a worker above its cap is stopped in order and started again at once (not a failure)
+    S.WORKER_CAP_MIN, S.RECYCLE_GAP = 1, 0.5
+    for i in range(300, 330):
+        st.add_hash(H(i), "bep51")
+    restarts = [w.restarts for w in cr.workers]
+    cr.set_memory_budget(1)                                   # cap 1 MB: every worker is "over"
+    assert wait(lambda: st.counters.get("worker_recycles", 0) >= 2, 30), st.counters.get("worker_recycles")
+    cr.set_memory_budget(0)                                   # no budget known: no caps
+    assert wait(lambda: all(w.alive for w in cr.workers), 20)
+    assert [w.restarts for w in cr.workers] == restarts, "a recycle is not counted as a crash"
+    assert sum(w.recycles for w in cr.workers) == st.counters["worker_recycles"]
+    assert wait(lambda: all(H(i) in st.torrents for i in range(300, 330)), 40), "probes cut by a recycle are requeued"
+    rep = cr.workers_report()
+    assert all("recycles" in r and "cap_mb" in r for r in rep)
+    print(f"memory cap: {st.counters['worker_recycles']} worker(s) recycled, restarted at once, probes requeued: OK")
 
     # clean stop: every worker saves its DHT state
     t0 = time.time()

@@ -16,15 +16,19 @@ uses, which turns every write into an event. An engine is any class built as Eng
 _start_job(ih, kind), jobs {ih: job with .kind}, live, tracker_stats, brake, apply_setting(), set_memory_pressure(),
 and that calls self._tick(now) once per loop iteration (crawler.Crawler does).
 """
+import gc
 import logging
 import math
 import multiprocessing as mp
 import os
+import sys
 import threading
 import time
 import zlib
 from collections import Counter, OrderedDict, deque
 from multiprocessing.connection import wait as mp_wait
+
+from memstat import trim, tune_malloc
 
 log = logging.getLogger("shards")
 
@@ -34,9 +38,24 @@ MB_PER_WORKER = 150             # memory one worker process needs (interpreter +
 FLUSH_S = 0.2                   # worker → main batches
 LIVE_S = 2.0                    # telemetry period
 FILL_S = 0.1                    # how often the coordinator hands out probes
-LRU_MAX = 200_000               # hashes a worker remembers having sent (repeats beyond the 2nd sighting are only counted)
+LRU_MAX = 200_000               # hashes ALL workers remember having sent (split /N; repeats beyond the 2nd are only counted)
+LRU_MIN = 20_000
+# Totals shared by the workers (each gets 1/N, at least the minimum): what a single process would keep, not N times it.
+SHARED_CAPS = {"nodes_max": (30_000, 2_000),             # DHT nodes known for BEP 51 sampling
+               "dht_max_torrents": (1000, 200),          # torrents our DHT node stores peers for (others' announces)
+               "dht_max_peers": (100, 100),              # peers per stored torrent (not split: per torrent)
+               "alert_queue_size": (2000, 1000)}         # libtorrent alert queue
 RESTART_MIN, RESTART_MAX = 5, 300
 STOP_WAIT = 60
+# Memory safety net: a worker above its share of the budget is stopped in order (it saves its DHT state, its probes go back
+# to the queue) and started again at once. Memory must not grow (tests/soak_memory.py): every recycle is reported as a
+# leak to investigate, it only keeps the service up meanwhile.
+RECYCLE_GAP = 60                # s between two recycles (never all workers at once)
+RECYCLE_OVER = 2                # consecutive telemetry readings (LIVE_S apart) above the cap before acting
+RECYCLE_STOP_WAIT = 30          # s a recycled worker gets to save and exit before it is killed
+WORKER_CAP_MIN = 96             # MB: never a cap below this (interpreter + engine at rest)
+BUDGET_SHARE = 0.85             # share of the memory budget the processes may use together (the rest: headroom)
+DIAG_S = 600                    # memory diagnostics of each worker in the journal
 SPLIT_KEYS = ("connection_speed", "connections_limit", "sample_qps", "max_probes")   # totals divided among the workers
 ENGINES = {"libtorrent": "shards:WorkerCrawler", "own": "pyengine.engine:OwnEngine"}
 ENGINE_KEY = {"libtorrent": "lt", "own": "own"}           # short names in the per-engine counters (eng_<key>_<counter>)
@@ -89,6 +108,9 @@ def worker_cfg(cfg, i, n):
         if cfg.get(k) is not None:
             v = cfg[k]
             c[k] = max(split(v, n, i), 1) if isinstance(v, int) else round(float(v) / n, 3)
+    for k, (total, low) in SHARED_CAPS.items():
+        c[k] = max(int(cfg.get(k) or total) // (n if k != "dht_max_peers" else 1), low)
+    c["lru_max"] = max(LRU_MAX // max(n, 1), LRU_MIN)
     c["alert_wait_ms"] = 100
     return c
 
@@ -99,7 +121,12 @@ class _LRU:
         self.cap, self.d = cap, OrderedDict()
 
     def hit(self, key):
-        """Times key was seen (1 = first time)."""
+        """Times key was seen (1 = first time). A hex infohash is stored as its 20 bytes (~100 B less per entry)."""
+        if isinstance(key, str) and len(key) == 40:
+            try:
+                key = bytes.fromhex(key)
+            except ValueError:
+                pass
         n = self.d.pop(key, 0) + 1
         self.d[key] = n
         if len(self.d) > self.cap:
@@ -151,7 +178,7 @@ class _RemoteStats:
 class RemoteStore:
     """The Store as seen by an engine inside a worker: writes become events for the main process."""
 
-    def __init__(self, data_dir, seed_nodes=(), peers_enabled=True, keep_dht=False):
+    def __init__(self, data_dir, seed_nodes=(), peers_enabled=True, keep_dht=False, lru_max=LRU_MAX):
         self.dir = data_dir
         self.counters = Counter()                # deltas since the last batch (the engine also reads a few)
         self.ev = []
@@ -162,7 +189,7 @@ class RemoteStore:
         self.overdue_n = self.live_count = 0
         self.peers = _RemotePeers(self, peers_enabled, keep_dht)
         self.stats = _RemoteStats()
-        self.seen = _LRU(LRU_MAX)
+        self.seen = _LRU(int(lru_max))
         self.hp = {}                             # ih -> peers that announced it (fetch probes)
         self.sent_counters = Counter()           # running totals already sent (snapshot figures)
 
@@ -221,6 +248,7 @@ class Link:
         self.queue = deque()                     # (ih, kind) to start
         self.assigned = set()
         self.t_flush = self.t_live = 0.0
+        self.t_diag = time.time()
         self.stopping = False
         self._ended = []
 
@@ -237,6 +265,8 @@ class Link:
             ih, kind = self.queue.popleft()
             if ih not in eng.jobs:
                 eng._start_job(ih, kind)
+            st.hp.pop(ih, None)                  # the engine took them at the start (or the probe did not start):
+            st.peers.known.pop(ih, None)         # never kept beyond that
             if ih not in eng.jobs:               # could not start: the engine already reported failed/deferred
                 self.assigned.discard(ih)
                 self._ended.append(ih)
@@ -259,6 +289,9 @@ class Link:
                 eng.apply_setting(key, v)
         elif k == "mem":
             eng.set_memory_pressure(msg[1])
+            if msg[1]:                           # high/critical: hand the free heap back, as the main process does
+                gc.collect()
+                trim()
         elif k == "q":
             self.store.queues["other"].n = int(msg[1])
         elif k == "stop":
@@ -287,6 +320,10 @@ class Link:
             lv = eng.snapshot()
             lv["probes_by_kind"] = dict(Counter(getattr(j, "kind", "fetch") for j in eng.jobs.values()))
             lv["mem_mb"] = _own_mem_mb()
+            lv["diag"] = mem_diag(eng, st, self)
+            if now - self.t_diag >= DIAG_S:
+                self.t_diag = now
+                log.info("memory: %s MB anon, %s", lv["mem_mb"], " ".join(f"{k}={v}" for k, v in lv["diag"].items()))
             lv["bep51_queries"] = st.sent_counters.get("bep51_queries", 0)
             lv["bep51_replies"] = st.sent_counters.get("bep51_replies", 0)
             b["live"] = lv
@@ -297,6 +334,47 @@ class Link:
         except (OSError, ValueError, BrokenPipeError):
             self.stopping = True
             eng.stop()
+
+
+def _n(x):
+    try:
+        return len(x)
+    except TypeError:
+        return 0
+
+
+def mem_diag(eng, store, link=None):
+    """Sizes of every long-lived structure of a worker (journal every DIAG_S and the soak test): what grows when memory grows."""
+    d = {"jobs": _n(getattr(eng, "jobs", ())), "nodes": _n(getattr(eng, "known_nodes", ())),
+         "heap": _n(getattr(eng, "node_heap", ())), "trk": _n(getattr(eng, "tracker_stats", ())),
+         "seen": _n(store.seen.d), "hp": _n(store.hp), "known": _n(store.peers.known), "ev": _n(store.ev),
+         "py_blocks": sys.getallocatedblocks(),
+         "heavy": sum(1 for m in ("numpy", "flask", "store") if m in sys.modules)}    # must be 0: see _start_process
+    if link is not None:
+        d["assigned"], d["queue"] = _n(link.assigned), _n(link.queue)
+    extra = getattr(eng, "mem_diag", None)
+    if callable(extra):
+        try:
+            d.update(extra())
+        except Exception:
+            pass
+    return d
+
+
+def _start_process(p):
+    """Starts a spawned worker WITHOUT re-running the main script in it. spawn re-executes `__main__` by path in every child
+    (app.py: Flask, the Store, numpy… tens of MB per worker that never use them). The preparation data is computed inside
+    start(), so hiding `__main__.__file__` just for that call is enough; the target (shards.worker_main) is imported by name."""
+    main = sys.modules.get("__main__")
+    path = getattr(main, "__file__", None)
+    if main is None or path is None or getattr(main, "__spec__", None) is not None:
+        p.start()
+        return
+    del main.__file__
+    try:
+        p.start()
+    finally:
+        main.__file__ = path
 
 
 def _own_mem_mb():
@@ -319,11 +397,13 @@ def _load(spec):
 def worker_main(index, conn, cfg):
     """Entry point of a worker process (spawned)."""
     logging.basicConfig(level=logging.INFO, format=f"%(asctime)s w{index} %(name)s %(levelname)s %(message)s")
+    tune_malloc()                                # app.py is not run here (see _start_process): same malloc settings
     try:
         os.nice(1)                               # the Store and the web (main process) answer first
     except OSError:
         pass
-    store = RemoteStore(cfg["data_dir"], cfg.get("seed_nodes", ()), cfg.get("peers_enabled", True), cfg.get("keep_dht", False))
+    store = RemoteStore(cfg["data_dir"], cfg.get("seed_nodes", ()), cfg.get("peers_enabled", True), cfg.get("keep_dht", False),
+                        cfg.get("lru_max", LRU_MAX))
     cls = _load(ENGINES.get(cfg.get("engine", "libtorrent"), cfg.get("engine", "")))
     eng = cls(store, cfg)
     link = Link(conn, index, store, eng)
@@ -398,6 +478,9 @@ class Worker:
         self.error = None
         self.alive = False
         self.engine = "libtorrent"
+        self.recycles = 0
+        self.recycling = 0.0                     # when it was asked to stop for memory (0 = not being recycled)
+        self.over = 0                            # consecutive readings above the cap
 
 
 class ShardedCrawler(threading.Thread):
@@ -427,6 +510,8 @@ class ShardedCrawler(threading.Thread):
         self.probe_timeout_now = int(c["probe_timeout"])
         self._dispatch_ms = deque(maxlen=200)
         self._stopped = threading.Event()
+        self.budget_mb = 0                       # the memory guard's (effective) budget: set_memory_budget
+        self._last_recycle = 0.0
 
     # ---------------------------------------------------------------- the interface Crawler offers
     @property
@@ -504,6 +589,7 @@ class ShardedCrawler(threading.Thread):
                         "loop_ms": lv.get("loop_ms"), "cpu": lv.get("cpu"), "cpu_brake": lv.get("cpu_brake", 1.0),
                         "rx_bps": lv.get("rx_bps", 0), "tx_bps": lv.get("tx_bps", 0), "mem_mb": lv.get("mem_mb"),
                         "incoming": lv.get("incoming_connections", 0), "peers": lv.get("peers_connected", 0),
+                        "recycles": w.recycles, "cap_mb": self.live.get("worker_cap_mb", 0),
                         "error": w.error or lv.get("error")})
         return out
 
@@ -533,7 +619,7 @@ class ShardedCrawler(threading.Thread):
         cfg["peers_enabled"] = bool(getattr(getattr(self.store, "peers", None), "enabled", True))
         cfg["keep_dht"] = bool(getattr(getattr(self.store, "peers", None), "keep_dht", False))
         p = self._ctx.Process(target=worker_main, args=(w.i, child, cfg), name=f"dhtsearch-w{w.i}", daemon=True)
-        p.start()
+        _start_process(p)
         child.close()
         w.proc, w.conn, w.alive, w.error = p, parent, True, None
         w.started_at = time.time()
@@ -572,6 +658,11 @@ class ShardedCrawler(threading.Thread):
         w.inflight.clear()
         if self.stop_evt.is_set():
             return
+        if w.recycling:                          # stopped by us for memory: straight back, it is not a failure
+            w.recycling, w.over = 0.0, 0
+            w.next_start = time.time()
+            log.warning("worker %d recycled (memory): %d probes back to the queue", w.i, n)
+            return
         w.restarts += 1
         delay = min(RESTART_MIN * 2 ** min(w.restarts - 1, 6), RESTART_MAX)
         w.next_start = time.time() + delay
@@ -609,6 +700,8 @@ class ShardedCrawler(threading.Thread):
                     self.dispatch.note(ms)
                 now = time.time()
                 for w in self.workers:
+                    if w.alive and w.recycling and now - w.recycling > RECYCLE_STOP_WAIT and w.proc is not None:
+                        w.proc.kill()                # did not save and exit in time
                     if w.alive and w.proc is not None and not w.proc.is_alive():
                         self._lost(w, "process exited")
                     elif not w.alive and not stopping and w.next_start and now >= w.next_start:
@@ -628,6 +721,7 @@ class ShardedCrawler(threading.Thread):
                     q = self.store.queues.get("other") if hasattr(self.store, "queues") else None
                     self._broadcast(("q", len(q) if q is not None else 0))
                     self._aggregate()
+                    self._check_memory(now)
                 if now - t_pt >= 10:
                     t_pt = now
                     self._record_point(now)
@@ -748,6 +842,44 @@ class ShardedCrawler(threading.Thread):
         for w in alive:
             if out[w.i] and not self._send(w, ("jobs", out[w.i])):
                 self._lost(w, "send failed")
+
+    def set_memory_budget(self, mb):
+        """The memory guard's budget (memguard.MemGuard.check): the workers share what the main process leaves."""
+        self.budget_mb = int(mb or 0)
+
+    def worker_cap_mb(self, main_mb=None):
+        if not self.budget_mb:
+            return 0
+        main_mb = _own_mem_mb() if main_mb is None else main_mb
+        return max(WORKER_CAP_MIN, int((self.budget_mb * BUDGET_SHARE - (main_mb or 0)) / max(self.n, 1)))
+
+    def _check_memory(self, now):
+        """The safety net: recycle a worker above its cap (or the biggest one when the guard is critical)."""
+        cap = self.worker_cap_mb()
+        self.live["worker_cap_mb"] = cap
+        if not cap:
+            return
+        alive = [w for w in self.workers if w.alive and not w.recycling]
+        for w in alive:
+            w.over = w.over + 1 if int(w.live.get("mem_mb") or 0) > cap else 0
+        if not alive or now - self._last_recycle < RECYCLE_GAP:
+            return
+        over = [w for w in alive if w.over >= RECYCLE_OVER]
+        if not over and self.mem_level >= 2:
+            big = max(alive, key=lambda w: int(w.live.get("mem_mb") or 0))
+            over = [big] if int(big.live.get("mem_mb") or 0) > cap * 0.6 else []
+        if over:
+            self._recycle(max(over, key=lambda w: int(w.live.get("mem_mb") or 0)), cap, now)
+
+    def _recycle(self, w, cap, now):
+        self._last_recycle = now
+        w.recycling = now
+        w.recycles += 1
+        self.store.counters["worker_recycles"] += 1
+        log.warning("worker %d uses %s MB (cap %d MB): recycling it (memory should not grow: worker diagnostics %s)",
+                    w.i, w.live.get("mem_mb"), cap, w.live.get("diag"))
+        if not self._send(w, ("stop",)):
+            w.proc.kill()
 
     def _aggregate(self):
         """The live figures of the whole crawler: sums over the workers (+ this process' CPU)."""

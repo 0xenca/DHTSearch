@@ -24,6 +24,10 @@ Never write public domains, deployment hosts/IPs, admin passwords or any other c
 - **A new module, package file or static file goes into `REQUIRED_FILES` in `install.sh`** (block `# --- files`): the installer
   refuses an incomplete copy before changing anything, and `tests/test_install_files.py` fails until the list matches the repository
   (top-level `*.py`, `pyengine/*.py`, `static/*`, `requirements.txt`).
+- **Memory must stay flat for years** (4.10): every collection that lives longer than one probe has a cap; in workers the cap
+  is a TOTAL split by N (`shards.SHARED_CAPS`, `lru_max`, `worker_cfg`), never one full copy per worker. Workers must not
+  import the web, the Store or numpy (`_start_process` hides `__main__.__file__` during spawn; `mem_diag()["heavy"]` must be 0).
+  A worker recycle means a leak: find it, do not raise caps or the budget.
 - Roll-back in `install.sh` (`on_exit` trap, `STAGE`): stopped → start again; copied → restore `<dir>.prev` (rsync `--checksum`) and
   start; converting → leave stopped; converted → start the new version; done → nothing. Keep `STAGE` updated if steps move.
 - **Every `install.sh` option has an entry in `settings.SPEC`** (env `TS_*`, apply `live`/`restart`/`installer`) so it can be
@@ -177,6 +181,20 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   probes `clamp(125·cores, 150, 600·W)` ≤ budget, attempts/s `clamp(40·cores, 30, 300·W)`, connections `clamp(3·budget, 3000, 6000·W)`.
   `install.sh` validates the DHT range (≤ 65535, not the web/AI port, UDP free) and opens it (ufw `a:b`, firewalld `a-b`).
 - Tests: `tests/test_shards.py` runs 3 real worker processes with `tests/fake_engine.py` (ports 7000–7002, no network).
+- Memory (4.10): `worker_cfg` adds the shared caps (`SHARED_CAPS`: `nodes_max` 30 000, `dht_max_torrents` 1000, `alert_queue_size`
+  2000 split /N with minimums; `dht_max_peers` per torrent) and `lru_max` (`LRU_MAX // N`, ≥ `LRU_MIN`); `_LRU` keys are 20 bytes.
+  `Link.tick` drops `hp`/`peers.known` once a probe started; a `mem` level ≥ 1 makes the worker `gc.collect()` + `trim()`.
+  Telemetry `live.diag` = `mem_diag(eng, store, link)` (+ engine `mem_diag()`), logged every `DIAG_S` 600 s as `w<i> … memory:`.
+  Recycling: `set_memory_budget` (called by `MemGuard.check` with the effective budget) → `worker_cap_mb` = (budget ×
+  `BUDGET_SHARE` − main) / N ≥ `WORKER_CAP_MIN`; `_check_memory` (every `LIVE_S`) → `_recycle` after `RECYCLE_OVER` readings or the
+  biggest at critical, ≤ 1 per `RECYCLE_GAP`; `_lost` restarts a recycled worker at once (not counted in `restarts`), kill after
+  `RECYCLE_STOP_WAIT`. Counter `worker_recycles`; rows carry `recycles`, `cap_mb`.
+- `MemGuard`: anon = max(main + workers, service cgroup anon) under systemd (`INVOCATION_ID`); `effective_mb()` = min(budget,
+  `LIMIT_SHARE` 0.85 × MemoryMax); `levels` deque (24 h) → `high_share_24h`. Budget ≤ `settings.max_budget(container)` = 60 %
+  (−768 MB with local AI), same as bash `max_budget` (`test_install_sizing` checks parity); `memory_limit_mb(skip_own=True)` =
+  container memory without the service's own limit (panel limit, advisor `mem_limit_mb`).
+- `advisor.memory_verdict`: leak (any recycle, or 8 h slope > `LEAK_MB_H` × budget per hour) vs ram (guard high > 10 % of 24 h or
+  worker cap < `WORKER_MB_TYPICAL`) vs ok; a leak suppresses the "Larger memory budget" suggestion.
 
 ## Own engine (4.9, `pyengine/`)
 

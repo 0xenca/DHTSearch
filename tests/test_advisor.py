@@ -232,4 +232,24 @@ assert AD.engine_comparison({**c, "eng_own_metadata_ok": 270, "eng_own_fail_nope
 assert AD.engine_comparison({"eng_lt_metadata_ok": 900, "eng_own_metadata_ok": 10}) is None, "too few probes of one engine"
 assert any("engine finds more" in x["title"] for x in AD.advice({"analytics": {"counters": c}}, {}))
 print("engine comparison (mixed): OK")
+
+# memory: a bug (leak) or not enough RAM?
+W = lambda n, rec=0, cap=150: [{"i": i, "alive": True, "recycles": rec if i == 1 else 0, "cap_mb": cap, "mem_mb": 90} for i in range(n)]  # noqa: E731
+ok = AD.memory_verdict(snap(live={"workers": W(7), "worker_cap_mb": 120}))
+assert ok["kind"] == "ok", ok
+v = AD.memory_verdict(snap(live={"workers": W(7, rec=3), "worker_cap_mb": 120}))
+assert v["kind"] == "leak" and "3 worker recycle" in v["text"] and "worker 1" in v["text"], v
+v = AD.memory_verdict(snap(history=hist(hours=10, mem_day=24 * 60)))          # +60 MB/h for 10 h, steady load
+assert v["kind"] == "leak" and "MB/h" in v["text"], v
+assert AD.memory_verdict(snap(history=hist(hours=10, mem_day=24 * 5)))["kind"] == "ok", "+5 MB/h: noise, not a leak"
+v = AD.memory_verdict(snap(guard={"checks_24h": 8000, "high_share_24h": 0.3}, live={"workers": W(7), "worker_cap_mb": 120}))
+assert v["kind"] == "ram" and "30 %" in v["text"] and v["need_mb"] == int((160 + 700) / 0.85) + 1, v
+assert "6 worker(s)" in v["text"] and "RAM" in v["text"], v
+v = AD.memory_verdict(snap(live={"workers": W(7), "worker_cap_mb": 80}))
+assert v["kind"] == "ram" and "only gets 80 MB" in v["text"], v
+leak = snap(live={"workers": W(3, rec=2), "worker_cap_mb": 120}, guard={"event_at": NOW - 600, "level": "high"})
+sug = AD.suggest(leak)
+assert "mem_budget" not in keys(sug), "a leak is never answered with a bigger budget"
+assert any(x["title"].startswith("Memory leak") and x["severity"] == "bad" for x in sug)
+print("memory verdict: leak (recycles, sustained growth) vs not enough RAM (guard busy, small caps): OK")
 print("ALL OK (advisor)")

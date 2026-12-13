@@ -16,6 +16,7 @@ the index, meta.log) is not counted: the kernel reclaims it by itself whenever m
 """
 import gc
 import logging
+from collections import deque
 import os
 import threading
 import time
@@ -25,6 +26,8 @@ from memstat import process_memory, trim
 log = logging.getLogger("memguard")
 
 HIGH, CRITICAL = 0.75, 0.90              # share of the budget that raises the level
+LIMIT_SHARE = 0.85                       # effective budget: at most this share of the service's hard limit (MemoryMax), which
+                                         # also counts the file cache: a budget next to the limit acts too late (4.10)
 HIGH_OFF, CRITICAL_OFF = 0.65, 0.80      # ... and that lowers it again
 LEVELS = ("normal", "high", "critical")
 
@@ -38,9 +41,11 @@ def _read(path):
         return None
 
 
-def memory_limit_mb():
+def memory_limit_mb(skip_own=False):
     """The memory this process may use: the lowest limit of its cgroup and every parent (systemd MemoryMax/High of the
-    service, the LXC / Docker container) and the RAM the system reports (LXC with lxcfs shows the container's)."""
+    service, the LXC / Docker container) and the RAM the system reports (LXC with lxcfs shows the container's).
+    skip_own: leave out this process' own cgroup (the service's MemoryMax, which install.sh derives from the budget):
+    the memory of the machine / container itself."""
     lims = []
     try:
         with open("/proc/meminfo") as f:
@@ -60,6 +65,8 @@ def memory_limit_mb():
         ctrl, _, path = rest.partition(":")
         if h == "0" and ctrl == "":                                       # cgroup v2
             d = "/sys/fs/cgroup" + path.rstrip("/")
+            if skip_own and d != "/sys/fs/cgroup":
+                d = os.path.dirname(d)
             while d.startswith("/sys/fs/cgroup"):
                 for name in ("memory.max", "memory.high"):
                     v = _read(os.path.join(d, name))
@@ -69,7 +76,8 @@ def memory_limit_mb():
                     break
                 d = os.path.dirname(d)
         elif "memory" in ctrl.split(","):                                 # cgroup v1
-            for d in ("/sys/fs/cgroup/memory" + path, "/sys/fs/cgroup/memory"):
+            own = "/sys/fs/cgroup/memory" + path
+            for d in ((os.path.dirname(own.rstrip("/")),) if skip_own else (own,)) + ("/sys/fs/cgroup/memory",):
                 v = _read(os.path.join(d, "memory.limit_in_bytes"))
                 if v and v < (1 << 60):
                     lims.append(v)
@@ -99,13 +107,24 @@ class MemGuard(threading.Thread):
         self._last_trim = 0.0
         self._last_ckpt = 0.0
         self._last_release, self._release_lvl = 0.0, 0
+        self.levels = deque(maxlen=8640)                  # the level at every check (10 s): last 24 h, for the advisor
 
     def stop(self):
         self.stop_evt.set()
 
     def info(self):
-        return {"budget_mb": self.budget, "auto": self.auto, "level": LEVELS[self.level], **self.last,
-                "events": dict(self.events)}
+        lv = list(self.levels)
+        high = round(sum(1 for x in lv if x) / len(lv), 3) if lv else 0.0
+        return {"budget_mb": self.budget, "effective_mb": self.effective_mb(), "auto": self.auto, "level": LEVELS[self.level],
+                **self.last, "events": dict(self.events), "high_share_24h": high, "checks_24h": len(lv)}
+
+    def effective_mb(self, limit_mb=None):
+        """The budget actually enforced: never closer to the service's hard limit than LIMIT_SHARE."""
+        if limit_mb is None:
+            limit_mb = self.last.get("limit_mb")
+        if limit_mb:
+            return max(64, min(self.budget, int(limit_mb * LIMIT_SHARE)))
+        return self.budget
 
     def run(self):
         while not self.stop_evt.wait(self.interval):
@@ -123,16 +142,26 @@ class MemGuard(threading.Thread):
         """One evaluation (also called by the tests with a made-up figure). Returns the level."""
         now = time.time()
         if anon_mb is None:
-            anon_mb = process_memory().get("rss_anon_mb")
+            pm = process_memory()
+            anon_mb = pm.get("rss_anon_mb")
             cr = self.get_crawler()
             if anon_mb is not None and cr is not None and hasattr(cr, "child_mem_mb"):
                 anon_mb += cr.child_mem_mb()                # worker processes (shards.py): the budget covers them all
+            cg = pm.get("cgroup") or {}
+            if os.environ.get("INVOCATION_ID"):             # a systemd service: its cgroup holds only this service
+                if anon_mb is not None and cg.get("anon_mb"):
+                    anon_mb = max(anon_mb, int(cg["anon_mb"]))  # what the kernel counts (incl. memory RssAnon misses)
+                self.last["limit_mb"] = cg.get("limit_mb")
         if anon_mb is None:                                 # not Linux: only the periodic trim
             if now - self._last_trim >= 60:
                 trim()
                 self._last_trim = now
             return self.level
-        frac = anon_mb / max(self.budget, 1)
+        budget = self.effective_mb()
+        cr = self.get_crawler()
+        if cr is not None and hasattr(cr, "set_memory_budget"):
+            cr.set_memory_budget(budget)                    # the workers' caps (shards: recycling)
+        frac = anon_mb / max(budget, 1)
         if frac >= CRITICAL:
             lvl = 2
         elif frac >= HIGH:
@@ -142,7 +171,7 @@ class MemGuard(threading.Thread):
         else:
             lvl = 0
         if lvl != self.level:
-            log.warning("memory %s: program %d MB of a %d MB budget (%.0f %%)%s", LEVELS[lvl], anon_mb, self.budget,
+            log.warning("memory %s: program %d MB of a %d MB budget (%.0f %%)%s", LEVELS[lvl], anon_mb, budget,
                         frac * 100, " -> releasing memory and slowing the crawler" if lvl > self.level else "")
             if lvl > self.level:
                 self.events[LEVELS[lvl]] += 1
@@ -160,6 +189,7 @@ class MemGuard(threading.Thread):
             trim()
             self._last_trim = now
         self.last.update(anon_mb=int(anon_mb), at=int(now))
+        self.levels.append(lvl)
         return lvl
 
     def release(self, lvl, now):

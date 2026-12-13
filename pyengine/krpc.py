@@ -214,8 +214,9 @@ class Node(asyncio.DatagramProtocol):
     """One DHT node. `events` receives: get_peers(ih, addr), announce(ih, ip, port, addr), node(addr, id),
     query_in(addr, unsolicited), external_ip(ip). Rates are left to the caller (the engine's token buckets)."""
 
-    def __init__(self, events=None, node_id=None, allow_private=False):
+    def __init__(self, events=None, node_id=None, allow_private=False, stored_torrents=STORED_TORRENTS):
         self.events = events
+        self.stored_torrents = int(stored_torrents)     # torrents whose announced peers we keep for others
         self.id = node_id or os.urandom(20)
         self.table = Table(self.id)
         self.allow_private = allow_private
@@ -441,7 +442,7 @@ class Node(asyncio.DatagramProtocol):
         d = self.peers.get(ih)
         if d is None:
             d = self.peers[ih] = OrderedDict()
-            if len(self.peers) > STORED_TORRENTS:
+            if len(self.peers) > self.stored_torrents:
                 self.peers.popitem(last=False)
         else:
             self.peers.move_to_end(ih)

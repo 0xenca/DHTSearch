@@ -367,7 +367,7 @@ with the catalogue**:
 
 **Memory guard** (`memguard.py`). Rather than "free memory when it is already full", it keeps the program under a
 **budget** — `--mem-budget MB` (`TS_MEM_BUDGET`; `install.sh` asks; default 30 % of the container/service limit,
-256–1024 MB) — and acts early, every 10 s:
+256–1024 MB, at most 60 % of the container) — and acts early, every 10 s (see also "Memory over the long run"):
 
 | Program memory | Level | What it does |
 |---|---|---|
@@ -390,6 +390,40 @@ start (health figures come back from `health.bin`; AI scores are recomputed).
 **Disk wear.** Writes are sequential and written once: metadata appended to `meta.log`, index segments written once
 and merged by tiers, one 4 KiB page per health measurement, a daily checkpoint. The mapping is private: changes are
 never written back to `state.bin` by the kernel (that would rewrite pages all day), only by the checkpoint.
+
+## Memory over the long run (4.10): flat, and when to add RAM
+
+With worker processes, memory is the **whole service**: main process + every worker. "Program memory" in Analytics shows that
+total (what the memory guard counts) with its parts: main, workers, file cache and the hard limit. Nothing in this program
+should grow with time:
+
+- **Shared caps, not N copies.** Everything a worker keeps beyond one probe has a cap that is a TOTAL split among the
+  workers (`shards.SHARED_CAPS`): BEP 51 nodes 30,000 in all (4.8/4.9 kept 30,000 *per worker*), the "already sent" hash
+  memory 200,000 in all with 20-byte keys, libtorrent's DHT store and alert queue. Peer lists handed with a probe are
+  dropped as soon as it starts.
+- **Light workers.** A worker no longer re-runs `app.py` (spawn re-executes the main script in every child: Flask, the
+  Store and numpy loaded 7 times for nothing). A worker at rest is ~10 MB plus its engine; under high load ~100 MB.
+- **Workers give memory back** (garbage collection + malloc trim) when the guard is at high/critical, as the main process does.
+- **The guard counts what the kernel counts** (under systemd: the service cgroup's anonymous memory, if higher than the sum
+  of the processes) against an **effective budget** of at most 85 % of the service's hard limit (`MemoryMax`, which also
+  counts file cache): a budget next to the limit acted too late and the kernel killed the service.
+- **Budget at most 60 % of the machine/container** (minus ~768 MB with a local AI model): `install.sh` proposes it (and
+  cuts it with `--yes`), the panel refuses more. 2 GiB → 1228 MB.
+- **Safety net: worker recycling.** Each worker has a cap = (effective budget × 0.85 − main process) / workers (≥ 96 MB).
+  A worker above it for two readings (or the biggest one when the guard is critical) is stopped in order — it saves its
+  DHT state (a few KB), its probes go back to the queue — and started again at once; at most one per minute. It keeps the
+  service up, but **a recycle is a bug**: the worker should not have grown.
+
+**Bug or more RAM?** Admin → Overview says which (`advisor.memory_verdict`):
+
+| Admin says | Meaning | What to do |
+|---|---|---|
+| **Memory leak in the crawler (bug)** | a worker was recycled (Crawler processes: "N recycle(s)") | send `journalctl -u torrent-search \| grep "memory:"` (each worker logs the size of its structures every 10 min) |
+| **Memory keeps growing (probable bug)** | +3 % of the budget per hour for 8 h at a steady load | the same |
+| **Not enough memory for this configuration** | no leak, but the guard slowed the crawler > 10 % of 24 h, or each worker gets < 100 MB | add the RAM it says (≈ (160 + 100 × workers) / 0.85 / 0.6 MB), or use one worker fewer |
+
+A bigger budget is never suggested while there is a leak. The catalogue itself does not need more RAM as it grows: it
+lives in files (mapped, file cache the kernel frees); only the disk grows (Overview → forecast).
 
 ## Are the seeders real? Who reports what and how to verify it
 

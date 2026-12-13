@@ -412,10 +412,16 @@ function memKpi(m) {
   const mb = x => fmtBytes((x || 0) * 1048576);
   const cg = m.cgroup;
   const g = m.guard;
-  const sub = (g ? `budget ${mb(g.budget_mb)}${g.level !== "normal" ? " · guard: " + g.level.toUpperCase() : ""} · ` : "") +
-    `RSS ${mb(m.rss_mb)} · peak ${mb(m.peak_rss_mb)}` +
-    (cg && cg.total_mb != null ? ` · systemd/container shows ${mb(cg.total_mb)} (${mb(cg.page_cache_mb)} = file cache, freed when needed)` : "");
-  return kpi("Program memory", mb(m.rss_anon_mb != null ? m.rss_anon_mb : m.rss_mb), sub);
+  // the whole service: main process + crawler workers (what the memory guard counts; 4.10)
+  const main = m.rss_anon_mb != null ? m.rss_anon_mb : m.rss_mb;
+  const total = g && g.anon_mb != null ? g.anon_mb : main + (m.workers_mb || 0);
+  const budget = g ? (g.effective_mb || g.budget_mb) : null;
+  const sub = (g ? `budget ${mb(budget)}${g.effective_mb && g.effective_mb < g.budget_mb ? ` (set ${mb(g.budget_mb)}, capped below the limit)` : ""}` +
+      `${g.level !== "normal" ? " · guard: " + g.level.toUpperCase() : ""} · ` : "") +
+    `main ${mb(main)}` + (m.workers_mb ? ` · workers ${mb(m.workers_mb)}` : "") +
+    (cg && cg.total_mb != null ? ` · systemd/container shows ${mb(cg.total_mb)} (${mb(cg.page_cache_mb)} = file cache, freed when needed` +
+      (cg.limit_mb ? `; hard limit ${mb(cg.limit_mb)})` : ")") : "");
+  return kpi("Program memory", mb(total), sub);
 }
 const st_of = (a, k) => ((a.health_states || []).find(x => x.name === k) || {}).count || 0;
 function scansKpi(a) {
@@ -780,7 +786,7 @@ function workersTable(lv) {
   const kpi = h("p", { class: "muted small" }, `${lv.workers_alive}/${lv.workers_total} running · CPU ${fmtDec(lv.cpu || 0)} % of one core ` +
     `(${fmtDec(lv.cpu_pct || 0)} % of ${fmtDec(lv.cpu_cores || 0)} cores) · store dispatch ${fmtDec(lv.dispatch_ms || 0)} ms per round` +
     (lv.memory_level ? " · memory guard active" : ""));
-  const head = ["#", "Engine", "DHT port", "State", "DHT nodes", "Probes", "CPU", "Loop", "↓ / ↑", "Incoming", "Memory"];
+  const head = ["#", "Engine", "DHT port", "State", "DHT nodes", "Probes", "CPU", "Loop", "↓ / ↑", "Incoming", "Memory / cap"];
   return h("div", null, kpi, h("div", { class: "tscroll" }, h("table", { class: "data wtbl" },
     h("thead", null, h("tr", null, head.map(x => h("th", x === "State" ? { class: "l" } : null, x)))),
     h("tbody", null, ws.map(w => h("tr", { class: w.alive ? "" : "bad" },
@@ -792,7 +798,9 @@ function workersTable(lv) {
       h("td", { title: w.cpu_brake < 1 ? "CPU brake active" : "" }, w.loop_ms != null ? fmtDec(w.loop_ms) + " ms" + (w.cpu_brake < 1 ? " ⚠" : "") : "—"),
       h("td", null, `${fmtRate(w.rx_bps || 0)} / ${fmtRate(w.tx_bps || 0)}`),
       h("td", { class: w.incoming ? "" : "warnv", title: w.incoming ? "" : "No incoming connection: is this port forwarded?" }, fmtNum(w.incoming || 0)),
-      h("td", null, w.mem_mb != null ? fmtNum(w.mem_mb) + " MB" : "—")))))));
+      h("td", { class: w.recycles ? "warnv" : "", title: w.recycles ? `Recycled ${w.recycles} time(s) for memory: a leak to report` : "Memory / cap per worker" },
+        (w.mem_mb != null ? fmtNum(w.mem_mb) + (w.cap_mb ? " / " + fmtNum(w.cap_mb) : "") + " MB" : "—") +
+        (w.recycles ? ` · ${w.recycles} recycle(s)` : ""))))))));
 }
 
 const ENGINE_LABEL = { libtorrent: "libtorrent", own: "own", lt: "libtorrent" };

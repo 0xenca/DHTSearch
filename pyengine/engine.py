@@ -343,7 +343,8 @@ class OwnEngine(threading.Thread):
         loop = self.loop = asyncio.get_running_loop()
         port = int(self.cfg["port"])
         state = self._load_state()
-        self.node = krpc.Node(self, state.get("id"), allow_private=self.cfg["allow_private"])
+        self.node = krpc.Node(self, state.get("id"), allow_private=self.cfg["allow_private"],
+                              stored_torrents=int(self.cfg.get("dht_max_torrents") or krpc.STORED_TORRENTS))
         try:
             await loop.create_datagram_endpoint(lambda: self.node, local_addr=("0.0.0.0", port))
         except OSError as e:
@@ -475,14 +476,17 @@ class OwnEngine(threading.Thread):
         stale = node.table.stale(time.time(), 16)
         if stale:
             await asyncio.gather(*[node.query(a, "ping") for a in stale], return_exceptions=True)
-        if len(self.known_nodes) < NODES_MAX // max(self.worker_count, 1):
+        if len(self.known_nodes) < self._nodes_max():
             await node.lookup(os.urandom(20), "find_node", max_queries=60)        # new nodes for BEP 51
+
+    def _nodes_max(self):
+        return int(self.cfg.get("nodes_max") or NODES_MAX)
 
     def _add_node(self, addr):
         t = (addr[0], int(addr[1]))
         if t in self.known_nodes or t[0] in self.ext_ips or not krpc.is_global(t[0], self.cfg["allow_private"]):
             return
-        if not 0 < t[1] < 65536 or len(self.known_nodes) >= NODES_MAX:
+        if not 0 < t[1] < 65536 or len(self.known_nodes) >= self._nodes_max():
             return
         if self.worker_count > 1:
             from shards import node_shard
@@ -842,6 +846,15 @@ class OwnEngine(threading.Thread):
                  "connections %d | DHT in %s", len(self.node.table), len(self.known_nodes), c.get("bep51_queries", 0),
                  c.get("bep51_replies", 0), len(self.jobs), self.conns,
                  {k[5:]: v for k, v in self.node.stats.items() if k.startswith("q_in_")})
+
+    def mem_diag(self):
+        """Sizes of the own engine's structures that live longer than a probe (see shards.mem_diag)."""
+        nd, tk = self.node, self.trk
+        return {"by_bytes": len(self.by_bytes), "bg": len(self._bg), "conns": self.conns,
+                "dht_store": len(nd.peers) if nd else 0, "dht_table": len(nd.table) if nd else 0,
+                "dht_pending": len(nd.pending) if nd else 0, "contacted": len(nd.contacted) if nd else 0,
+                "trk_pending": len(tk.pending) if tk else 0, "trk_urls": len(tk.t) if tk else 0,
+                "sessions": sum(len(j.sessions) for j in self.jobs.values())}
 
     def snapshot(self):
         lv = dict(self.live)

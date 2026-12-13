@@ -86,13 +86,22 @@ def api_stats():
         "uptime": int(time.time() - STATE["started"]),
         "live": c.snapshot() if c else {},
         "analytics": STATE["store"].analytics(),
-        "memory": dict(process_memory(), guard=STATE["guard"].info() if STATE.get("guard") else None),
+        "memory": dict(process_memory(), guard=STATE["guard"].info() if STATE.get("guard") else None,
+                       workers_mb=_workers_mb()),
     })
 
 
 @app.get("/api/version")
 def api_version():
     return jsonify(version_info())
+
+
+def _workers_mb():
+    cr = STATE.get("crawler")
+    try:
+        return cr.child_mem_mb() if cr is not None and hasattr(cr, "child_mem_mb") else None
+    except Exception:
+        return None
 
 
 @app.get("/api/history")

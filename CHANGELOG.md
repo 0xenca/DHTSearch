@@ -2,6 +2,20 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 4.10.0 — 2026-12-13
+
+Memory that stays flat with worker processes. With 7 workers the service grew ~40 MB/min until the kernel killed it: each
+worker kept full copies of structures sized for a single process (30,000 BEP 51 nodes, a 200,000-hash memory, libtorrent's
+DHT store and alert queue) and re-ran the whole web program (Flask, the Store, numpy) because spawn re-executes the main script.
+Now those caps are totals split among the workers, the hash memory uses 20-byte keys, peer lists are dropped once a probe
+starts, workers do not load the web/Store/numpy (~10 MB at rest), and they give memory back when the guard asks. The memory
+guard counts the whole service (main + workers, or the service cgroup if higher) against an effective budget of at most 85 %
+of the hard limit; the budget is at most 60 % of the machine/container (installer and panel). Safety net: a worker above its
+share of the budget is recycled in order (DHT state saved, probes requeued, restarted at once, at most one per minute) and
+reported as a leak. Admin → Overview tells a leak (bug: send the `memory:` lines of the journal) from a real shortage of RAM
+(how much to add, or one worker fewer). Analytics: "Program memory" is the whole service with its parts; "Crawler
+processes" shows memory / cap and recycles per worker. No data conversion.
+
 ## 4.9.1 — 2026-12-13
 
 Installer fixes after an update from an incomplete copy (without `pyengine/`) stopped at the self-test and left the service down.

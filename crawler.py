@@ -268,7 +268,11 @@ class Crawler(threading.Thread):
             known = set()
         applied = {k: v for k, v in tuning.items() if k in known}
         settings.update(applied)
-        mem = {k: v for k, v in LT_MEMORY.items() if k in known}
+        lt_mem = dict(LT_MEMORY)
+        for k in ("dht_max_torrents", "dht_max_peers", "alert_queue_size"):    # a worker's share (shards.worker_cfg)
+            if self.cfg.get(k):
+                lt_mem[k] = int(self.cfg[k])
+        mem = {k: v for k, v in lt_mem.items() if k in known}
         settings.update(mem)
         log.info("libtorrent memory settings: %s", mem)
         if set(tuning) - set(applied):
@@ -595,7 +599,7 @@ class Crawler(threading.Thread):
             return
         if t[0] in self.ext_ips or not _is_global(t[0]) or not (0 < t[1] < 65536):
             return
-        if len(self.known_nodes) >= NODES_MAX:
+        if len(self.known_nodes) >= int(self.cfg.get("nodes_max") or NODES_MAX):
             return
         self.known_nodes[t] = [0.0, 0]
         heapq.heappush(self.node_heap, (0.0, t))
@@ -954,6 +958,14 @@ class Crawler(threading.Thread):
         lv["cpu_brake"], lv["max_probes_now"] = self.brake.factor, self.max_probes_now()
         self.store.record_point(history_point(self.store, lv, now, len(self.jobs),
                                               sum(1 for j in self.jobs.values() if j.kind == "refresh")))
+
+    def mem_diag(self):
+        """Sizes inside libtorrent that could grow (see shards.mem_diag)."""
+        try:
+            n = len(self.ses.get_torrents()) if self.ses is not None else 0
+        except Exception:
+            n = -1
+        return {"lt_torrents": n, "ext_ips": len(self.ext_ips)}
 
     def snapshot(self):
         lv = dict(self.live)

@@ -138,6 +138,14 @@ auto_workers() {    # auto_workers CORES MEM_BUDGET_MB -> worker processes for "
   echo $n
 }
 in_range() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]; }
+max_budget() {      # max_budget MEM_TOTAL_MB [AI y/n] -> the largest memory budget (= settings.max_budget): 60 % of the
+  # machine/container (minus ~768 MB for a local AI model). The rest is file cache, the kernel and the hard limit's headroom:
+  # a budget next to the limit lets the guard act too late (4.10).
+  local t=$1
+  [ "${2:-n}" = y ] && t=$(( t - 768 ))
+  t=$(( t * 60 / 100 )); [ $t -lt 128 ] && t=128
+  echo $t
+}
 # --- sizing (end)
 # --- panel (begin: tests/test_install_sizing.py extracts this block)
 # Settings saved in the admin panel (data/settings.json), read through `tools.py settings show --shell`: only known TS_*
@@ -336,10 +344,23 @@ if [ $INSTALL_AI = y ]; then PCT=22; else PCT=30; fi
 AUTO_BUDGET=$(( MEM_TOTAL * PCT / 100 )); [ $AUTO_BUDGET -lt 256 ] && AUTO_BUDGET=256; [ $AUTO_BUDGET -gt 1024 ] && AUTO_BUDGET=1024
 echo "  Memory budget: the program memory the search service may use. Above 75 % of it the crawler slows down and"
 echo "  memory is released; systemd also stops the service from ever taking the whole machine/container (${MEM_TOTAL} MB)."
+MAX_BUDGET=$(max_budget $MEM_TOTAL $INSTALL_AI)
+[ $AUTO_BUDGET -gt $MAX_BUDGET ] && AUTO_BUDGET=$MAX_BUDGET
 while :; do
-  DEF=${TS_MEM_BUDGET:-${P_MEM_BUDGET:-$(unit_arg mem-budget || true)}}
-  ask MEM_BUDGET "Memory budget in MB" "${DEF:-$AUTO_BUDGET}"
-  [[ "$MEM_BUDGET" =~ ^[0-9]+$ ]] && [ "$MEM_BUDGET" -ge 128 ] && break
+  DEF=${TS_MEM_BUDGET:-${P_MEM_BUDGET:-$(unit_arg mem-budget || true)}}; DEF=${DEF:-$AUTO_BUDGET}
+  if [[ "$DEF" =~ ^[0-9]+$ ]] && [ "$DEF" -gt $MAX_BUDGET ] && [ $YES -eq 0 ]; then
+    warn "the current budget ($DEF MB) is above 60 % of the ${MEM_TOTAL} MB here: proposing $MAX_BUDGET MB"; DEF=$MAX_BUDGET
+  fi
+  ask MEM_BUDGET "Memory budget in MB (at most $MAX_BUDGET)" "$DEF"
+  if [[ "$MEM_BUDGET" =~ ^[0-9]+$ ]] && [ "$MEM_BUDGET" -ge 128 ]; then
+    [ "$MEM_BUDGET" -le $MAX_BUDGET ] && break
+    if [ $YES -eq 1 ]; then
+      warn "memory budget $MEM_BUDGET MB is above 60 % of the ${MEM_TOTAL} MB here: using $MAX_BUDGET MB"
+      MEM_BUDGET=$MAX_BUDGET; break
+    fi
+    warn "at most $MAX_BUDGET MB (60 % of ${MEM_TOTAL} MB): the rest is file cache, the kernel and headroom below the hard limit"
+    continue
+  fi
   [ $YES -eq 1 ] && die "invalid TS_MEM_BUDGET: $MEM_BUDGET"
   warn "a number of MB, at least 128"
 done

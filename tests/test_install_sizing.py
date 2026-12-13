@@ -28,6 +28,15 @@ for cores, mem, w in ((1, 512, 1), (2, 1024, 1), (4, 1024, 3), (4, 300, 2), (8, 
     assert sh(f"auto_workers {cores} {mem}") == str(min(max(min(cores - 1, 8), 1), max(mem // 150, 1))), (cores, mem)
 print("suggested sizing for 1/2/4/8/16 cores, several budgets and worker processes; auto workers: OK")
 
+# largest memory budget: 60 % of the machine/container (minus the AI model), same rule as settings.max_budget (4.10)
+sys.path.insert(0, ROOT)
+from settings import max_budget
+for total in (100, 512, 1024, 2048, 3000, 8192):
+    for ai in ("n", "y"):
+        assert sh(f"max_budget {total} {ai}") == str(max_budget(total, ai == "y")), (total, ai)
+assert sh("max_budget 2048") == "1228" and sh("max_budget 2048 y") == "768"
+print("largest memory budget (60 %) identical in bash and Python: OK")
+
 # cores: nproc limited by the cgroup quota (v2 cpu.max, v1 cfs), never below 1
 n = int(subprocess.run(["nproc"], capture_output=True, text=True).stdout.strip() or 1)
 def cg(files):

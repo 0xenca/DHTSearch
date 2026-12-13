@@ -77,6 +77,13 @@ _S = [
 SPEC = {k: {"key": k, "type": t, "min": lo, "max": hi, "group": g, "apply": ap, "env": env, "dest": dest,
             "label": lab, "help": hlp} for k, t, lo, hi, g, ap, env, dest, lab, hlp in _S}
 CHOICES = {"engine": ("libtorrent", "own", "mixed")}
+
+
+def max_budget(container_mb, ai=False):
+    """The largest memory budget (= install.sh max_budget): 60 % of the machine / container (minus ~768 MB for a local AI
+    model). The rest is file cache, the kernel and headroom below the hard limit (a budget next to it acts too late)."""
+    t = int(container_mb) - (768 if ai else 0)
+    return max(128, t * 60 // 100)
 LIVE = tuple(k for k, s in SPEC.items() if s["apply"] == "live")
 GROUPS = tuple(dict.fromkeys(s["group"] for s in SPEC.values()))
 
@@ -312,10 +319,10 @@ class Manager:
     def limits(self):
         try:
             from memguard import memory_limit_mb
-            lim = memory_limit_mb()
+            lim = memory_limit_mb(skip_own=True)
         except Exception:
             lim = None
-        return {"mem_budget": max(128, lim // 2) if lim else None}
+        return {"mem_budget": max_budget(lim) if lim else None}
 
     def _hook(self, name):
         fn = self.hooks.get(name)
