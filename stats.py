@@ -4,7 +4,9 @@ PERSISTENT statistics (survive restarts and deployments).
   · cumulative counters             -> stats.json
   · lifetime totals                 -> stats.json  (uptime, sessions, cumulative traffic)
   · unique items seen (peers, nodes)-> stats.json  (HyperLogLog: ~0.8 % error, fixed size, unbounded)
-  · history in 3 resolutions        -> history_raw.jsonl (10 s · 24 h), history_m5.jsonl (5 min · 30 d), history_h1.jsonl (1 h · 2 years)
+  · uptime of the last 30 days      -> stats.json  (life.runs: [start, end] of every stretch the service was running)
+  · history in 2 resolutions        -> history_raw.jsonl (10 s · 24 h), history_m5.jsonl (5 min · 30 d)
+    (4.5 retired history_h1.jsonl, 1 h · 2 years: analytics show 30 days at most; the file is deleted on start)
 
 History points carry GAUGES (instantaneous values: averaged when aggregating) and cumulative COUNTERS
 (the last value is taken). With cumulative counters the rate can be derived at any resolution.
@@ -12,6 +14,7 @@ History points carry GAUGES (instantaneous values: averaged when aggregating) an
 import base64
 import hashlib
 import json
+import logging
 import math
 import os
 import threading
@@ -22,10 +25,15 @@ from collections import Counter
 
 from jsonio import atomic_write, load_json, read_jsonl
 
-GAUGES = ("rx_bps", "tx_bps", "dht_nodes", "peers", "connections", "probes", "pending")
-CUMULATIVE = ("torrents", "files", "hashes", "ok", "fail", "drop", "bq", "br", "rxb", "txb", "verified")
+GAUGES = ("rx_bps", "tx_bps", "dht_nodes", "peers", "connections", "probes", "pending", "overdue")
+CUMULATIVE = ("torrents", "files", "hashes", "ok", "fail", "drop", "bq", "br", "rxb", "txb", "verified", "chk")
+HISTORY_MAX = 30 * 86400         # the longest range the analytics show (and keep)
 # name, step (s), retention (s)
-TIERS = (("raw", 10, 24 * 3600), ("m5", 300, 30 * 86400), ("h1", 3600, 730 * 86400))
+TIERS = (("raw", 10, 24 * 3600), ("m5", 300, HISTORY_MAX))
+UPTIME_WINDOW = 30 * 86400       # availability is measured over the last 30 days (long planned stops are forgotten)
+RUN_GAP = 120                    # s without a tick = the process was stopped/suspended: a new run starts
+RUNS_MAX = 5000
+log = logging.getLogger("stats")
 _POW = [2.0 ** -i for i in range(80)]
 FIELDS = ("t",) + GAUGES + CUMULATIVE + ("rxb", "txb")
 _K = len(FIELDS)
@@ -195,6 +203,51 @@ class _Agg:
         return pt
 
 
+def merge_runs(runs, gap=0):
+    """Sorted, merged [start, end] intervals (those closer than `gap` seconds become one)."""
+    out = []
+    for a, b in sorted([int(a), int(b)] for a, b in runs if b >= a):
+        if out and a <= out[-1][1] + gap:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
+
+
+def runs_from_points(ts, step, gap):
+    """Running intervals from history timestamps (a point exists only while the service runs): consecutive points
+    closer than `gap` belong to the same run; each point covers +-step/2."""
+    runs = []
+    for t in ts:
+        a, b = t - step / 2, t + step / 2
+        if runs and a <= runs[-1][1] + gap - step:
+            runs[-1][1] = b
+        else:
+            runs.append([a, b])
+    return [[int(a), int(b)] for a, b in runs]
+
+
+def uptime_window(runs, first_start, runs_since, now, window=UPTIME_WINDOW):
+    """Uptime over the last `window` seconds: (seconds running, seconds of the window, downtimes [[from, to, s], …]
+    newest first). The window starts at the latest of: now - window, the first start, and the moment since which the
+    runs are known (an upgrade rebuilds them from the 30-day history: before that nothing is known, not "down")."""
+    start = max(now - window, first_start or 0, runs_since or 0)
+    span = max(now - start, 0)
+    up, down, prev = 0, [], start
+    for a, b in merge_runs(runs):
+        if b <= start:
+            continue
+        a, b = max(a, start), min(b, now)
+        if a > prev + RUN_GAP:
+            down.append([int(prev), int(a), int(a - prev)])
+        if b > a:
+            up += b - a
+        prev = max(prev, b)
+    if now > prev + RUN_GAP:
+        down.append([int(prev), int(now), int(now - prev)])
+    return min(up, span), span, down[::-1]
+
+
 def downsample(pts, max_points, base_step):
     """Reduces to at most ~max_points by grouping consecutive points, without grouping across gaps
     (restarts), so that charts can keep breaking the line there."""
@@ -231,7 +284,8 @@ def downsample(pts, max_points, base_step):
 
 
 class Stats:
-    def __init__(self, data_dir):
+    def __init__(self, data_dir, session=True):
+        """session=False: offline tools (tools.py upgrade): no session is counted and no running time is recorded."""
         self.dir = data_dir
         self.lock = threading.RLock()
         st = load_json(os.path.join(data_dir, "stats.json"), {})
@@ -241,7 +295,9 @@ class Stats:
         self.life = {"first_start": st.get("first_start") or int(time.time()), "uptime_s": 0.0, "sessions": 0,
                      "rx_bytes": 0, "tx_bytes": 0}
         self.life.update(life)
-        self.life["sessions"] += 1
+        self.session = session
+        if session:
+            self.life["sessions"] += 1
         self.session_start = time.time()
         self._last_tick = self.session_start
         self.hll_peers = HLL.from_b64(st["hll_peers"]) if st.get("hll_peers") else HLL()
@@ -273,6 +329,39 @@ class Stats:
         for name, step, keep in TIERS[1:]:                # first start after the upgrade: backfill from raw
             if not self.tiers[name] and self.tiers["raw"]:
                 self._backfill(name)
+        retired = os.path.join(data_dir, "history_h1.jsonl")
+        if os.path.exists(retired):                       # 4.5: the 1 h · 2 years tier is gone (30 days at most)
+            try:
+                os.remove(retired)
+                log.info("history_h1.jsonl removed: history is kept for 30 days")
+            except OSError as e:
+                log.warning("could not remove %s: %s", retired, e)
+        self._init_runs()
+        if session:
+            self.life["runs"].append([int(self.session_start), int(self.session_start)])
+
+    def _init_runs(self):
+        """life.runs: when the service was running in the last 30 days. Missing (upgrade from <= 4.4): rebuilt from
+        the 5-min history (30 days; a gap of > 10 min = stopped) and the 10 s history (24 h)."""
+        runs = self.life.get("runs")
+        if isinstance(runs, list) and "runs_since" in self.life:
+            self.life["runs"] = merge_runs(runs)
+            return
+        m5, raw = self.tiers["m5"], self.tiers["raw"]
+        rebuilt = runs_from_points([m5.t(i) for i in range(len(m5))], 300, 600) + \
+            runs_from_points([raw.t(i) for i in range(len(raw))], 10, 60)
+        firsts = [x.t(0) for x in (m5, raw) if len(x)]
+        self.life["runs"] = merge_runs(rebuilt, gap=RUN_GAP)
+        self.life["runs_since"] = int(min(firsts)) if firsts else int(time.time())
+
+    def _prune_runs(self, now):
+        runs = self.life["runs"]
+        cut = now - UPTIME_WINDOW - 86400
+        if runs and (runs[0][1] < cut or len(runs) > RUNS_MAX):
+            runs = [r for r in runs if r[1] >= cut]
+            if len(runs) > RUNS_MAX:
+                runs = merge_runs(runs, gap=3600)[-RUNS_MAX:]
+            self.life["runs"] = runs
 
     def _repair_life(self):
         """Once only: if the 10 s history covers MORE time than was recorded as uptime (typical when migrating from a
@@ -338,12 +427,12 @@ class Stats:
                     self.tiers[name].drop_before(time.time() - keep)
 
     def tier_for(self, seconds):
-        return "raw" if seconds <= 24 * 3600 else "m5" if seconds <= 30 * 86400 else "h1"
+        return "raw" if seconds <= 24 * 3600 else "m5"
 
     def get_history(self, seconds=3600, max_points=600):
         """Points of the requested range. The tier suited to the range is used and, if the coarse tier does not reach the
         present yet (e.g. right after upgrading), it is completed with the finer tiers so the chart is not empty."""
-        seconds = max(60, min(int(seconds), 730 * 86400))
+        seconds = max(60, min(int(seconds), HISTORY_MAX))
         order = [n for n, _, _ in TIERS]                       # raw, m5, h1
         steps = {n: st for n, st, _ in TIERS}
         name = self.tier_for(seconds)
@@ -372,8 +461,16 @@ class Stats:
         now = time.time()
         dt = now - self._last_tick
         self._last_tick = now
-        if 0 < dt < 120:                                  # if the process was stopped, that gap is not counted
+        if not self.session:
+            return
+        runs = self.life["runs"]
+        if 0 < dt < RUN_GAP:                              # if the process was stopped, that gap is not counted
             self.life["uptime_s"] += dt
+            if runs:
+                runs[-1][1] = max(runs[-1][1], int(now))
+        elif dt >= RUN_GAP:                               # suspended / clock jump: a new run
+            runs.append([int(now), int(now)])
+        self._prune_runs(now)
 
     def add_traffic(self, rx, tx):
         if rx > 0 or tx > 0:
@@ -399,9 +496,17 @@ class Stats:
                 "rx_bytes": self.life["rx_bytes"],
                 "tx_bytes": self.life["tx_bytes"],
                 "peers_unique": self.hll_peers.count(),
+                **self.uptime_30d(now),
                 "nodes_unique": self.hll_nodes.count(),
                 "coverage": self.coverage(),
             }
+
+    def uptime_30d(self, now=None):
+        now = now or time.time()
+        up, span, down = uptime_window(self.life["runs"], self.life["first_start"], self.life.get("runs_since"), now)
+        return {"uptime_30d": int(up), "window_30d": int(span),
+                "availability_30d": round(up / span * 100, 3) if span else 100.0,
+                "downtime_30d": int(max(span - up, 0)), "downtimes_30d": down[:20], "outages_30d": len(down)}
 
     # ------------------------------------------------------------ persistence
     def flush(self, force=False):
@@ -411,7 +516,8 @@ class Stats:
             do_meta = force or now - self._last_flush["meta"] >= 300          # counters: every 5 min (and on shutdown)
             meta = None
             if do_meta:
-                meta = {"counters": dict(self.counters), "sources": dict(self.sources), "life": dict(self.life),
+                life = dict(self.life, runs=[list(r) for r in self.life["runs"]])
+                meta = {"counters": dict(self.counters), "sources": dict(self.sources), "life": life,
                         "first_start": self.life["first_start"], "hll_peers": self.hll_peers.to_b64(),
                         "hll_nodes": self.hll_nodes.to_b64()}
                 self._last_flush["meta"] = now

@@ -17,6 +17,8 @@ from flask import Flask, abort, jsonify, request, send_from_directory
 
 import admin
 from version import VERSION_DATE, __version__, info as version_info
+
+TORRENT_HISTORY_DAYS = 30                           # the torrent page shows at most this much health history
 from store import Store
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -56,6 +58,8 @@ def api_torrent(ih):
     if not rec:
         return jsonify({"error": "not found"}), 404
     hidden_by = rec.pop("hidden_by", [])
+    cutoff = time.time() - TORRENT_HISTORY_DAYS * 86400
+    rec["hh"] = [e for e in rec.get("hh") or [] if e[0] >= cutoff]
     if admin.is_admin():                            # the administrator also sees why it is hidden, and its peers
         rec["hidden_by"] = hidden_by
         rec["peers_known"] = STATE["store"].peers.peers_of(rec["ih"], limit=300)
@@ -77,7 +81,7 @@ def api_related(ih):
 def api_stats():
     c = STATE["crawler"]
     return jsonify({
-        "version": __version__, "version_date": VERSION_DATE,
+        "version": __version__,
         "mode": STATE["mode"],
         "uptime": int(time.time() - STATE["started"]),
         "live": c.snapshot() if c else {},

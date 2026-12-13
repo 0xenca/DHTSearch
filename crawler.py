@@ -855,6 +855,7 @@ class Crawler(threading.Thread):
             "drop": a["counters"].get("stale_dropped", 0),
             "bq": a["counters"].get("bep51_queries", 0), "br": a["counters"].get("bep51_replies", 0),
             "verified": a["health_verified"],
+            "chk": a["counters"].get("health_checks", 0), "overdue": a["checks"]["coverage"]["overdue"],
         })
 
     def snapshot(self):

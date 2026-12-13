@@ -2,6 +2,8 @@
 Maintenance tools for the data directory (stop the service first for anything that writes).
 
   python tools.py info       [--data DIR]                 what is on disk and how big (read only)
+  python tools.py upgrade    [--data DIR]                 converts the data to the running version (install.sh runs it with
+                                                          the service stopped); idempotent: a second run changes nothing
   python tools.py export-v3  [--data DIR] [--apply]       ROLL BACK to 3.x: writes torrents.jsonl (3.x format) and moves the
                                                           4.x files to DIR/v4-moved-<date>/ (nothing is deleted)
   python tools.py export-v3 --legacy-categories --apply   the same for 2.x (Spanish category names)
@@ -128,6 +130,42 @@ def export_v3(dst, apply, legacy_categories=False):
     return rep
 
 
+def upgrade(dst, quiet=False):
+    """Brings a data directory up to this version, offline (service stopped). Everything is idempotent:
+      · <= 3.x journal -> 4.x files (as on the first start)
+      · 4.5: confirmed seeders/peers of every torrent from its latest breakdown in health.bin (state.bin header gets
+        conf_backfill = 1); uptime runs of the last 30 days rebuilt from the 5-min history; history_h1.jsonl removed."""
+    rep = {"dir": dst, "format_before": info(dst)["format"] if os.path.isdir(dst) else "empty"}
+    if rep["format_before"] == "empty":
+        rep["result"] = "nothing to convert (no data yet)"
+        return rep
+    rep["h1_history_removed"] = os.path.exists(os.path.join(dst, "history_h1.jsonl"))
+    from store import Store
+    t0 = time.time()
+    st = Store(dst, index_background=False, indexing=False, session=False)
+    try:
+        rep["torrents"] = len(st.torrents)
+        rep["loaded"] = st.load_info.get("how")
+        rep["confirmed_already_filled"] = bool(st.conf_backfilled)
+        last = [0.0]
+
+        def progress(done, total, filled):
+            if not quiet and (time.time() - last[0] >= 2 or done >= total):
+                last[0] = time.time()
+                print(f"  confirmed figures: {done:,}/{total:,} torrents read, {filled:,} filled", file=sys.stderr, flush=True)
+        rep["confirmed_filled"] = st.backfill_confirmed(progress=progress)
+        up = st.stats.uptime_30d()
+        rep["uptime_runs"] = len(st.stats.life["runs"])
+        rep["availability_30d"] = up["availability_30d"]
+        rep["outages_30d"] = up["outages_30d"]
+    finally:
+        st.close()                                          # checkpoint (with conf_backfill) + stats.json (runs)
+    match_owner([os.path.join(dst, n) for n in os.listdir(dst)], dst)
+    rep["seconds"] = round(time.time() - t0, 1)
+    rep["result"] = "ok"
+    return rep
+
+
 def match_owner(paths, ref_dir):
     """Run as root, new files would belong to root and the service (its own user) could not rewrite them."""
     if not hasattr(os, "geteuid") or os.geteuid() != 0:
@@ -147,7 +185,7 @@ def match_owner(paths, ref_dir):
 def main(argv=None):
     ap = argparse.ArgumentParser(description="DHT Search data tools", formatter_class=argparse.RawDescriptionHelpFormatter,
                                  epilog=__doc__)
-    ap.add_argument("command", choices=["info", "export-v3"])
+    ap.add_argument("command", choices=["info", "export-v3", "upgrade"])
     ap.add_argument("--data", default=os.path.join(ROOT, "data"))
     ap.add_argument("--apply", action="store_true", help="write (without it: dry run)")
     ap.add_argument("--legacy-categories", action="store_true", help="Spanish category names (for 2.x)")
@@ -156,6 +194,10 @@ def main(argv=None):
     dst = os.path.abspath(a.data)
     if a.command == "info":
         rep = info(dst)
+    elif a.command == "upgrade":
+        if not a.force:
+            refuse_if_running(dst)
+        rep = upgrade(dst)
     else:
         if a.apply and not a.force:
             refuse_if_running(dst)

@@ -261,8 +261,9 @@ def rules_delete(rid):
 
 # ------------------------------------------------------------ hidden content
 def _brief(st, r):
-    return {"ih": r["ih"], "name": r["name"], "size": r["size"], "file_count": r["file_count"], "seeders": r["seeders"],
-            "peers": r["peers"], "verified": r.get("health_src") == "scrape", "state": health_state(r),
+    return {"ih": r["ih"], "name": r["name"], "size": r["size"], "file_count": r["file_count"], "seeders": r.get("cseeds", 0),
+            "peers": r.get("cpeers", 0), "claimed_seeders": r["seeders"], "verified": r.get("health_src") == "scrape",
+            "state": health_state(r),
             "category": r["category"], "indexed_at": r.get("indexed_at", 0), "health_at": r.get("health_at", 0),
             "known_peers": st.peers.count(r["ih"]), "hidden_by": list(st.hidden.get(r["ih"], ()))}
 
@@ -286,9 +287,9 @@ def hidden_list():
         recs = [st.torrents[ih] for ih in _hidden_ihs(st, rule) if ih in st.torrents]
         if q:
             recs = [r for r in recs if q in r["name"].lower() or q == r["ih"][: len(q)]]
-        key = {"seeders": lambda r: (r["seeders"], r["peers"]), "date": lambda r: r.get("indexed_at", 0),
+        key = {"seeders": lambda r: (r.get("cseeds", 0), r.get("cpeers", 0)), "date": lambda r: r.get("indexed_at", 0),
                "size": lambda r: r["size"], "name": lambda r: r["name"].lower(),
-               "peers_known": lambda r: st.peers.count(r["ih"])}.get(sort, lambda r: r["seeders"])
+               "peers_known": lambda r: st.peers.count(r["ih"])}.get(sort, lambda r: r.get("cseeds", 0))
         recs.sort(key=key, reverse=sort != "name")
         total = len(recs)
         items = [_brief(st, r) for r in recs[(page - 1) * per: page * per]]
@@ -318,7 +319,8 @@ def refresh():
     if not ihs:
         ihs = _hidden_ihs(st, b.get("rule") or None)
         with st.lock:                                       # those most likely to answer first
-            ihs.sort(key=lambda ih: st.torrents[ih]["seeders"] if ih in st.torrents else -1, reverse=True)
+            ihs.sort(key=lambda ih: (st.torrents[ih].get("cseeds", 0), st.torrents[ih]["seeders"]) if ih in st.torrents
+                     else (-1, -1), reverse=True)
     n = st.request_refresh(ihs)
     return jsonify({"queued": n, "pending": st.forced_pending()})
 

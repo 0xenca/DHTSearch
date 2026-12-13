@@ -135,12 +135,25 @@ import app as A
 A.STATE["store"] = st2
 A.admin.init(A.app, lambda: A.STATE["store"], "admin", d)
 c = A.app.test_client()
-from version import __version__, CHANGELOG
+from version import __version__
 v = c.get("/api/version").json
-assert v["version"] == __version__ == CHANGELOG[0][0] and v["changelog"][0]["version"] == __version__
-assert c.get("/api/stats").json["version"] == __version__
-assert len({x[0] for x in CHANGELOG}) == len(CHANGELOG), "duplicate versions in the CHANGELOG"
-print("version in /api/version and /api/stats:", __version__, "OK")
+assert v == {"version": __version__}, "only the number is published (no version history)"
+sj = c.get("/api/stats").json
+assert sj["version"] == __version__ and "changelog" not in sj and "version_date" not in sj
+_cl = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "CHANGELOG.md"), encoding="utf-8").read()
+assert _cl.split("\n## ", 1)[1].startswith(__version__ + " "), "CHANGELOG.md: the first entry must be the current version"
+assert not os.path.exists(os.path.join(A.app.static_folder, "CHANGELOG.md"))
+lf = sj["analytics"]["life"]
+assert {"availability_30d", "uptime_30d", "window_30d", "downtimes_30d"} <= set(lf) and 0 <= lf["availability_30d"] <= 100, lf
+print("version in /api/version and /api/stats (number only):", __version__, "OK")
+# the torrent page shows 30 days of health history at most
+_pub = next(ih for ih in st2.torrents.keys() if not st2.is_hidden(ih))
+_now = int(time.time())
+for _k, _age in enumerate((60, 45, 20, 2)):
+    st2.update_health(_pub, 3, 1, "scrape", 2, at=_now - _age * 86400)
+_hh = c.get("/api/torrent/" + _pub).json["hh"]
+assert _hh and all(e[0] >= _now - 30 * 86400 for e in _hh) and len(st2.hist.get(st2.doc(_pub))) >= 4, _hh
+print("torrent health history limited to 30 days in the API: OK")
 assert c.get("/api/admin/me").json == {"admin": False}
 assert c.get("/api/admin/rules").status_code == 401
 assert c.get(f"/api/torrent/{H(2)}").status_code == 404                       # hidden: public 404

@@ -41,7 +41,8 @@ for i in range(1000): st.note_peer(f"1.2.{i // 250}.{i % 250}")
 st.counters["hashes_new"] = 12345
 st.close()
 files = sorted(os.listdir(d)); print("files:", files)
-assert {"stats.json", "history_raw.jsonl", "history_m5.jsonl", "history_h1.jsonl"} <= set(files)
+assert {"stats.json", "history_raw.jsonl", "history_m5.jsonl"} <= set(files) and "history_h1.jsonl" not in files
+open(os.path.join(d, "history_h1.jsonl"), "w").write('{"t": 1}\n')          # a 4.4 install: retired on the next start
 
 st2 = Stats(d)                                                       # 'restart'
 snap = st2.snapshot()
@@ -51,9 +52,10 @@ assert snap["sessions"] == 2 and snap["first_start"] == st.life["first_start"]
 assert abs(snap["peers_unique"] - 1000) <= 30, snap["peers_unique"]
 assert snap["uptime_total"] >= 0
 cov = snap["coverage"]; print("coverage after restart:", {k: v["points"] for k, v in cov.items()})
-assert cov["raw"]["points"] >= 100 and cov["m5"]["points"] > 500 and cov["h1"]["points"] >= 60
-# ranges: 1 h -> raw, 7 d -> m5, 90 d -> h1; never more than ~600 points
-for secs, tier in ((3600, "raw"), (7 * 86400, "m5"), (90 * 86400, "h1")):
+assert cov["raw"]["points"] >= 100 and cov["m5"]["points"] > 500 and "h1" not in cov
+assert not os.path.exists(os.path.join(d, "history_h1.jsonl")), "the 1 h · 2 years history is retired"
+# ranges: 1 h -> raw, 7 d -> m5; anything longer is capped at 30 days; never more than ~600 points
+for secs, tier in ((3600, "raw"), (7 * 86400, "m5"), (90 * 86400, "m5")):
     pts = st2.get_history(secs)
     assert st2.tier_for(secs) == tier and 0 < len(pts) <= 620, (secs, len(pts))
     assert all(pts[i]["t"] <= pts[i + 1]["t"] for i in range(len(pts) - 1))
@@ -94,7 +96,7 @@ print(f"old stats.json migration: raw={len(m.tiers['raw'])} m5(backfill)={len(m.
 d4 = tempfile.mkdtemp(); f = Stats(d4)
 b = int(time.time()) - 2000
 for i in range(200): f.record_point({"t": b + i * 10, "torrents": i, "peers": 1})
-f.tiers["m5"].clear(); f.tiers["h1"].clear()
+f.tiers["m5"].clear()
 assert len(f.get_history(7 * 86400)) > 100 and len(f.get_history(90 * 86400)) > 100
 # tier mix: m5 up to 1000 s ago + recent raw -> no duplicate of the same instant
 f.tiers["m5"].extend({"t": b - 5000 + i * 300, "peers": 2, "torrents": 0} for i in range(20))
@@ -113,4 +115,36 @@ up1 = r.life["uptime_s"]; r2 = Stats(d5); assert r2.life["repaired"] and abs(r2.
 # fresh install: untouched
 d6 = tempfile.mkdtemp(); n = Stats(d6); assert n.life["uptime_s"] == 0
 print("uptime/traffic repair after migration: OK")
+
+# --- 4.5: availability over the last 30 days (runs), not since the first start
+D = 86400
+up, span, down = S.uptime_window([[0, 10 * D], [12 * D, 40 * D]], 0, 0, 40 * D)
+assert span == 30 * D and up == 28 * D and down == [[10 * D, 12 * D, 2 * D]], (up, span, down)
+up, span, down = S.uptime_window([[0, 5 * D], [40 * D, 70 * D]], 0, 0, 70 * D)
+assert up == span == 30 * D and down == [], "a long planned stop older than 30 days is forgotten"
+up, span, down = S.uptime_window([[100, 200]], 100, 100, 500)
+assert span == 400 and up == 100 and down == [[200, 500, 300]]
+assert S.uptime_window([], 0, 50 * D, 50 * D + 3600)[1] == 3600, "before the runs are known nothing is counted"
+assert S.merge_runs([[5, 9], [0, 4], [8, 20]], gap=1) == [[0, 20]]
+assert S.runs_from_points([1000, 1300, 1600, 5000, 5300], 300, 600) == [[850, 1750], [4850, 5450]]
+# upgrade from 4.4: runs rebuilt from the 5-min history (a stop = a gap of > 10 min)
+d7 = tempfile.mkdtemp(); now7 = int(time.time())
+pts = [now7 - 20 * D + i * 300 for i in range(int(5 * D / 300))] + [now7 - 10 * D + i * 300 for i in range(int(10 * D / 300) - 2)]
+with open(d7 + "/history_m5.jsonl", "w") as fh:
+    for t in pts: fh.write(json.dumps({"t": t, "peers": 1}) + "\n")
+json.dump({"counters": {}, "sources": {}, "first_start": now7 - 60 * D,
+           "life": {"first_start": now7 - 60 * D, "uptime_s": 50 * D, "sessions": 3, "repaired": True}}, open(d7 + "/stats.json", "w"))
+u = Stats(d7); sn = u.snapshot()
+assert u.life["runs_since"] == now7 - 20 * D, "known since the oldest 5-min point"
+assert abs(sn["window_30d"] - 20 * D) < 60 and abs(sn["uptime_30d"] - 15 * D) < 3600, sn
+assert sn["outages_30d"] == 2 and abs(max(x[2] for x in sn["downtimes_30d"]) - 5 * D) < 3600, sn["downtimes_30d"]   # + the upgrade restart
+assert 70 < sn["availability_30d"] < 80, sn["availability_30d"]
+u.close(); u2 = Stats(d7, session=False)
+assert u2.life["sessions"] == 4 and u2.life["runs"] == json.load(open(d7 + "/stats.json"))["life"]["runs"], "offline tools add nothing"
+# a running session extends its run; a suspension (> 120 s without a tick) starts a new one
+d8 = tempfile.mkdtemp(); w = Stats(d8); r0 = list(w.life["runs"][-1])
+w._last_tick -= 30; w.tick(); assert len(w.life["runs"]) == 1 and w.life["runs"][-1][1] >= r0[1]
+w._last_tick -= 600; w.tick(); assert len(w.life["runs"]) == 2
+w.close(); assert json.load(open(d8 + "/stats.json"))["life"]["runs"], "persisted in stats.json"
+print("availability over 30 days, downtimes, rebuild from the 5-min history, sessions/suspensions: OK")
 print("ALL OK (stats)")

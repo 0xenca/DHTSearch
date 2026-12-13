@@ -1,11 +1,11 @@
-"""Generates a COHERENT demo dataset in a directory: N synthetic torrents + 40 days of history in all 3 tiers."""
+"""Generates a COHERENT demo dataset in a directory: N synthetic torrents + 30 days of history in every tier."""
 import hashlib, math, os, random, sys, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import stats as S
 from demo import _fake, PEER_POOL, PEER_REGULARS, CLIENTS
 from store import Store
 
-def seed(d, n=3000, days=40, seed_=11):
+def seed(d, n=3000, days=30, seed_=11):
     rng = random.Random(seed_)
     st = Store(d)
     now = int(time.time())
@@ -27,7 +27,11 @@ def seed(d, n=3000, days=40, seed_=11):
             at = int(now - (k - j) * 21600 - rng.randint(0, 900))
             sj = 0 if dead else max(0, int(seeds * rng.uniform(0.5, 1.5))); st.update_health(ih, sj, int(sj * 0.6), "scrape", nrep, at=at)
         src = "scrape" if (dead or rng.random() < 0.8) else "swarm"
-        st.update_health(ih, seeds, int(seeds * .6), src, nrep if src == "scrape" else 0, at=now - rng.randint(0, 20000))
+        fake = not dead and rng.random() < 0.12          # trackers claim a swarm nobody answers from
+        cs = 0 if (dead or fake) else min(seeds, rng.choice([0, 1, 2, 3, 5])); cp = 0 if (dead or fake) else rng.randint(0, 6)
+        last = now - rng.choice([rng.randint(0, 20000), rng.randint(0, 20000), rng.randint(86400, 9 * 86400)])
+        st.update_health(ih, seeds, int(seeds * .6), src, nrep if src == "scrape" else 0, at=last,
+                         detail={"at": last, "tr": [], "cs": cs, "cp": cp, "ci": cs + cp, "dht": 0, "md": 1})
         if not dead:                                   # synthetic peers (documentation IPs, RFC 5737)
             ips = rng.sample(PEER_POOL, min(40, max(1, (seeds + int(seeds * .6)) // 3)))
             if rng.random() < 0.35:
@@ -56,7 +60,8 @@ def seed(d, n=3000, days=40, seed_=11):
              "peers": int(20 + 15 * wave + rng.randint(0, 6)), "connections": int(60 + 40 * wave + rng.randint(0, 20)), "probes": 150,
              "pending": int(min(20000, 300 + day * 700)), "torrents": j, "files": int(files_total * frac), "hashes": int(n * 90 * (t - t0) / (now - t0)),
              "ok": int(n * frac), "fail": int(n * 9 * frac), "drop": int(n * 80 * (t - t0) / (now - t0)), "bq": int(n * 40 * (t - t0) / (now - t0)),
-             "br": int(n * 4 * (t - t0) / (now - t0)), "verified": int(j * 0.8), "rxb": int(life_rx), "txb": int(life_tx)}
+             "br": int(n * 4 * (t - t0) / (now - t0)), "verified": int(j * 0.8), "rxb": int(life_rx), "txb": int(life_tx),
+             "chk": int(j * 4 * (t - t0) / (now - t0)), "overdue": int(j * 0.1)}
         if now - t <= 86400: st.stats.tiers["raw"].append(p)
         for name, step, keep in S.TIERS[1:]:
             out = agg[name].add(p)

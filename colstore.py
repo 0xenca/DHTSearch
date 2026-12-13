@@ -4,7 +4,7 @@ object per torrent (~900 B). Search, filters, sorting, facets, analytics and the
 (vectorized), which is also much faster than looping over objects.
 
   ih            20 bytes (binary infohash); lookup by a sorted index of the first 8 bytes (12 B per torrent, on disk)
-  numbers       size, file_count, seeders, peers, dates, metadata-log offset…
+  numbers       size, file_count, seeders/peers claimed by trackers, confirmed seeders/peers, dates, metadata-log offset…
   small codes   category, health source, flags (private, deleted, "dead confirmed"), backoff counter
   name          in data/names.dat (append-only, read with pread / mmap; not in RAM)
 
@@ -31,6 +31,9 @@ COLUMNS = (
     ("exts", np.uint32), ("created", np.int64),
     ("name_len", np.uint16), ("cat", np.uint8), ("src", np.uint8), ("flags", np.uint8), ("unk", np.uint8),
     ("ai_score", np.uint8), ("ai_cats", np.uint8), ("ai_flags", np.uint8),     # AI moderation (aimod.py): 3 B
+    # 4.5: what the crawler REACHED by connecting in the latest probe (seeders with the complete torrent, leechers) and
+    # when. A checkpoint without them loads them as zeros; tools.py upgrade / Store fill them from health.bin.
+    ("cseeds", np.uint16), ("cpeers", np.uint16), ("conf_at", np.uint32),
 )
 F_PRIVATE, F_DELETED, F_DEAD = 1, 2, 4
 AI_DONE, AI_ALLOW, AI_HIDE, AI_ERR = 1, 2, 4, 8        # analysed · shown by the admin · hidden by the admin · model error

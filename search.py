@@ -10,12 +10,13 @@ Query syntax (everything can be combined):
   ext:mkv,mp4   -ext:txt     extension of some file
   cat:video                  category (video, audio, images, docs, software, archives, data, other)
   size>1gb  size<700mb  size:1gb..5gb        total size
-  seeders>10  peers>=5  files>100  files:10..50
+  seeders>10  peers>=5  files>100  files:10..50     seeders/peers = CONFIRMED by connecting (not what trackers claim)
   age<7d   indexed:24h       indexed less than … ago  (s, min, h, d, w, mo, y)   age>30d = older
   in:name | in:files         where to search the words (name and files by default)
   name:word  file:word       a word only in the name / only in the files
   hash:6f3a…                 infohash (or a prefix of ≥6 hex digits)
-  alive:yes | health:dead | health:verified
+  alive:yes | health:dead | health:claimed | health:verified
+  checked:24h | week | old | never | overdue        last periodic health scan (< 24 h · 1-7 d · > 7 d ago · never) or overdue
 (Spanish aliases from older versions — tam, semillas, ficheros, edad, nombre, categoria — are still accepted.)
 """
 import difflib
@@ -38,7 +39,11 @@ _SIZE_UNITS = {"": 1, "b": 1, "k": 1 << 10, "kb": 1 << 10, "kib": 1 << 10, "m": 
 _AGE_UNITS = {"s": 1, "min": 60, "h": 3600, "d": 86400, "w": 7 * 86400, "mo": 30 * 86400, "y": 365 * 86400}
 _NUM_RE = re.compile(r"^(\d+(?:[.,]\d+)?)\s*([a-z]*)$", re.I)
 _OP_RE = re.compile(r"^(size|tam|tamano|seeders|seeds|semillas|peers|files|ficheros|age|edad)(>=|<=|>|<|=|:)(.+)$", re.I)
-_KEY_RE = re.compile(r"^(ext|cat|category|categoria|in|scope|hash|alive|health|indexed|name|file)\:(.*)$", re.I)
+_KEY_RE = re.compile(r"^(ext|cat|category|categoria|in|scope|hash|alive|health|indexed|name|file|checked|scanned)\:(.*)$", re.I)
+HEALTH_VALUES = ("alive", "weak", "claimed", "quiet", "dead", "unknown", "verified", "unverified")
+CHECKED_VALUES = ("24h", "week", "old", "never", "overdue")
+CHECKED_LABEL = {"24h": "scanned in the last 24 h", "week": "scanned 1-7 days ago", "old": "scanned more than 7 days ago",
+                 "never": "never scanned", "overdue": "scan overdue"}
 _NUM_KEYS = {"size": "size", "tam": "size", "tamano": "size", "seeders": "seeds", "seeds": "seeds", "semillas": "seeds",
              "peers": "peers", "files": "files", "ficheros": "files", "age": "age", "edad": "age"}
 INF = float("inf")
@@ -85,7 +90,7 @@ def _num(v, units):
 
 def _new_filters():
     return {"exts": set(), "not_exts": set(), "cats": set(), "not_cats": set(), "size": [0, INF], "seeds": [0, INF],
-            "peers": [0, INF], "files": [0, INF], "age": [0, INF], "scope": "all", "hash": None, "health": None}
+            "peers": [0, INF], "files": [0, INF], "age": [0, INF], "scope": "all", "hash": None, "health": None, "checked": None}
 
 
 def _range(f, key, op, value, units):
@@ -168,10 +173,16 @@ def parse_query(q):
                 v = val.lower()
                 if key == "alive":
                     f["health"] = "alive" if v in ("yes", "si", "sí", "1", "true") else "dead"
-                elif v in ("alive", "weak", "quiet", "dead", "unknown", "verified", "unverified"):
+                elif v in HEALTH_VALUES:
                     f["health"] = v
                 else:
-                    warnings.append("health: accepts alive, weak, quiet, dead, unknown, verified, unverified")
+                    warnings.append("health: accepts " + ", ".join(HEALTH_VALUES))
+            elif key in ("checked", "scanned"):
+                v = val.lower()
+                if v in CHECKED_VALUES:
+                    f["checked"] = v
+                else:
+                    warnings.append("checked: accepts " + ", ".join(CHECKED_VALUES))
             elif key == "indexed":
                 x = _num(val, _AGE_UNITS)
                 if x is not None:
@@ -218,8 +229,10 @@ def apply_params(query, p):
             f["age"][1] = min(f["age"][1], x)
     if p.get("scope") in ("name", "files"):
         f["scope"] = p["scope"]
-    if p.get("health") in ("alive", "weak", "quiet", "dead", "unknown", "verified", "unverified"):
+    if p.get("health") in HEALTH_VALUES:
         f["health"] = p["health"]
+    if p.get("checked") in CHECKED_VALUES:
+        f["checked"] = p["checked"]
     return query
 
 
@@ -261,9 +274,12 @@ def describe(query):
     if f["scope"] != "all":
         out.append("Search only in " + ("the name" if f["scope"] == "name" else "the files"))
     if f["health"]:
-        out.append("Health: " + {"alive": "alive (has seeders)", "weak": "weak (peers only)", "quiet": "no activity (unconfirmed)",
+        out.append("Health: " + {"alive": "alive (seeder reached)", "weak": "weak (only leechers reached)",
+                                "claimed": "unconfirmed (only trackers claim it)", "quiet": "no activity (unconfirmed)",
                                 "dead": "dead (confirmed)", "unknown": "not measured", "verified": "verified with a tracker",
                                 "unverified": "unverified"}[f["health"]])
+    if f["checked"]:
+        out.append("Health scan: " + CHECKED_LABEL[f["checked"]])
     if f["hash"]:
         out.append("Infohash " + f["hash"])
     return out
@@ -387,7 +403,7 @@ def _check_files(store, maybe, warnings):
     ok = set()
     docs = np.fromiter(maybe, np.int64, len(maybe))
     if len(docs) > PHRASE_FILE_CHECKS:                       # the most seeded first
-        sd = store.cols.c["seeders"][docs]
+        sd = store.cols.c["cseeds"][docs]
         chosen = docs[np.argpartition(-sd.astype(np.int64), PHRASE_FILE_CHECKS)[:PHRASE_FILE_CHECKS]]
         cs = set(chosen.tolist())
         rest = [d for d in maybe if d not in cs]
@@ -487,11 +503,13 @@ def _matched_files(files, terms, limit=3):
 # --------------------------------------------------------------- search
 def _is_trivial(q, f):
     return (not q and not f["cats"] and not f["not_cats"] and not f["exts"] and not f["not_exts"] and not f["health"]
+            and not f["checked"]
             and not f["hash"] and f["scope"] == "all"
             and all(f[k][0] == 0 and f[k][1] == INF for k in ("size", "seeds", "peers", "files", "age")))
 
 
-def _score(name, seeders, verified, terms, idf, phrases_in_name, plain):
+def _score(name, seeders, terms, idf, phrases_in_name, plain):
+    """seeders: CONFIRMED seeders (reached by connecting): a figure trackers merely claim does not boost the rank."""
     ntoks = tokenize(name)
     nset = set(ntoks)
     s, in_name = 0.0, 0
@@ -510,8 +528,7 @@ def _score(name, seeders, verified, terms, idf, phrases_in_name, plain):
         s += 3.0
     if plain and " ".join(ntoks) == plain:
         s += 6.0
-    if verified:
-        s += 0.6 * math.log10(1 + seeders)
+    s += 0.6 * math.log10(1 + seeders)
     return s
 
 
@@ -614,7 +631,7 @@ def run(store, p):
 
     # --- 2) field filters, vectorized
     m = np.ones(len(cands), bool)
-    for col, (lo, hi) in (("size", f["size"]), ("seeders", f["seeds"]), ("peers", f["peers"]), ("file_count", f["files"])):
+    for col, (lo, hi) in (("size", f["size"]), ("cseeds", f["seeds"]), ("cpeers", f["peers"]), ("file_count", f["files"])):
         if lo > 0 or hi < INF:
             v = C[col][cands].astype(np.float64)
             m &= (v >= lo) & (v <= hi)
@@ -629,6 +646,9 @@ def run(store, p):
         m &= C["src"][cands] != SRC_LIST.index("scrape")
     elif h:
         m &= store.states(cands) == STATES.index(h)
+    ck = f["checked"]
+    if ck:
+        m &= _checked_mask(store, cands, ck, now)
     if f["not_cats"]:
         m &= ~np.isin(C["cat"][cands], [CATEGORY_LIST.index(c) for c in f["not_cats"] if c in CATEGORY_LIST])
     recs_nocat = cands[m]
@@ -644,29 +664,28 @@ def run(store, p):
     if rel:
         pool = recs
         if len(pool) > RANK_MAX:
-            pool = pool[np.argpartition(-C["seeders"][pool].astype(np.int64), RANK_MAX)[:RANK_MAX]]
+            pool = pool[np.argpartition(-C["cseeds"][pool].astype(np.int64), RANK_MAX)[:RANK_MAX]]
         idf = {t: math.log(1 + max(len(live), 1) / (1 + max(lk.count(b"n", t), lk.count(b"f", t)))) for t in terms}
         plain_q = " ".join(t for t, sc in groups[0]["pos"] if sc is None) if len(groups) == 1 else ""
         allph = [" " + " ".join(ph) + " " for g in groups for ph in g["phrases"]]
-        sc_src = SRC_LIST.index("scrape")
         scored = []
         for d in pool.tolist():
             name = store.name_of(d)
             ph_in = bool(allph) and any(x in _norm_text(name) for x in allph)
-            sd = int(C["seeders"][d])
-            scored.append((_score(name, sd, C["src"][d] == sc_src, terms, idf, ph_in, plain_q), sd, int(C["indexed_at"][d]), d))
+            sd = int(C["cseeds"][d])
+            scored.append((_score(name, sd, terms, idf, ph_in, plain_q), sd, int(C["indexed_at"][d]), d))
         scored.sort(key=lambda x: x[:3], reverse=desc)
         page_docs = [x[3] for x in scored[start:need]]
     elif sort == "name":
         pool = recs
         if len(pool) > NAME_SORT_MAX:
-            pool = pool[np.argpartition(-C["seeders"][pool].astype(np.int64), NAME_SORT_MAX)[:NAME_SORT_MAX]]
+            pool = pool[np.argpartition(-C["cseeds"][pool].astype(np.int64), NAME_SORT_MAX)[:NAME_SORT_MAX]]
             warnings.append(f"Sorted by name among the {NAME_SORT_MAX:,} most seeded results")
         keyed = sorted(((" ".join(tokenize(store.name_of(d))), d) for d in pool.tolist()), reverse=desc)
         page_docs = [d for _, d in keyed[start:need]]
     else:
-        keys = {"seeders": ("peers", "seeders"), "peers": ("seeders", "peers"), "size": ("size",), "files": ("file_count",),
-                "date": ("indexed_at",), "created": ("created",)}.get(sort, ("peers", "seeders"))
+        keys = {"seeders": ("cpeers", "cseeds"), "peers": ("cseeds", "cpeers"), "size": ("size",), "files": ("file_count",),
+                "date": ("indexed_at",), "created": ("created",), "checked": ("checked_at",)}.get(sort, ("cpeers", "cseeds"))
         if len(recs) > 4 * need and need <= 2000:          # only the start is needed: partial selection first
             main = C[keys[-1]][recs].astype(np.float64)
             kth = need - 1
@@ -678,7 +697,9 @@ def run(store, p):
         page_docs = pool[o][start:need].tolist()
 
     # --- 4) results page (hot fields from the columns, cold ones from disk)
-    st = store.states(np.array(page_docs, np.int64)) if page_docs else []
+    pd_arr = np.array(page_docs, np.int64)
+    st = store.states(pd_arr) if page_docs else []
+    due = store.due(pd_arr) if page_docs else []
     results = []
     sc_src = SRC_LIST.index("scrape")
     for i, d in enumerate(page_docs):
@@ -688,9 +709,11 @@ def run(store, p):
         view = {"ih": ih, "name": name, "hd": cold.get("hd"), "trackers": cold.get("trackers")}
         item = {
             "ih": ih, "name": name, "name_hl": highlight(name, terms), "size": int(C["size"][d]),
-            "file_count": int(C["file_count"][d]), "seeders": int(C["seeders"][d]), "peers": int(C["peers"][d]),
+            "file_count": int(C["file_count"][d]), "seeders": int(C["cseeds"][d]), "peers": int(C["cpeers"][d]),
+            "claimed_seeders": int(C["seeders"][d]), "claimed_peers": int(C["peers"][d]), "conf_at": int(C["conf_at"][d]),
             "verified": bool(C["src"][d] == sc_src), "health_at": int(C["health_at"][d]), "state": STATES[int(st[i])],
-            "checked_at": int(C["checked_at"][d]), "seed_ok_at": int(C["seed_ok_at"][d]), "hd": health_brief(view),
+            "checked_at": int(C["checked_at"][d]), "next_check_at": int(due[i]), "seed_ok_at": int(C["seed_ok_at"][d]),
+            "hd": health_brief(view),
             "category": CATEGORY_LIST[int(C["cat"][d])], "exts": (cold.get("exts") if isinstance(cold.get("exts"), list) else mask_exts(int(C["exts"][d])))[:5],
             "indexed_at": int(C["indexed_at"][d]), "created": int(C["created"][d]), "magnet": magnet_of(view),
             "private": bool(C["flags"][d] & 1),
@@ -711,6 +734,7 @@ def run(store, p):
         sizes_c = np.bincount(np.searchsorted(_SIZE_EDGES, C["size"][recs].astype(np.float64), side="right"),
                               minlength=len(SIZE_BUCKETS))
         states_c = np.bincount(store.states(recs), minlength=len(STATES))
+        checked_c = [(v, int(np.count_nonzero(_checked_mask(store, recs, v, now)))) for v in CHECKED_VALUES]
         em = C["exts"][recs]
         exts_c = Counter({e: int(np.count_nonzero(em & np.uint32(1 << i))) for i, e in enumerate(EXT_BITS)})
         exts_c = Counter({e: c for e, c in exts_c.items() if c})
@@ -720,6 +744,7 @@ def run(store, p):
             "extensions": [{"name": k, "count": v} for k, v in exts_c.most_common(14)],
             "sizes": [{"name": l, "count": int(sizes_c[i])} for i, (l, _) in enumerate(SIZE_BUCKETS)],
             "states": [{"name": k, "count": int(states_c[i])} for i, k in enumerate(STATES)],
+            "checked": [{"name": v, "count": c} for v, c in checked_c],
         }
     suggestion = _did_you_mean(store, q, groups, lk) if total == 0 and has_text else None
 
@@ -809,11 +834,26 @@ def related(store, ih, n=8):
     if len(hid):
         keep &= ~np.isin(uniq, hid)
     uniq, score = uniq[keep], score[keep]
-    order = np.lexsort((-C["seeders"][uniq].astype(np.int64), -score))[:n]
+    order = np.lexsort((-C["cseeds"][uniq].astype(np.int64), -score))[:n]
     sc = SRC_LIST.index("scrape")
-    return [{"ih": store.cols.ih_hex(d), "name": store.name_of(d), "size": int(C["size"][d]), "seeders": int(C["seeders"][d]),
+    return [{"ih": store.cols.ih_hex(d), "name": store.name_of(d), "size": int(C["size"][d]), "seeders": int(C["cseeds"][d]),
              "verified": bool(C["src"][d] == sc), "category": CATEGORY_LIST[int(C["cat"][d])], "score": round(float(score[i]), 2)}
             for i, d in zip(order.tolist(), uniq[order].tolist())]
+
+
+def _checked_mask(store, docs, v, now):
+    """Documents whose last periodic health scan matches `checked:` v (24h · week · old · never · overdue)."""
+    ck = store.cols.c["checked_at"][docs].astype(np.float64)
+    age = now - ck
+    if v == "never":
+        return ck == 0
+    if v == "24h":
+        return (ck > 0) & (age < 86400)
+    if v == "week":
+        return (ck > 0) & (age >= 86400) & (age < 7 * 86400)
+    if v == "old":
+        return (ck > 0) & (age >= 7 * 86400)
+    return (ck > 0) & (store.due(docs) <= now)                   # overdue
 
 
 def health_state_of(store, d):

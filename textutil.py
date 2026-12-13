@@ -193,7 +193,8 @@ def health_brief(rec):
     d = unpack_hd(rec.get("hd"))
     if not d:
         return None
-    return {"at": d.get("at", 0), "cs": d.get("cs", 0), "cp": d.get("cp", 0), "dht": d.get("dht", 0), "md": d.get("md", 0),
+    return {"at": d.get("at", 0), "cs": d.get("cs", 0), "cp": d.get("cp", 0), "ci": d.get("ci", 0), "dht": d.get("dht", 0),
+            "md": d.get("md", 0),
             "tr": [{"h": tracker_host(t.get("u", "")), "s": t.get("s"), "l": t.get("l"), "r": t.get("r"),
                     "e": t.get("e") or ("" if "s" in t else "no response")} for t in d.get("tr") or []]}
 

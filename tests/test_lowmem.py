@@ -94,7 +94,7 @@ extra = {k: v for k, v in hdr.items() if k not in ("version", "n", "cap", "cols"
 save_v2(v4, sp, extra)
 st = S.Store(d2)
 assert st.load_info["how"].startswith("checkpoint (200 torrents)") and st.cols.mapped, "read, then mapped by a checkpoint"
-assert len(st.torrents) == 200 and st.get(H(7))["seeders"] == 7 and st.search({"q": "torrent"})["total"] == 200
+assert len(st.torrents) == 200 and st.get(H(7))["claimed_seeders"] == 7 and st.search({"q": "torrent"})["total"] == 200
 assert Columns.load(sp)[1]["version"] == 3
 print("4.0-4.3 checkpoint (version 2) read and converted: OK")
 
@@ -104,11 +104,11 @@ for i in range(200, 260):
 st.update_health(H(3), 333, 2, "scrape")
 old_cols = st.cols
 st.checkpoint()
-assert st.cols is not old_cols and st.cols.mapped and len(st.torrents) == 260 and st.get(H(3))["seeders"] == 333
+assert st.cols is not old_cols and st.cols.mapped and len(st.torrents) == 260 and st.get(H(3))["claimed_seeders"] == 333
 assert st.get(H(250))["name"] == "new torrent 250" and st.search({"q": "torrent"})["total"] == 260
 st.close()
 st = S.Store(d2)
-assert len(st.torrents) == 260 and st.get(H(3))["seeders"] == 333 and st.cols.mapped
+assert len(st.torrents) == 260 and st.get(H(3))["claimed_seeders"] == 333 and st.cols.mapped
 st.close()
 print("store: columns mapped at start and after every checkpoint, nothing lost: OK")
 

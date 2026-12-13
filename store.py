@@ -37,10 +37,12 @@ from colstore import (AI_ALLOW, AI_DONE, AI_ERR, AI_HIDE, CATEGORY_LIST, F_DEAD,
                       ext_mask, mask_exts)
 from hiderules import RuleBook, evaluate
 from jsonio import atomic_write, iter_jsonl_offsets, load_json, read_jsonl
+from memstat import drop_cache
 from metalog import MetaLog
 from packing import hh_append, unpack_hh
 from peers import PeerStore
-from records import (DEAD_MIN_MEASURES, DEAD_MIN_SPAN, DEAD_MIN_TRACKERS, HH_MAX, REFRESH_INTERVAL, SRC_CODE, STATES,
+from records import (DEAD_MIN_MEASURES, DEAD_MIN_SPAN, HH_MAX, REFRESH_INTERVAL, SRC_CODE, STATES, confirmed_update, confirmed_view,
+                     dead_streak_entry,
                      UNKNOWN_BASE, UNKNOWN_MAX)
 from segindex import SegIndex
 from slots import Breakdowns, HealthFile, History
@@ -71,7 +73,10 @@ QUEUES = ("peer", "prio", "getpeers", "other")
 BANDIT_WINDOW = 4000             # recent probes that weigh in the split between queues
 _PERSISTED = ("failed", "retry")  # hash states written to hashes.jsonl as they change
 
-STATE_CODES = {s: i for i, s in enumerate(STATES)}        # alive weak quiet dead unknown
+STATE_CODES = {s: i for i, s in enumerate(STATES)}        # alive weak quiet dead unknown claimed
+# "Last health scan" buckets (analytics matrix, `checked:` filter): upper bound of each age, None = never scanned
+CHECK_BUCKETS = (("< 6 h", 6 * 3600), ("6-24 h", 86400), ("1-7 d", 7 * 86400), ("> 7 d", None), ("never", None))
+BACKFILL_CHUNK = 65_536          # documents per step of the confirmed-figures backfill (4.4 -> 4.5)
 SRC_IX = {s: i for i, s in enumerate(SRC_LIST)}            # none scrape swarm legacy
 CAT_IX = {c: i for i, c in enumerate(CATEGORY_LIST)}
 _SCRAPE, _NONE = SRC_IX["scrape"], SRC_IX["none"]
@@ -114,7 +119,7 @@ def history_flags(hh):
     """(dead confirmed?, trailing measurements without a tracker answer) from a history list (oldest first)."""
     streak = []
     for e in reversed(hh):
-        if e[3] == "s" and e[1] == 0 and e[2] == 0 and (e[4] if len(e) > 4 else 1) >= DEAD_MIN_TRACKERS:
+        if dead_streak_entry(e):
             streak.append(e)
         else:
             break
@@ -212,7 +217,8 @@ class RecView:
     """One torrent seen as the dict of 3.x (rec["seeders"], rec.get("hh"), rec["health_src"] = …), backed by the
     columns and the slot files. For the code paths that handle ONE torrent (admin, tests, demo)."""
     __slots__ = ("_s", "d")
-    _NUM = ("size", "file_count", "seeders", "peers", "health_at", "checked_at", "seed_ok_at", "last_seen", "indexed_at", "created")
+    _NUM = ("size", "file_count", "seeders", "peers", "health_at", "checked_at", "seed_ok_at", "last_seen", "indexed_at", "created",
+            "cseeds", "cpeers", "conf_at")
 
     def __init__(self, store, d):
         self._s, self.d = store, d
@@ -229,7 +235,7 @@ class RecView:
         C = s.cols.c
         if k in self._NUM:
             v = int(C[k][d])
-            if k in ("checked_at", "seed_ok_at") and not v:
+            if k in ("checked_at", "seed_ok_at", "conf_at") and not v:
                 raise KeyError(k)
             return v
         if k == "ih":
@@ -275,7 +281,8 @@ class RecView:
 
     def keys(self):
         return [k for k in ("ih", "name", "size", "file_count", "seeders", "peers", "health_at", "health_src", "hh", "last_seen",
-                            "indexed_at", "created", "category", "exts", "private", "checked_at", "seed_ok_at") if k in self]
+                            "indexed_at", "created", "category", "exts", "private", "checked_at", "seed_ok_at", "cseeds", "cpeers",
+                            "conf_at") if k in self]
 
     def __repr__(self):
         return f"RecView({self['ih']})"
@@ -329,14 +336,14 @@ class TorrentsView:
 
 
 class Store:
-    def __init__(self, data_dir="data", peers_cfg=None, index_background=True, indexing=True):
+    def __init__(self, data_dir="data", peers_cfg=None, index_background=True, indexing=True, session=True):
         """indexing=False (offline tools: import, export): documents are not indexed here; the service indexes them
-        in the background when it starts."""
+        in the background when it starts. session=False: not counted as a running session (tools.py upgrade)."""
         self.dir = data_dir
         os.makedirs(self.dir, exist_ok=True)
         self.lock = threading.RLock()
         self._ckpt_lock = threading.Lock()
-        self.stats = Stats(self.dir)
+        self.stats = Stats(self.dir, session=session)
         self.counters = self.stats.counters              # same object: counters are persistent
         self.sources = self.stats.sources
         self.first_start = self.stats.life["first_start"]
@@ -380,6 +387,8 @@ class Store:
         self._ix_thread = threading.Thread(target=self._index_loop, name="indexer", daemon=True) if indexing else None
         if self._ix_thread:
             self._ix_thread.start()
+            if not self.conf_backfilled:                      # 4.4 data started without tools.py upgrade
+                threading.Thread(target=self._backfill_loop, name="backfill", daemon=True).start()
         old = os.path.join(self.dir, "files.idx")              # 3.1 SQLite index: replaced by index/
         for ext in ("", "-wal", "-shm"):
             if os.path.exists(old + ext):
@@ -461,6 +470,7 @@ class Store:
             self.ext_counter = Counter(dict(Counter(hdr.get("ext_counter") or {}).most_common(EXT_COUNTER_MAX // 2)))
             self.names.truncate(hdr["names_size"])
             self.blocklist_seen = hdr.get("blocklist", "")
+            self.conf_backfilled = bool(hdr.get("conf_backfill"))
             n0 = cols.n
             for off, rec in self.meta.iterate(start=hdr["meta_size"]):           # torrents added after the checkpoint
                 self._ingest(rec, off)
@@ -480,6 +490,7 @@ class Store:
             if self.meta.bad_tail is not None:
                 self.meta.truncate(self.meta.bad_tail)
             self._restore_from_history()
+            self.conf_backfilled = True
             replay = [p for g, p in wal_files]
             how = "rebuilt from meta.log"
             fresh = True
@@ -491,6 +502,7 @@ class Store:
             replay = []
             how = "empty"
             fresh = False
+            self.conf_backfilled = True                    # nothing measured yet (3.x conversions carry no breakdown slots)
             if os.path.exists(v3) or os.path.exists(v2):
                 self._migrate_v3(v3 if os.path.exists(v3) else v2)
                 how = "converted from 3.x"
@@ -537,6 +549,52 @@ class Store:
                 dead, k = history_flags(hh)
                 C["flags"][d] = (C["flags"][d] & (0xFF ^ F_DEAD)) | (F_DEAD if dead else 0)
                 C["unk"][d] = k
+            h = self.hdf.head(d)
+            if h and h[0]:
+                C["conf_at"][d], C["cseeds"][d], C["cpeers"][d] = h[0], min(h[1], 0xFFFF), min(h[2], 0xFFFF)
+
+    def backfill_confirmed(self, progress=None, stop=None):
+        """4.4 -> 4.5, once: the confirmed figures (seeders with the complete torrent and leechers the crawler reached)
+        of every torrent, from its latest breakdown in health.bin (only its 21-byte header is read). Chunked: bounded
+        memory; disk reads happen outside the lock. Returns how many torrents got figures."""
+        if self.conf_backfilled:
+            return 0
+        filled = 0
+        n = self.cols.n
+        for s0 in range(0, n, BACKFILL_CHUNK):
+            if stop is not None and stop():
+                return filled
+            C = self.cols.c
+            s1 = min(n, s0 + BACKFILL_CHUNK)
+            docs = np.flatnonzero(((C["flags"][s0:s1] & F_DELETED) == 0) & (C["conf_at"][s0:s1] == 0)) + s0
+            got = []
+            for d in docs.tolist():
+                h = self.hdf.head(d)
+                if h and h[0]:
+                    got.append((d, h))
+            with self.lock:
+                C = self.cols.c
+                for d, (at, cs, cp, _ci) in got:
+                    if C["conf_at"][d] == 0:              # a probe of these last seconds wins
+                        C["conf_at"][d], C["cseeds"][d], C["cpeers"][d] = at, min(cs, 0xFFFF), min(cp, 0xFFFF)
+                        filled += 1
+            if progress:
+                progress(s1, n, filled)
+        with self.lock:
+            self.conf_backfilled = True
+            self._invalidate()
+            self._due_next = 0.0
+        drop_cache(self.health.fd)                       # a bulk pass: do not keep health.bin as page cache
+        return filled
+
+    def _backfill_loop(self):
+        try:
+            t0 = time.time()
+            n = self.backfill_confirmed(stop=lambda: self._ix_stop)
+            if self.conf_backfilled:
+                log.info("confirmed seeders/peers filled from health.bin for %d torrents in %.1fs", n, time.time() - t0)
+        except Exception:
+            log.exception("confirmed figures backfill")
 
     def _ingest(self, rec, off):
         """A metadata record ("n" new torrent / "d" deletion) -> columns. Returns the document id or -1."""
@@ -896,6 +954,9 @@ class Store:
         if detail:
             if detail.get("cs"):
                 C["seed_ok_at"][d] = at                  # last time we actually CONNECTED to a real seeder
+            u = confirmed_update(int(C["conf_at"][d]), detail, at)
+            if u is not None:
+                C["cseeds"][d], C["cpeers"][d], C["conf_at"][d] = u
             self.hdf.put(d, detail)
         if keep:
             return
@@ -914,12 +975,14 @@ class Store:
         """Health state code (index into STATES) of these documents, vectorized (= records.health_state)."""
         C = self.cols.c
         src, s, p, fl = C["src"][docs], C["seeders"][docs], C["peers"][docs], C["flags"][docs]
+        cs, cp = C["cseeds"][docs], C["cpeers"][docs]
         st = np.full(len(docs), STATE_CODES["unknown"], np.uint8)
-        known = src != _NONE
+        known = (src != _NONE) | (C["conf_at"][docs] != 0)
         st[known & (src == _SCRAPE)] = STATE_CODES["quiet"]
         st[known & (src == _SCRAPE) & ((fl & F_DEAD) != 0)] = STATE_CODES["dead"]
-        st[known & (p > 0)] = STATE_CODES["weak"]
-        st[known & (s > 0)] = STATE_CODES["alive"]
+        st[known & ((s > 0) | (p > 0))] = STATE_CODES["claimed"]       # only trackers say so: nobody was reached
+        st[known & (cp > 0)] = STATE_CODES["weak"]
+        st[known & (cs > 0)] = STATE_CODES["alive"]
         return st
 
     def due(self, docs):
@@ -1053,6 +1116,9 @@ class Store:
             if detail:
                 ev["d"] = detail
             self.wal.append(ev)
+            self.counters["health_checks"] += 1
+            if detail and (detail.get("cs") or detail.get("cp") or detail.get("ci")):
+                self.counters["health_checks_reached"] += 1
 
     def cold(self, d):
         """Cold data of a document: the metadata record (files, comment, trackers…) + the latest breakdown (hd)."""
@@ -1080,6 +1146,7 @@ class Store:
             out["checked_at"] = int(C["checked_at"][d])
         if C["seed_ok_at"][d]:
             out["seed_ok_at"] = int(C["seed_ok_at"][d])
+        out["cseeds"], out["cpeers"], out["conf_at"] = int(C["cseeds"][d]), int(C["cpeers"][d]), int(C["conf_at"][d])
         hd = r.get("hd") if cold is None else self.hdf.get(d)
         if hd is not None:
             out["hd"] = hd
@@ -1101,6 +1168,7 @@ class Store:
         out["files_truncated"] = out["file_count"] > len(out.get("files") or ())
         out["state"] = state
         out["next_check_at"] = due
+        confirmed_view(out)
         out["hidden_by"] = hidden_by
         return out
 
@@ -1301,7 +1369,7 @@ class Store:
         docs = live if cands is None else np.intersect1d(np.unique(np.concatenate(cands)) if cands else np.zeros(0, np.int64), live)
         C = self.cols.c
         for d, r in self.iter_cold(docs):
-            yield self.cols.ih_hex(d), r.get("name") or self.name_of(d), [x[0] for x in r.get("files") or []], int(C["seeders"][d])
+            yield self.cols.ih_hex(d), r.get("name") or self.name_of(d), [x[0] for x in r.get("files") or []], int(C["cseeds"][d])
 
     def recompute_hidden(self):
         """Recomputes which torrents the active rules hide (outside the lock: the crawler and the web keep going)."""
@@ -1549,12 +1617,12 @@ class Store:
                 truncated = True
             docs = np.array([d for d in docs.tolist() if ql in self.name_of(d).lower() or self.cols.ih_hex(d).startswith(ql)],
                             np.int64)
-        keyed = {"score": sc, "seeders": C["seeders"], "date": C["indexed_at"], "size": C["size"]}
+        keyed = {"score": sc, "seeders": C["cseeds"], "date": C["indexed_at"], "size": C["size"]}
         if sort == "name":
             docs = np.array(sorted(docs.tolist(), key=lambda d: self.name_of(d).lower()), np.int64)
         else:
             k = keyed.get(sort, sc)[docs].astype(np.int64)
-            docs = docs[np.lexsort((-C["seeders"][docs].astype(np.int64), -k))]
+            docs = docs[np.lexsort((-C["cseeds"][docs].astype(np.int64), -k))]
         total = len(docs)
         out = []
         for d in docs[(page - 1) * per: page * per].tolist():
@@ -1563,8 +1631,8 @@ class Store:
                         "cats": [k for i, k in enumerate(CAT_KEYS) if C["ai_cats"][d] >> i & 1],
                         "state": "allowed" if f & AI_ALLOW else "manual" if f & AI_HIDE else "hidden" if hid[d] else "visible",
                         "error": bool(f & AI_ERR), "analysed": bool(f & AI_DONE),
-                        "seeders": int(C["seeders"][d]), "peers": int(C["peers"][d]), "size": int(C["size"][d]),
-                        "category": CATEGORY_LIST[int(C["cat"][d])], "indexed_at": int(C["indexed_at"][d]),
+                        "seeders": int(C["cseeds"][d]), "peers": int(C["cpeers"][d]), "claimed_seeders": int(C["seeders"][d]),
+                        "size": int(C["size"][d]), "category": CATEGORY_LIST[int(C["cat"][d])], "indexed_at": int(C["indexed_at"][d]),
                         "verified": SRC_LIST[int(C["src"][d])] == "scrape"})
         return {"total": total, "page": page, "per_page": per, "pages": max(1, -(-total // per)), "results": out,
                 "truncated": truncated}
@@ -1690,8 +1758,12 @@ class Store:
             hidden_docs = self.hidden_docs()
         C = self.cols.c
         age_edges = np.array([lim for _, lim in AGE_BUCKETS[:-1]], np.float64)
-        n_live = n_files = n_ver = sum_size = sum_sd = sum_pe = no_seeds = 0
+        n_live = n_files = n_ver = n_conf = sum_size = sum_sd = sum_pe = no_seeds = scans_24h = 0
         states = np.zeros(len(STATES), np.int64)
+        nb = len(CHECK_BUCKETS)
+        matrix = np.zeros(len(STATES) * nb, np.int64)                 # health state x age of the last scan
+        cov = np.zeros(4, np.int64)                                     # up to date · due within 1 h · overdue · never
+        ck_edges = np.array([6 * 3600, 86400, 7 * 86400], np.float64)
         seed_b = np.zeros(len(SEED_BUCKETS), np.int64)
         age_b = np.zeros(len(AGE_BUCKETS), np.int64)
         size_b = np.zeros(len(SIZE_BUCKETS), np.int64)
@@ -1704,15 +1776,29 @@ class Store:
                 continue
             live += s
             ver = C["src"][live] == _SCRAPE
-            sd = C["seeders"][live]
-            sdv = sd[ver]
+            conf = C["conf_at"][live] != 0                         # the crawler connected (or tried) at least once
+            sd = C["cseeds"][live]
+            sdv = sd[conf]
             n_live += len(live)
             n_ver += int(ver.sum())
+            n_conf += int(conf.sum())
             n_files += int(C["file_count"][live].sum())
             sum_sd += int(sdv.sum())
-            sum_pe += int(C["peers"][live][ver].sum())
+            sum_pe += int(C["cpeers"][live][conf].sum())
             no_seeds += int((sdv == 0).sum())
-            states += np.bincount(self.states(live), minlength=len(STATES))
+            stl = self.states(live)
+            states += np.bincount(stl, minlength=len(STATES))
+            ck = C["checked_at"][live].astype(np.float64)
+            never = ck == 0
+            bk = np.searchsorted(ck_edges, now - ck, side="right")
+            bk[never] = nb - 1
+            matrix += np.bincount(stl.astype(np.int64) * nb + bk, minlength=len(STATES) * nb)
+            scans_24h += int((ck >= now - 86400).sum())
+            due = self.due(live)
+            over = (due <= now) & ~never
+            soon = (due > now) & (due <= now + 3600) & ~never
+            cov += np.array([int((~(never | over | soon)).sum()), int(soon.sum()), int(over.sum()), int(never.sum())])
+            del stl, ck, never, bk, due, over, soon, conf
             seed_b += np.bincount(np.searchsorted(_SEED_EDGES, sdv, side="left"), minlength=len(SEED_BUCKETS))
             age = now - C["indexed_at"][live].astype(np.float64)
             age_b += np.bincount(np.searchsorted(age_edges, age, side="right"), minlength=len(AGE_BUCKETS))
@@ -1722,11 +1808,11 @@ class Store:
             cat = C["cat"][live]
             cats += np.bincount(cat, minlength=len(CATEGORY_LIST))[: len(CATEGORY_LIST)]
             cat_bytes += np.bincount(cat, weights=size.astype(np.float64), minlength=len(CATEGORY_LIST))[: len(CATEGORY_LIST)]
-            cand = live[ver]
+            cand = live[C["cseeds"][live] > 0]
             if len(hidden_docs) and len(cand):
                 cand = cand[~np.isin(cand, hidden_docs, assume_unique=True)]
             if len(cand):
-                cs = C["seeders"][cand].astype(np.int64)
+                cs = C["cseeds"][cand].astype(np.int64)
                 k = np.argsort(-cs, kind="stable")[:8]
                 top_d, top_s = np.concatenate((top_d, cand[k])), np.concatenate((top_s, cs[k]))
             del live, ver, sd, sdv, age, size, cat, cand
@@ -1740,11 +1826,17 @@ class Store:
             "hashes_retry": st_count.get("retry", 0), "hashes_failed": st_count.get("failed", 0),
             "seeders_sum": sum_sd, "peers_sum": sum_pe,
             "torrents_no_seeds": no_seeds,
-            "health_verified": n_ver, "health_unverified": n_live - n_ver,
+            "health_verified": n_ver, "health_unverified": n_live - n_ver, "health_reached": n_conf,
+            "checks": {"buckets": [b for b, _ in CHECK_BUCKETS], "states": list(STATES),
+                       "matrix": matrix.reshape(len(STATES), nb).tolist(),
+                       "coverage": {"ok": int(cov[0]), "soon": int(cov[1]), "overdue": int(cov[2]), "never": int(cov[3])},
+                       "last_24h": scans_24h, "done": int(self.counters.get("health_checks", 0)),
+                       "backfilled": bool(self.conf_backfilled)},
             "health_states": [{"name": k, "count": int(states[i])} for i, k in enumerate(STATES)],
             "seed_buckets": [{"name": label, "count": int(seed_b[i])} for i, (label, _) in enumerate(SEED_BUCKETS)],
-            "top_seeded": [{"ih": self.cols.ih_hex(d), "name": self.name_of(d), "seeders": int(C["seeders"][d]),
-                            "peers": int(C["peers"][d]), "size": int(C["size"][d]), "category": CATEGORY_LIST[int(C["cat"][d])]}
+            "top_seeded": [{"ih": self.cols.ih_hex(d), "name": self.name_of(d), "seeders": int(C["cseeds"][d]),
+                            "peers": int(C["cpeers"][d]), "claimed_seeders": int(C["seeders"][d]), "size": int(C["size"][d]),
+                            "category": CATEGORY_LIST[int(C["cat"][d])]}
                            for d in top],
             "categories": sorted(({"name": CATEGORY_LIST[i], "count": int(cats[i]), "bytes": int(cat_bytes[i])}
                                   for i in range(len(CATEGORY_LIST)) if cats[i]), key=lambda x: -x["count"]),
@@ -1866,7 +1958,7 @@ class Store:
             self.wal = _WAL(self.dir, old_gen + 1)
             extra = {"meta_size": self.meta.size, "names_size": self.names.size, "wal_gen": self.wal.gen,
                      "ext_counter": dict(self.ext_counter), "blocklist": self.blocklist_seen or "",
-                     "saved_at": int(time.time())}
+                     "saved_at": int(time.time()), "conf_backfill": int(self.conf_backfilled)}
             cols, n = self.cols, self.cols.n
         size = cols.save(os.path.join(self.dir, "state.bin"), extra, n=n)
         if remap:

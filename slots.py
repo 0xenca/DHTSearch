@@ -15,7 +15,7 @@ import os
 import struct
 import threading
 
-from packing import HH_SIZE, _Table, pack_hd, pack_hh, unpack_hd, unpack_hh
+from packing import _HD_HEAD, HH_SIZE, _Table, pack_hd, pack_hh, unpack_hd, unpack_hh
 
 HH_SLOTS = 40                                   # measurements kept per torrent
 SLOT = 1024
@@ -119,6 +119,15 @@ class Breakdowns:
         b = self.hf.read(i, HD_OFF, HD_LEN)
         n = _HDLEN.unpack_from(b, 0)[0]
         return unpack_hd(b[2:2 + n], self.hf.urls, self.hf.errs) if 0 < n <= HD_LEN - 2 else None
+
+    def head(self, i):
+        """(at, cs, cp, ci) of the latest breakdown without reading the per-tracker part, or None (upgrade backfill)."""
+        b = self.hf.read(i, HD_OFF, 2 + _HD_HEAD.size)
+        n = _HDLEN.unpack_from(b, 0)[0]
+        if not _HD_HEAD.size <= n <= HD_LEN - 2:
+            return None
+        at, cs, cp, ci, _dht, _md = _HD_HEAD.unpack_from(b, 2)
+        return at, max(cs, 0), max(cp, 0), max(ci, 0)
 
     def put(self, i, hd):
         hf = self.hf

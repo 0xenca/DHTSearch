@@ -287,7 +287,9 @@ assert job.tr[TR[2]] == {"e": "timed out"} and job.tr[TR[3]] == {"ae": "host not
 job.handle.status = lambda: types.SimpleNamespace(num_seeds=2, list_seeds=900, num_peers=5, list_peers=4000)
 job.finish_at = time.time() - 1; ih_d = job.ih; cr6._service_jobs(time.time())
 rec = st6.get(ih_d); d = unpack_hd(rec["hd"])                         # full record: the breakdown is read from the journal
-assert rec["seeders"] == 120 and d["cs"] == 2 and d["cp"] == 3 and rec.get("seed_ok_at"), d
+assert rec["claimed_seeders"] == 120 and d["cs"] == 2 and d["cp"] == 3 and rec.get("seed_ok_at"), d
+assert rec["seeders"] == 2 and rec["peers"] == 3 and rec["conf_at"] and rec["state"] == "alive", "shown = what was REACHED"
+assert st6.counters["health_checks"] >= 1 and st6.counters["health_checks_reached"] >= 1
 assert unpack_hh(rec["hh"])[-1][5] == 2, "the history also stores confirmed seeders"
 m = C.__dict__.get("magnet_of") or __import__("textutil").magnet_of
 mg = m(rec)

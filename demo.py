@@ -114,7 +114,7 @@ class DemoCrawler(threading.Thread):
 
     from trackers import DEFAULT_TRACKERS as DEMO_TRACKERS
 
-    def _detail(self, seeds, peers, src, now):
+    def _detail(self, seeds, peers, src, now, fake=False):
         """Synthetic per-tracker breakdown: one usually sees almost everything, others a part, some fail; few are connected."""
         rng, tr = self.rng, []
         for i, u in enumerate(self.DEMO_TRACKERS):
@@ -126,7 +126,10 @@ class DemoCrawler(threading.Thread):
         if src == "scrape" and not any("s" in t and t["s"] == seeds for t in tr):
             tr[0] = {"u": tr[0]["u"], "s": seeds, "l": peers, "r": min(seeds + peers, 200)}
         cs = 0 if not seeds else min(seeds, int(rng.choice([0, 0, 1, 2, 3, 5]) * (1 + seeds / 200)))
-        return {"at": int(now), "tr": tr, "cs": cs, "cp": min(peers, rng.randint(0, 6)), "ci": cs + rng.randint(0, 6),
+        cp = min(peers, rng.randint(0, 6))
+        if fake:                                 # a swarm only the trackers believe in: nobody answers
+            cs = cp = 0
+        return {"at": int(now), "tr": tr, "cs": cs, "cp": cp, "ci": 0 if fake else cs + cp + rng.randint(0, 2),
                 "dht": rng.randint(0, 80) if seeds + peers else rng.randint(0, 3), "md": int(rng.random() < 0.9)}
 
     def tracker_report(self):
@@ -143,6 +146,9 @@ class DemoCrawler(threading.Thread):
         dead = rng.random() < 0.08                              # some of the torrents have had no activity for days
         if dead:
             seeds = peers = 0
+        fake = not dead and rng.random() < 0.12                 # inflated figures: trackers claim it, nobody is reachable
+        if fake:
+            seeds, peers = seeds * 20 + rng.randint(50, 900), peers * 10 + rng.randint(20, 400)
         st.save_torrent(ih, {
             "name": name, "size": sum(s for _, s in files), "files": files,
             "piece_length": 262144 * rng.choice([1, 2, 4, 8]),
@@ -156,12 +162,15 @@ class DemoCrawler(threading.Thread):
             for k in range(n):
                 ts = int(now - (n - k) * 21600 - rng.randint(0, 900))
                 s_k = 0 if dead else max(0, int(seeds * rng.uniform(0.5, 1.5)))
-                st.update_health(ih, s_k, int(s_k * 0.6), "scrape", nrep, at=ts)
-            src = "scrape" if (dead or rng.random() < 0.8) else "swarm"
-            d = self._detail(seeds, peers, src, now)
+                st.update_health(ih, s_k, int(s_k * 0.6), "scrape", nrep, at=ts,
+                                 detail=self._detail(s_k, int(s_k * 0.6), "scrape", ts, fake))
+            src = "scrape" if (dead or fake or rng.random() < 0.8) else "swarm"
+            # when it was last scanned: most just now, some hours or days ago (the scan coverage in Analytics)
+            last = int(now - rng.choice([0, 0, 0, 0, rng.uniform(6, 20) * 3600, rng.uniform(1, 9) * 86400]))
+            d = self._detail(seeds, peers, src, last, fake)
             if src != "scrape":                  # without a tracker, all there is is what was connected
                 seeds, peers = d["cs"], d["cp"]
-            st.update_health(ih, max(seeds, d["cs"]), peers, src, nrep if src == "scrape" else 0, detail=d)
+            st.update_health(ih, max(seeds, d["cs"]), peers, src, nrep if src == "scrape" else 0, detail=d, at=last)
             if not dead:
                 self._add_peers(ih, now, seeds, peers)
         st.counters["metadata_ok"] += 1
@@ -236,6 +245,7 @@ class DemoCrawler(threading.Thread):
                     "drop": a["counters"].get("stale_dropped", 0),
                     "bq": a["counters"].get("bep51_queries", 0), "br": a["counters"].get("bep51_replies", 0),
                     "verified": a["health_verified"],
+                    "chk": a["counters"].get("health_checks", 0), "overdue": a["checks"]["coverage"]["overdue"],
                 })
             time.sleep(1)
 
