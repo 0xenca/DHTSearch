@@ -15,8 +15,10 @@ sudo ./install.sh            # asks each setting; Enter keeps the default shown 
 | Listen on | `0.0.0.0` (every IPv4 interface); `::` = IPv4 + IPv6; `127.0.0.1` = behind a reverse proxy |
 | Web port (TCP) | `8080` |
 | DHT port (UDP) | `6881` — forward it on the router / Proxmox host |
-| Simultaneous metadata downloads | `150` |
 | Memory budget (MB) | 30 % of the machine/container RAM (22 % with the AI model), 256–1024 |
+| Simultaneous probes (`--max-probes`) | suggested 125 × cores, 150–600, at most the memory budget in MB |
+| Connection attempts per second (`--connection-speed`) | suggested 40 × cores, 30–300 |
+| Peer connections at once (`--connections-limit`) | suggested 3 × memory budget (MB), 3000–6000 |
 | Admin password | random (printed at the end, stored in `/etc/torrent-search/env`, root only) |
 | Open firewall (ufw / firewalld, if active) · back up existing data | yes · yes |
 
@@ -24,8 +26,10 @@ It installs the packages (Debian/Ubuntu/Proxmox LXC, Fedora/RHEL), a virtualenv 
 writes `/etc/systemd/system/torrent-search.service`, runs the libtorrent self-test, starts the service and prints the URLs.
 **Running it again updates** the code and keeps the data; the current settings become the defaults.
 Unattended: `sudo ./install.sh --yes` (defaults, or environment variables `TS_DIR TS_DATA TS_USER TS_HOST TS_WEB_PORT
-TS_DHT_PORT TS_MAX_PROBES TS_MEM_BUDGET TS_ADMIN_PASSWORD TS_FIREWALL TS_BACKUP`). `sudo ./install.sh --uninstall` removes the service
-and the code but keeps the data. The service user (`TS_USER`, default `torrentsearch`) must be a lowercase name (letters, digits,
+TS_DHT_PORT TS_MAX_PROBES TS_CONNECTION_SPEED TS_CONNECTIONS_LIMIT TS_MEM_BUDGET TS_ADMIN_PASSWORD TS_FIREWALL TS_BACKUP`). `sudo ./install.sh --uninstall` removes the service
+and the code but keeps the data. **Cores** come from `nproc` limited by the cgroup CPU quota (Proxmox/Docker `cpu.max`); on an
+update the current values of the unit are kept and the summary says what is suggested for the cores now available (e.g. after
+going from 2 to 8 cores: `sudo env TS_MAX_PROBES=600 TS_CONNECTION_SPEED=300 ./install.sh --yes`). The service user (`TS_USER`, default `torrentsearch`) must be a lowercase name (letters, digits,
 `-`, `_`) and not root; the installer checks every answer before changing anything.
 
 ## Getting started (manual / development)
@@ -264,12 +268,17 @@ be fetched and were retried). The startup log says which ones your version suppo
 Knobs that DO increase the load — use them deliberately:
 - `--connection-speed N` (default 30, libtorrent's): connection attempts per second for the whole session. With 150 probes that is ~9 peers
   tried per torrent in 45 s; it would give the most success, and adds the most connections (and conntrack entries).
-- `--nopeer-giveup N` (0 = off): gives up after N s on a probe with no known peer; frees slots = more probes per hour = more DHT lookups
-  and more scrapes.
+- `--nopeer-giveup N` (**30 by default since 4.6**, 0 = off): gives up after N s on a probe with no candidate peer at all (no tracker,
+  DHT or announce gave one); frees slots = more probes per hour.
+- `--probe-timeout N` (90) is the MAXIMUM wait for metadata: the effective timeout (`live.probe_timeout_now`) is 1.5 × the 95th
+  percentile of how long the last 400 successes took, never below 30 s (fixed until 100 successes are known).
 - Connecting directly to whoever announces (`connect_peer`) adds at most ~1 connection per announce with IP:port (~2/s in production).
 
 In `/api/stats` → `live`: `incoming_connections` (if it stays at 0, the port is not open on the router), `connection_attempts` and
-`connect_timeouts`; in `counters`: `probe_nopeers`, `direct_connects`.
+`connect_timeouts`; in `counters`: `probe_nopeers`, `direct_connects`, and why probes end without metadata: `fail_nopeers` (nobody
+to ask), `fail_noconnect` (peers found, none accepted the connection), `fail_nometa` (connected, the metadata never came).
+Analytics → *Indexing* shows them as "Why probes end without metadata", next to "Metadata success by queue" and "Time until the
+metadata arrived"; the *Metadata downloads* KPI shows torrents indexed per hour.
 
 ## Memory (4.4): built to run for a year in a small container
 
@@ -366,8 +375,8 @@ taken. The source and the number of trackers that answered are stored. From that
 |---|---|---|
 | **Alive** | at least one seeder **reached by connecting** | every 6 h |
 | **Weak** | no seeder reached, but some leecher reached | every 12 h |
-| **Unconfirmed** (`claimed`) | trackers claim seeders/peers, but the crawler could reach none (inflated, stale, NAT…) | every 12 h |
-| **Quiet** | 0 seeders and 0 peers according to trackers, **unconfirmed** | every 6 h |
+| **Unconfirmed** (`claimed`) | trackers claim seeders/peers, but the crawler could reach none (inflated, stale, NAT…) | every 12 h; while nobody answers 24 h, 2 d, then 3 d |
+| **Quiet** | 0 seeders and 0 peers according to trackers, **unconfirmed** | every 6 h; while nobody answers 12 h, 24 h, then 2 d |
 | **Dead (confirmed)** | 0/0 in ≥ 3 measurements verified by ≥ 2 trackers each, spread ≥ 12 h apart, and no seeder reached meanwhile | every 3 days (in case it revives) |
 | **Unknown** | never measured, or no tracker answered | 30 min, with exponential backoff up to 3 days |
 
@@ -412,6 +421,45 @@ health, seeder distribution, age, top torrents and a summary. Updated in place w
 (`life.runs` in `stats.json`, a gap > 2 min is a stop) and shows "Availability (30 d)", the time up and the list of stops of the last 30
 days, so a long planned shutdown stops counting after 30 days. A new installation counts from its first start.
 
+## Health scans: what a scan does and how they keep up (4.6)
+
+**A health scan** re-adds the torrent to libtorrent as a magnet (upload mode, without announcing us in the DHT) for about 20 s:
+1. it asks **every configured tracker for a scrape** (what each one *claims*: seeders/leechers);
+2. it **looks the swarm up in the DHT** (`get_peers`): addresses of peers, not just "does it still exist";
+3. libtorrent **connects** to those peers, and to the ones that announced it or seeded it in the last 24 h (`known_connects`), and
+   counts who accepts: a full bitfield = seeder ✓, the rest = leecher ✓.
+
+**Demand vs capacity.** Every state has its interval, so the catalogue *needs* Σ 3600 / interval scans per hour
+(`checks.demand_per_h`); what is done is `checks.rate_per_h` (scans in 24 h / 24). Both are shown in Analytics next to the coverage
+bar. Before 4.6 only 15 % of the probe slots re-scanned (the pending queue is always full), so with ~800k torrents ~72,000 scans/h were
+needed and ~20,000/h were done. 4.6 closes the gap from both sides:
+
+- **Spacing what never answers.** Column `miss` counts consecutive scans that reached nobody; unconfirmed and quiet torrents back off
+  (×2 per miss, up to 3 days). Reaching anyone resets it. Two thirds of a typical catalogue is "unconfirmed", so this frees most capacity.
+- **Adaptive share of probe slots.** The re-scan share is `--refresh-share` (0.15) while ≤ 2 % of the catalogue is overdue and grows
+  linearly to `--refresh-share-max` (0.40) at ≥ 20 % overdue (`live.refresh_share_now`, `live.refresh_target`). Equal values = fixed share.
+- **Most useful first.** Overdue torrents are taken by *relative lateness* (time past due / interval): an alive torrent 6 h late goes
+  before an unconfirmed one 6 h late.
+- **DHT signals.** An `announce_peer` for an indexed torrent (someone is in its swarm *now*) sets `ann_at`; if it came after the last
+  scan (≥ 1 h ago) and the torrent is not alive/weak, its priority gets +1. Its announcer is connected to directly on the next scan.
+- **Batch scrape** (`scraper.py`, `--batch-scrape-pps`, 2 packets/s per tracker, 0 = off): one UDP packet asks a tracker about 70
+  torrents. It refreshes what the trackers claim for dead, quiet and twice-unanswered torrents (`light_scans`; no history entry,
+  confirmed figures and `checked_at` untouched; a torrent whose trackers go from 0 to a swarm is re-scanned with connection soon),
+  and pre-scrapes the newest pending hashes of the `getpeers`/`other` queues: those some tracker knows jump to `prio`
+  (`prescrape_asked`, `prescrape_hits`, `probes_prescraped` / `metadata_ok_prescraped`). Only UDP trackers whose scrapes work.
+
+**Incoming connections.** UDP DHT queries are what discovery feeds on (`get_peers`, `announce_peer`), and the announces of indexed
+torrents are used as above. TCP/uTP peers connecting to us during a probe already count in the confirmed figures; outside a probe
+libtorrent rejects a handshake for a torrent it does not have without saying which one. Announcing ourselves in every swarm to attract
+connections would pose as a peer with no data in other people's swarms (`--dht-announce`, off).
+
+**Scaling with cores.** Scanning is limited by the network, not the CPU: libtorrent runs its network in one thread and Python has the
+GIL, so what scales is the number of probe slots and connection attempts (cheap in CPU and RAM; the memory guard still caps them). The
+installer suggests values from the cores and the memory budget. CPU is measured (`live.cpu` = % of one core, `cpu_pct` = % of the
+cores available, `cpu_cores` from affinity and the cgroup quota, `loop_ms` = crawler loop work per iteration; history points `cpu`,
+`cpu_cores`, `loop_ms`; KPI and charts in Analytics → System). **CPU brake**: if the crawler loop works > 500 ms per iteration for a
+minute, probes drop by 25 % steps (down to 25 %), like the memory guard; < 200 ms for a minute brings them back (`live.cpu_brake`).
+
 ## Pending queue
 
 BEP 51 sampling discovers thousands of infohashes per minute, far more than can be resolved. The queue is bounded (`--queue-max`) and
@@ -446,6 +494,10 @@ python tests/test_migrate_es.py        # importing Spanish-format data, undo, --
 python tests/test_memory.py            # cold data on disk, history split, compaction with concurrent writes, file index, packed peers
 python tests/test_lowmem.py            # mapped columns, checkpoint adoption, 4.3 checkpoints, memory guard, packed history
 python tests/test_tools_upgrade.py     # tools.py upgrade on 4.4 data: confirmed figures, 30-day uptime, idempotent
+python tests/test_schedule.py          # 4.6 re-scan schedule: backoff, relative lateness, announce boost, demand, adaptive share
+python tests/test_scraper.py           # batch scrape against fake UDP trackers on 127.0.0.1 (pre-scrape, light scan)
+python tests/test_sysload.py           # CPU meter, cgroup quota, loop brake
+python tests/test_install_sizing.py    # installer sizing by cores / memory (bash)
 N=20000 python tests/test_migration_perf.py   # migration from the old format and performance
 ```
 

@@ -113,7 +113,10 @@ function healthBlock(t) {
       big("Last scan", sc.cls === "never" ? "never" : sc.text, t.checked_at ? fmtDateTime(t.checked_at) : "only the metadata was fetched", sc.cls === "over" ? "warnv" : "")),
     suspicious ? h("p", { class: "warn small" }, "Trackers claim peers, but the crawler could not connect to any of them: the figures may be inflated, stale or behind NAT. They are not counted as seeders.") : null,
     h("p", { class: "muted small" }, (conf ? `Confirmed figures from ${fmtRel(t.conf_at)}. ` : "") +
-      `Next scan: ${nxt}. Each torrent is re-scanned by state: alive every 6 h, weak or unconfirmed 12 h, dead every 3 days.`),
+      `Next scan: ${nxt}. Each torrent is re-scanned by state: alive every 6 h, weak or unconfirmed 12 h, dead every 3 days.` +
+      ((t.miss || 0) > 1 && (t.state === "claimed" || t.state === "quiet")
+        ? ` Nobody answered the last ${fmtNum(t.miss)} scans, so this one is spaced out (the interval doubles up to 3 days); ` +
+          "the trackers' figures are still refreshed in between by a light batch scrape." : "")),
     hh.length >= 2 ? healthChart(hh) : h("div", { class: "muted small" }, hh.length ? "Only one measurement in the last 30 days; the trend appears after the next scan." : "No measurement in the last 30 days."),
     hh.length >= 2 ? h("div", { class: "legend" },
       h("span", null, h("i", { style: "background:var(--good)" }), "Seeders ✓ (reached)"),

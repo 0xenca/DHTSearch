@@ -108,6 +108,8 @@ class DemoCrawler(threading.Thread):
         self.rx_total = self.tx_total = 0
         self.error = None
         self.t0 = time.time()
+        from sysload import CpuMeter
+        self.cpu = CpuMeter()                   # the real CPU of this process (the demo is cheap: low figures)
 
     def stop(self):
         self.stop_evt.set()
@@ -209,9 +211,20 @@ class DemoCrawler(threading.Thread):
             due = [p for p in self.pending if p[0] <= now]
             self.pending = [p for p in self.pending if p[0] > now]
             for _, ih in due:
+                hs = self.store.hashes.get(ih)
+                if hs is not None:                                  # which queue it came from (Success by queue card)
+                    qk = self.rng.choice(["peer", "prio", "prio", "getpeers", "getpeers", "getpeers", "other"])
+                    hs["qk"] = qk
+                    self.store.counters["probes_" + qk] += 1
+                    if qk == "prio" and self.rng.random() < 0.3:     # promoted by the tracker pre-scrape
+                        hs["ps"] = 2
+                        self.store.counters["probes_prescraped"] += 1
                 if self.rng.random() < 0.25:
+                    self.store.counters[self.rng.choice(["fail_nopeers"] * 5 + ["fail_noconnect"] * 3 + ["fail_nometa"] * 2)] += 1
                     self.store.mark_failed(ih)
                     continue
+                b = self.rng.choice(["lt10", "lt10", "lt10", "lt20", "lt20", "lt30", "lt45", "lt60", "lt90"])
+                self.store.counters["meta_t_" + b] += 1
                 self._add_torrent(ih, now)
             for _ in range(self.rng.randint(0, 6)):
                 self.store.note_node(f"10.{self.rng.randint(0, 255)}.{self.rng.randint(0, 255)}.{self.rng.randint(1, 254)}:{self.rng.randint(1025, 65000)}")
@@ -233,6 +246,19 @@ class DemoCrawler(threading.Thread):
             })
             if now - last_pt >= 10 or not last_pt:
                 last_pt = now
+                light = self.store.light_candidates(20, now, min_age=600)     # the batch scrape's light scan (scraper.py)
+                if light:
+                    self.store.update_light({ih: (self.rng.choice([0, 0, 0, 2, 9]), self.rng.choice([0, 1, 4]), 3) for ih in light}, now)
+                    self.store.counters["batch_scrapes"] += 1
+                    self.store.counters["prescrape_asked"] += 35
+                    self.store.counters["prescrape_hits"] += self.rng.randint(0, 6)
+                from records import adaptive_share
+                cpu = self.cpu.sample() or (0.0, 0.0)
+                share = adaptive_share(0.15, 0.40, getattr(self.store, "overdue_n", 0), getattr(self.store, "live_count", 0))
+                self.live.update({"cpu": cpu[0], "cpu_pct": cpu[1], "cpu_cores": self.cpu.cores,
+                                  "loop_ms": round(self.rng.uniform(5, 60), 1), "cpu_brake": 1.0,
+                                  "refresh_share_now": round(share, 3), "refresh_target": int(round(150 * share)),
+                                  "max_probes_now": 150, "probe_timeout_now": 60})
                 a = self.store.analytics()
                 lv = self.live
                 self.store.record_point({
@@ -246,6 +272,7 @@ class DemoCrawler(threading.Thread):
                     "bq": a["counters"].get("bep51_queries", 0), "br": a["counters"].get("bep51_replies", 0),
                     "verified": a["health_verified"],
                     "chk": a["counters"].get("health_checks", 0), "overdue": a["checks"]["coverage"]["overdue"],
+                    "cpu": lv["cpu"], "cpu_cores": lv["cpu_cores"], "loop_ms": lv["loop_ms"],
                 })
             time.sleep(1)
 

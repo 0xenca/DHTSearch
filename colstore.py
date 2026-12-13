@@ -34,6 +34,9 @@ COLUMNS = (
     # 4.5: what the crawler REACHED by connecting in the latest probe (seeders with the complete torrent, leechers) and
     # when. A checkpoint without them loads them as zeros; tools.py upgrade / Store fill them from health.bin.
     ("cseeds", np.uint16), ("cpeers", np.uint16), ("conf_at", np.uint32),
+    # 4.6: consecutive scans that reached nobody (back-off of claimed/quiet re-scans) and the last announce_peer seen for
+    # this torrent in the DHT (someone is in its swarm right now: re-scanned sooner). Older checkpoints load zeros.
+    ("miss", np.uint8), ("ann_at", np.uint32),
 )
 F_PRIVATE, F_DELETED, F_DEAD = 1, 2, 4
 AI_DONE, AI_ALLOW, AI_HIDE, AI_ERR = 1, 2, 4, 8        # analysed · shown by the admin · hidden by the admin · model error

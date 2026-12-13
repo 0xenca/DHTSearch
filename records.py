@@ -16,6 +16,14 @@ DEAD_MIN_SPAN = 12 * 3600                          # …spread over at least thi
 DEAD_MIN_TRACKERS = 2                              # …each confirmed by at least 2 different trackers
 CONF_KEEP = 24 * 3600                              # a probe that reached NOBODY does not erase confirmed figures younger than this
 CONF_MAX = 0xFFFF                                  # confirmed counts are stored as uint16
+# Back-off of scans that reach NOBODY: "claimed" (trackers claim a swarm) and "quiet" (0/0) torrents whose last scans
+# connected to no one are spaced out x2 per consecutive miss (12 h -> 24 h -> 2 d -> 3 d for claimed), up to BACKOFF_MAX.
+# Reaching anyone resets it. Without it 2/3 of the catalogue took most of the scan capacity for nothing.
+BACKOFF_STATES = ("claimed", "quiet")
+BACKOFF_MAX = 3 * 86400
+MISS_MAX = 255
+# Share of the probe slots reserved for re-scans: grows from `base` to `top` while many torrents are overdue.
+SHARE_LOW, SHARE_HIGH = 0.02, 0.20                 # overdue fraction where the share starts / reaches the top
 
 
 def dead_streak_entry(e):
@@ -56,6 +64,27 @@ def health_state(rec):
     return "quiet"
 
 
+def state_interval(state, miss=0):
+    """Seconds between scans for a state; claimed/quiet are backed off by the consecutive scans that reached nobody."""
+    iv = REFRESH_INTERVAL[state]
+    if state in BACKOFF_STATES and miss > 1:
+        iv = min(iv * 2 ** min(miss - 1, 3), BACKOFF_MAX)
+    return iv
+
+
+def next_miss(miss, detail):
+    """Consecutive scans that reached nobody (no seeder and no leecher connected), after this probe."""
+    if int(detail.get("cs", 0) or 0) + int(detail.get("cp", 0) or 0) > 0:
+        return 0
+    return min(int(miss or 0) + 1, MISS_MAX)
+
+
+def scan_base(rec):
+    """Time of the last scan WITH connection (checked_at); older data without it: when the figures were measured.
+    (The batch scrape only refreshes tracker figures and health_at: it must not postpone the connection scans.)"""
+    return rec.get("checked_at", 0) or rec.get("health_at", 0)
+
+
 def refresh_due_at(rec):
     """Time (epoch) from which this torrent should be measured again."""
     st = health_state(rec)
@@ -67,8 +96,21 @@ def refresh_due_at(rec):
             k += 1
         iv = min(UNKNOWN_BASE * (2 ** min(k, 8)), UNKNOWN_MAX)
     else:
-        iv = REFRESH_INTERVAL[st]
-    return max(rec.get("health_at", 0), rec.get("checked_at", 0)) + iv
+        iv = state_interval(st, rec.get("miss", 0))
+    return scan_base(rec) + iv
+
+
+def adaptive_share(base, top, overdue, total):
+    """Share of the probe slots for re-scans: `base` while at most 2 % of the catalogue is overdue, `top` from 20 %,
+    linear in between (more re-scans while there is a backlog, back to `base` once caught up)."""
+    if total <= 0 or top <= base:
+        return base
+    f = overdue / total
+    if f <= SHARE_LOW:
+        return base
+    if f >= SHARE_HIGH:
+        return top
+    return base + (top - base) * (f - SHARE_LOW) / (SHARE_HIGH - SHARE_LOW)
 
 
 def apply_health(rec, seeders, peers, at, src, nrep=1, detail=None):
@@ -84,6 +126,7 @@ def apply_health(rec, seeders, peers, at, src, nrep=1, detail=None):
         rec["seed_ok_at"] = at                       # last time we actually CONNECTED to a real seeder
     if detail:
         apply_confirmed(rec, detail, at)
+        rec["miss"] = next_miss(rec.get("miss", 0), detail)
     rec["checked_at"] = at
     if keep:
         return

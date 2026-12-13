@@ -161,14 +161,16 @@ def main():
     p.add_argument("--dht-port", type=int, default=6881, help="libtorrent listen port (TCP/UDP)")
     p.add_argument("--data-dir", default=None)
     p.add_argument("--max-probes", type=int, default=150, help="simultaneous metadata downloads (the bottleneck)")
-    p.add_argument("--probe-timeout", type=int, default=90, help="seconds waiting for metadata before giving up")
+    p.add_argument("--probe-timeout", type=int, default=90, help="MAX seconds waiting for metadata before giving up (the effective timeout adapts to how long recent successes took, ≥ 30 s)")
     p.add_argument("--connection-speed", type=int, default=30, help="peer connection attempts per second, in total (30 = libtorrent; higher = more success and more connections)")
-    p.add_argument("--nopeer-giveup", type=int, default=0, help="give up after N s on a probe with no known peer at all (0 = never; enabling it = more probes per hour = more load)")
+    p.add_argument("--nopeer-giveup", type=int, default=30, help="give up after N s on a probe with no candidate peer at all (0 = never): frees the slot for another hash")
     p.add_argument("--dht-announce", action="store_true", help="announce ourselves in the DHT when probing (old behaviour: causes hundreds of ghost incoming connections per second)")
     p.add_argument("--bep51-buffer", type=int, default=2000, help="stop requesting BEP 51 samples while at least N sampled hashes are waiting (0 = always request)")
     p.add_argument("--sample-qps", type=float, default=5, help="BEP 51 queries per second (discovery)")
     p.add_argument("--queue-max", type=int, default=5000, help="max pending hashes per queue (4 queues); when full the oldest are dropped")
-    p.add_argument("--refresh-share", type=float, default=0.15, help="share of probes reserved for refreshing seeders/peers of what is already indexed")
+    p.add_argument("--refresh-share", type=float, default=0.15, help="share of probes reserved for health re-scans of what is already indexed (the base: it grows up to --refresh-share-max while re-scans are overdue)")
+    p.add_argument("--refresh-share-max", type=float, default=0.40, help="largest share of probes for health re-scans when many are overdue (= --refresh-share disables the adaptive share)")
+    p.add_argument("--batch-scrape-pps", type=float, default=2, help="batch scrape (70 hashes per UDP packet): packets per second to each tracker, used to pre-select pending hashes and refresh tracker figures of dead/quiet/unanswered torrents (0 = off)")
     p.add_argument("--tracker", action="append", metavar="URL", help="tracker for the seeders/peers scrape (repeatable; replaces trackers.py and data/trackers.txt). More trackers = more reliable health verdict")
     p.add_argument("--no-trackers", action="store_true", help="do not contact trackers (DHT only)")
     p.add_argument("--no-refresh", action="store_true", help="do not refresh seeders/peers of already indexed torrents")
@@ -226,11 +228,17 @@ def main():
         crawler = Crawler(store, {"port": args.dht_port, "max_probes": args.max_probes,
                                   "probe_timeout": args.probe_timeout,
                                   "connection_speed": args.connection_speed, "nopeer_giveup": args.nopeer_giveup, "dht_announce": args.dht_announce, "bep51_buffer": args.bep51_buffer, "sample_qps": args.sample_qps,
-                                  "refresh_share": args.refresh_share, "trackers": args.tracker or load_trackers_file(os.path.join(data_dir, "trackers.txt")),
+                                  "refresh_share": args.refresh_share, "refresh_share_max": args.refresh_share_max, "trackers": args.tracker or load_trackers_file(os.path.join(data_dir, "trackers.txt")),
                                   "use_trackers": not args.no_trackers, "refresh": not args.no_refresh,
                                   "connections_limit": args.connections_limit})
     STATE["crawler"] = crawler
     crawler.start()
+    scraper = None
+    if not args.demo and not args.no_trackers and args.batch_scrape_pps > 0:
+        from scraper import BatchScraper, udp_trackers
+        scraper = STATE["scraper"] = BatchScraper(store, lambda: udp_trackers(crawler.cfg["trackers"], crawler.tracker_stats),
+                                                  args.batch_scrape_pps, live=crawler.live)
+        scraper.start()
     from memguard import MemGuard
     guard = STATE["guard"] = MemGuard(store, lambda: STATE.get("crawler"), args.mem_budget)
     guard.start()
@@ -246,6 +254,8 @@ def main():
         guard.stop()
         ai.stop()
         crawler.stop()
+        if scraper is not None:
+            scraper.stop()
         time.sleep(0.5)
         store.close()
     atexit.register(shutdown)

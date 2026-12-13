@@ -33,6 +33,8 @@ except ImportError:  # --demo mode works without libtorrent
 log = logging.getLogger("crawler")
 
 from trackers import DEFAULT_TRACKERS  # noqa: E402  (list in trackers.py)
+from records import adaptive_share  # noqa: E402
+from sysload import CpuMeter, LoopBrake  # noqa: E402
 BOOTSTRAP = "router.bittorrent.com:6881,router.utorrent.com:6881,dht.transmissionbt.com:6881,dht.libtorrent.org:25401"
 
 
@@ -99,6 +101,10 @@ NODES_MAX = 30_000              # DHT nodes used for BEP 51 sampling (~400 B eac
 NODE_MAX_FAILS = 3              # no answer 3 times in a row (2, 4 and 8 min) -> forgotten, making room
 DHT_CONNECT_MAX = 60            # DHT peers handed to each probe (the same libtorrent would use)
 META_T_BUCKETS = (10, 20, 30, 45, 60, 90)   # histogram of "seconds until metadata arrived"
+TIMEOUT_MIN, TIMEOUT_MARGIN = 30, 1.5       # adaptive probe timeout: p95 of recent successes × 1.5, never below 30 s
+TIMEOUT_SAMPLES = 100                       # successes needed before the timeout adapts (until then: --probe-timeout)
+KNOWN_CONNECT_AGE = 86400                   # a re-scan connects straight to announcers/seeders seen in the last 24 h…
+KNOWN_CONNECT_MAX = 8                       # …at most this many
 DHT_IPS_MAX = 500               # distinct DHT-returned IPs remembered per probe (only their number is reported)
 MAX_FILES_KEPT = 5000           # files of a torrent turned into Python objects (the rest are only counted and summarized)
 # libtorrent memory: a probe only needs the metadata from SOME peer, never thousands of candidates per torrent. The
@@ -118,7 +124,7 @@ LT_MEMORY = {
 class Job:
     __slots__ = ("ih", "handle", "kind", "started", "deadline", "finish_at",
                  "saved", "seeds", "peers", "scrape_asked", "scrape_ok", "scrape_n", "peers_at",
-                 "tr", "conn_seeds", "conn_peers", "seed_ips", "peer_ips", "dht_ips", "md", "dht_conn")
+                 "tr", "conn_seeds", "conn_peers", "seed_ips", "peer_ips", "dht_ips", "md", "dht_conn", "cand")
 
     def __init__(self, ih, handle, kind, timeout):
         self.ih = ih
@@ -142,6 +148,7 @@ class Job:
         self.dht_ips = set()            # IPs the DHT returned for this torrent
         self.md = False                 # metadata was received in THIS probe (someone answered with the torrent)
         self.dht_conn = 0               # DHT peers handed to libtorrent to connect to (cap DHT_CONNECT_MAX)
+        self.cand = 0                   # most candidate peers libtorrent knew at once (why a probe failed)
 
     def detail(self, now):
         """Breakdown of the measurement: who reported what. Goes to the journal and to the web."""
@@ -157,13 +164,15 @@ class Crawler(threading.Thread):
         c = {
             "port": 6881,
             "max_probes": 60,           # simultaneous metadata downloads
-            "probe_timeout": 90,        # s before giving up without metadata
+            "probe_timeout": 90,        # MAX s before giving up without metadata (the effective one adapts: TIMEOUT_*)
+            "adaptive_timeout": True,
             "health_window": 18,        # MAX s to wait for health after getting metadata (ends sooner if the scrape answers)
             "refresh_window": 20,
-            "refresh_share": 0.15,      # share of probes reserved for refreshing the health of what is already indexed
+            "refresh_share": 0.15,      # share of probes reserved for refreshing the health of what is already indexed…
+            "refresh_share_max": 0.40,  # …growing up to this share while many re-scans are overdue (records.adaptive_share)
             "sample_qps": 10,           # BEP51 queries per second
             "connection_speed": 30,     # outgoing connection attempts per second, TOTAL (30 = libtorrent's: same load)
-            "nopeer_giveup": 0,         # s: give up a probe with NO peer at this age (0 = no; >0 = more probes/hour = more load)
+            "nopeer_giveup": 30,        # s: give up a probe with NO candidate peer at this age (0 = never): frees the slot
             "bep51_buffer": 2000,       # sampled hashes waiting above which no more samples are requested (0 = no limit)
             "dht_announce": False,      # announce ourselves in the DHT when probing (True = old behaviour: ghost connections)
             "use_trackers": True,
@@ -193,6 +202,10 @@ class Crawler(threading.Thread):
         self.tracker_stats = {}              # url -> global scrape/announce counters (admin panel)
         self._noann = None                   # probes without announcing in the DHT? (decided at the first probe)
         self.mem_level, self.mem_factor = 0, 1.0   # memory guard: share of --max-probes that may run
+        self.cpu = CpuMeter()                # CPU of this process (all threads) and the cores it may use
+        self.brake = LoopBrake()             # CPU brake: share of --max-probes while the loop is too slow
+        self._meta_dt = deque(maxlen=400)    # seconds until metadata of the latest successful probes (adaptive timeout)
+        self.probe_timeout_now = int(c["probe_timeout"])
 
     # ------------------------------------------------------------------ setup
     def _make_session(self):
@@ -300,6 +313,7 @@ class Crawler(threading.Thread):
         while not self.stop_evt.is_set():
             try:
                 self.ses.wait_for_alert(500)
+                t_work = time.monotonic()                      # work of this iteration (the wait above is idle time)
                 for a in self.ses.pop_alerts():
                     try:
                         self._on_alert(a)
@@ -325,6 +339,7 @@ class Crawler(threading.Thread):
                 if now - t_sum >= 60:
                     t_sum = now
                     self._log_summary()
+                self._note_loop((time.monotonic() - t_work) * 1000.0)
             except Exception:
                 log.exception("error in the crawler loop")
                 time.sleep(1)
@@ -657,9 +672,29 @@ class Crawler(threading.Thread):
             log.debug("apply_settings: %s", e)
         self.live["memory_level"] = level
 
+    def _note_loop(self, ms):
+        before = self.brake.factor
+        f = self.brake.note(ms)
+        if f != before:
+            log.warning("CPU brake: the crawler loop %s (%.0f ms per iteration): probes at %d %% of --max-probes",
+                        "is too slow" if f < before else "recovered", ms, f * 100)
+            self.live["cpu_brake"] = f
+
+    def max_probes_now(self):
+        """--max-probes after the memory guard and the CPU brake."""
+        return int(self.cfg["max_probes"] * self.mem_factor * self.brake.factor)
+
+    def refresh_share_now(self):
+        """Share of the probes for re-scans: grows with the overdue part of the catalog (records.adaptive_share)."""
+        base = float(self.cfg["refresh_share"])
+        top = max(float(self.cfg.get("refresh_share_max") or base), base)
+        return adaptive_share(base, top, getattr(self.store, "overdue_n", 0), getattr(self.store, "live_count", 0))
+
     def _fill_probes(self):
-        maxp = int(self.cfg["max_probes"] * self.mem_factor)
-        target = int(maxp * self.cfg["refresh_share"]) if self.cfg["refresh"] else 0
+        maxp = self.max_probes_now()
+        share = self.refresh_share_now() if self.cfg["refresh"] else 0.0
+        target = int(round(maxp * share))
+        self.live["refresh_share_now"], self.live["refresh_target"] = round(share, 3), target
         n_ref = sum(1 for j in self.jobs.values() if j.kind == "refresh")
         while len(self.jobs) < maxp:
             ih, kind = self.store.next_forced(), "refresh"            # requested from the admin panel: first
@@ -711,7 +746,7 @@ class Crawler(threading.Thread):
             else:
                 self.store.defer_refresh(ih)
             return
-        timeout = self.cfg["probe_timeout"] if kind == "fetch" else self.cfg["refresh_window"]
+        timeout = self.probe_timeout_now if kind == "fetch" else self.cfg["refresh_window"]
         job = Job(ih, handle, kind, timeout)
         if self.cfg["use_trackers"]:               # the scrape does not need metadata: ask every tracker right away
             job.tr = {u: {} for u in self.cfg["trackers"]}      # {} = asked and has not answered (yet)
@@ -725,7 +760,37 @@ class Crawler(threading.Thread):
             job.finish_at = job.started + self.cfg["refresh_window"]
         if kind == "fetch":                            # peers that announced having it: direct connection, without waiting for the DHT
             self._connect_peers(handle, [p for p in self.store.hash_peers(ih) if self._peer_ok(p[0])])
+        else:                                          # re-scan: whoever announced it / seeded it lately, straight away
+            self._connect_peers(handle, self._known_peers(ih), "known_connects")
         self.jobs[ih] = job
+
+    def _known_peers(self, ih, now=None):
+        """IP:port that announced this torrent in the DHT or were seen seeding it in the last 24 h (peers.py).
+        A re-scan lasts 20 s: connecting to them right away does not wait for the trackers or the DHT lookup."""
+        ps = getattr(self.store, "peers", None)
+        if ps is None or not getattr(ps, "enabled", False):
+            return []
+        cut = (now or time.time()) - KNOWN_CONNECT_AGE
+        out = []
+        for r in ps.peers_of(ih, 64):
+            if r["last"] >= cut and r["port"] and ("a" in r["src"] or r["role"] == 1) and self._peer_ok(r["ip"]):
+                out.append((r["ip"], r["port"]))
+                if len(out) >= KNOWN_CONNECT_MAX:
+                    break
+        return out
+
+    def _update_timeout(self):
+        """Effective probe timeout: 1.5 × the p95 of the time recent successes needed, between 30 s and --probe-timeout.
+        A probe that has not got the metadata by then almost never does: the slot goes to another hash."""
+        mx = int(self.cfg["probe_timeout"])
+        if not self.cfg.get("adaptive_timeout", True) or len(self._meta_dt) < TIMEOUT_SAMPLES:
+            self.probe_timeout_now = mx
+        else:
+            xs = sorted(self._meta_dt)
+            p95 = xs[min(int(len(xs) * 0.95), len(xs) - 1)]
+            self.probe_timeout_now = int(min(mx, max(TIMEOUT_MIN, p95 * TIMEOUT_MARGIN)))
+        self.live["probe_timeout_now"] = self.probe_timeout_now
+        return self.probe_timeout_now
 
     def _on_metadata(self, a):
         job = self._job_of(a)
@@ -735,6 +800,7 @@ class Crawler(threading.Thread):
         job.md = True
         if job.kind == "fetch":
             dt = time.time() - job.started
+            self._meta_dt.append(dt)
             b = next((x for x in META_T_BUCKETS if dt < x), None)
             self.store.counters[f"meta_t_lt{b}" if b else f"meta_t_ge{META_T_BUCKETS[-1]}"] += 1
             ti = a.handle.torrent_file()
@@ -778,6 +844,7 @@ class Crawler(threading.Thread):
                 # connected to: counting them as seeders inflated the "estimated" figures.
                 job.conn_seeds = max(job.conn_seeds, int(st.num_seeds))
                 job.conn_peers = max(job.conn_peers, int(st.num_peers) - int(st.num_seeds))
+                job.cand = max(job.cand, int(getattr(st, "list_peers", 0) or 0))
             except Exception:
                 pass
             if now - job.peers_at >= PEER_POLL:
@@ -794,14 +861,16 @@ class Crawler(threading.Thread):
             elif not job.saved and now >= job.deadline:
                 done = True
                 if job.kind == "fetch":
+                    self.store.counters[self._fail_reason(job)] += 1
                     self.store.mark_failed(ih)
             elif (self.cfg["nopeer_giveup"] and job.kind == "fetch" and not job.saved and st is not None
-                  and now - job.started >= self.cfg["nopeer_giveup"]
+                  and now - job.started >= self.cfg["nopeer_giveup"] and not job.dht_ips and not job.peer_ips
                   and int(getattr(st, "list_peers", 1)) == 0 and int(getattr(st, "num_peers", 1)) == 0):
                 # Neither the DHT, nor the trackers, nor an announce gave us a SINGLE peer: nobody to fetch metadata from.
                 # Waiting for the full timeout only held the slot (counts as a failed attempt: retried if it shows up again).
                 done = True
                 self.store.counters["probe_nopeers"] += 1
+                self.store.counters["fail_nopeers"] += 1
                 self.store.mark_failed(ih)
             if done:
                 try:
@@ -809,6 +878,15 @@ class Crawler(threading.Thread):
                 except Exception:
                     pass
                 del self.jobs[ih]
+
+    @staticmethod
+    def _fail_reason(job):
+        """Why a probe ended without metadata: nobody to ask · nobody accepted the connection · connected, no metadata."""
+        if not job.cand and not job.dht_ips and not job.peer_ips and not job.conn_peers and not job.conn_seeds:
+            return "fail_nopeers"
+        if not job.peer_ips and not job.conn_peers and not job.conn_seeds:
+            return "fail_noconnect"
+        return "fail_nometa"
 
     # ------------------------------------------------------------- metrics
     def _on_session_stats(self, v):
@@ -839,8 +917,15 @@ class Crawler(threading.Thread):
         })
 
     def _record_point(self, now):
-        a = self.store.analytics()
+        cpu = self.cpu.sample()
+        loop_avg, loop_max = self.brake.window()
+        self._update_timeout()
         lv = self.live
+        if cpu is not None:
+            lv["cpu"], lv["cpu_pct"] = cpu
+        lv["cpu_cores"], lv["loop_ms"], lv["loop_ms_max"] = self.cpu.cores, loop_avg, loop_max
+        lv["cpu_brake"], lv["max_probes_now"] = self.brake.factor, self.max_probes_now()
+        a = self.store.analytics()
         self.store.record_point({
             "t": int(now),
             "rx_bps": round(lv.get("rx_bps", 0)), "tx_bps": round(lv.get("tx_bps", 0)),
@@ -856,6 +941,7 @@ class Crawler(threading.Thread):
             "bq": a["counters"].get("bep51_queries", 0), "br": a["counters"].get("bep51_replies", 0),
             "verified": a["health_verified"],
             "chk": a["counters"].get("health_checks", 0), "overdue": a["checks"]["coverage"]["overdue"],
+            "cpu": lv.get("cpu", 0), "cpu_cores": lv.get("cpu_cores", 0), "loop_ms": lv.get("loop_ms", 0),
         })
 
     def snapshot(self):

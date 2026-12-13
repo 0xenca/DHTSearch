@@ -43,7 +43,9 @@ CI (`.github/workflows/tests.yml`) runs every `tests/test_*.py` except `test_mig
 | File | Role |
 |---|---|
 | `app.py` | Flask app, routes (`/api/search`, `/api/torrent/<ih>`, `/api/stats`, `/api/history`, `/api/version`…), CLI flags, startup |
-| `crawler.py` | libtorrent session: DHT sampling (BEP 51), metadata probes, health probes (scrape + direct connection), records history points |
+| `crawler.py` | libtorrent session: DHT sampling (BEP 51), metadata probes, health probes (scrape + direct connection), records history points; adaptive re-scan share, adaptive probe timeout, failure reasons, CPU brake |
+| `scraper.py` | Batch scrape thread (BEP 15 UDP, 70 hashes/packet): pre-scrape of pending hashes (promotion to `prio`) and light scan of dead/quiet/unanswered torrents |
+| `sysload.py` | `CpuMeter` (process CPU, cores from affinity + cgroup quota) and `LoopBrake` (crawler loop work → probe factor) |
 | `store.py` | The data store: columns + slots + WAL + checkpoint, health application, refresh schedule (`due()`), analytics, backfills |
 | `colstore.py` | `COLUMNS`: hot fields as numpy arrays per document id; `state.bin` checkpoint (mmap copy-on-write; missing columns load as zeros) |
 | `slots.py` | `health.bin`: 1 KiB slot per torrent = last 40 history entries + latest per-tracker breakdown (`Breakdowns.head()` reads only at/cs/cp/ci) |
@@ -67,6 +69,7 @@ CI (`.github/workflows/tests.yml`) runs every `tests/test_*.py` except `test_mig
 `conf_backfill`), `health-N.wal`, `health.bin` + `health.strings`, `index/`, `hashes.json(l)`, `hidden.json`, `stats.json`,
 `history_raw.jsonl`, `history_m5.jsonl`, `nodes.json`, `blocklist.txt`, `hidden_rules.json`, `peers.jsonl` (IPs: personal data),
 `ai.json`, `admin_secret.key` (secret). `history_h1.jsonl` belongs to ≤ 4.4 and is deleted.
+WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` light (batch-scrape) result.
 
 ## Health model (4.5)
 
@@ -77,7 +80,7 @@ CI (`.github/workflows/tests.yml`) runs every `tests/test_*.py` except `test_mig
 - Public API/UI: `seeders`/`peers` = confirmed; `claimed_seeders`/`claimed_peers` = trackers (`records.confirmed_view`).
   Sorting, `seeders>`/`peers>` operators, min seeders, ranking, related, analytics top lists all use the confirmed columns.
 - States (`records.STATES`, codes are stored: append new ones at the end): alive (`cseeds>0`, re-scan 6 h), weak (`cpeers>0`,
-  12 h), claimed (trackers claim >0, nobody reached, 12 h), quiet (trackers 0/0, 6 h), dead (≥ 3 verified 0/0 scrapes ≥ 12 h
+  12 h), claimed (trackers claim >0, nobody reached, 12 h, backed off by `miss`), quiet (trackers 0/0, 6 h, backed off by `miss`), dead (≥ 3 verified 0/0 scrapes ≥ 12 h
   apart and no seeder reached, 3 d), unknown (never measured, 30 min with backoff). `store.states()` is the vectorized twin of
   `records.health_state()`: keep both in step.
 - Scan visibility: `checked_at` = last scan, `store.due()` = next; search results carry `checked_at`/`next_check_at`;
@@ -85,8 +88,31 @@ CI (`.github/workflows/tests.yml`) runs every `tests/test_*.py` except `test_mig
   (ok / soon / overdue / never); counters `health_checks`, `health_checks_reached`; history points `chk` and `overdue`.
 - Torrent page / API history: only the last 30 days of `hh` (`TORRENT_HISTORY_DAYS` in `app.py`); 6th field of an entry = `cs`.
 
+## Re-scan scheduling (4.6)
+
+- `miss` (uint8 column, also `rec["miss"]`): consecutive scans with `cs + cp == 0`, updated with every breakdown (`records.next_miss`,
+  `store._apply`). `records.state_interval(state, miss)`: claimed/quiet (`BACKOFF_STATES`) ×2 per miss above 1, ≤ `BACKOFF_MAX` 3 d.
+  `records.refresh_due_at` and the vectorized `store.due()` must stay identical (`tests/test_schedule.py` checks it).
+  Scan base = `checked_at`, else `health_at` (`records.scan_base`): the batch scrape updates `health_at` but must never postpone scans.
+- `store.scan_priority(docs, now)` = (now − due) / interval, +1 when `ann_at > checked_at`, ≥ `ANNOUNCE_MIN_GAP` 1 h since the scan
+  and not alive/weak. `_due_refill` keeps the top 512 and counts `overdue_n`; `ann_at` is set in `add_hash` (indexed, src announce).
+- Crawler: re-scan target = `max_probes_now()` × `records.adaptive_share(refresh_share, refresh_share_max, overdue_n, live_count)`
+  (base at ≤ 2 % overdue, max at ≥ 20 %); `max_probes_now` = max_probes × mem_factor × brake.factor. Re-scans connect to
+  `_known_peers` (announcers or seeders seen < 24 h, ≤ 8). Fetch timeout = `probe_timeout_now` (1.5 × p95 of the last 400
+  successes, 30 s … `--probe-timeout`, fixed until 100). Failures: `fail_nopeers` / `fail_noconnect` / `fail_nometa`.
+- Batch scrape (`scraper.py`): `store.prescrape_candidates` marks `HashState.ps` = 1 (asked), `prescrape_result` sets 2 and enqueues in
+  `prio`; `store.light_candidates` walks the catalogue with a cursor (≤ 4 chunks per call, one lap at most, rests 5 min after an
+  empty lap); `store.update_light` → `_apply_light` (claims, health_at, src; never history, confirmed figures or checked_at).
+- `checks.demand_per_h` (Σ 3600 / interval), `rate_per_h`, `light_scans` in analytics; live: `refresh_share_now`, `refresh_target`,
+  `max_probes_now`, `probe_timeout_now`, `cpu`, `cpu_pct`, `cpu_cores`, `loop_ms`, `cpu_brake`, `batch_scrape`.
+- Installer sizing (`detect_cores`, `suggest_sizing`, `in_range` between the `# --- sizing` markers, tested by
+  `tests/test_install_sizing.py`): probes 125×cores (150–600, ≤ budget MB), attempts/s 40×cores (30–300), connections 3×budget
+  (3000–6000). On updates the unit's current values win; the summary warns when they are below the suggestion.
+
 ## Analytics and uptime
 
+- History gauges include `cpu`, `cpu_cores`, `loop_ms` (4.6); Indexing cards "Metadata success by queue", "Time until the metadata
+  arrived", "Why probes end without metadata" read cumulative counters (`probes_X`, `metadata_ok_X`, `meta_t_*`, `fail_*`).
 - History ranges are capped at 30 days (`stats.HISTORY_MAX`); the UI range buttons go 15 min … 30 d.
 - `life.runs` = `[[start, end], …]` ranges the service was running (a gap > `RUN_GAP` 120 s is a stop), pruned to 30 days;
   `runs_since` marks since when they are known (rebuilt from `m5`/`raw` history the first time). `uptime_30d()` gives

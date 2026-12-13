@@ -6,7 +6,8 @@
 #   sudo ./install.sh --uninstall  removes the service and the code; the data directory is KEPT
 #
 # Any setting can also be given as an environment variable (used as the default, or as the value with --yes):
-#   TS_DIR TS_DATA TS_USER TS_HOST TS_WEB_PORT TS_DHT_PORT TS_MAX_PROBES TS_MEM_BUDGET TS_ADMIN_PASSWORD TS_FIREWALL TS_BACKUP
+#   TS_DIR TS_DATA TS_USER TS_HOST TS_WEB_PORT TS_DHT_PORT TS_MAX_PROBES TS_CONNECTION_SPEED TS_CONNECTIONS_LIMIT
+#   TS_MEM_BUDGET TS_ADMIN_PASSWORD TS_FIREWALL TS_BACKUP
 #   TS_AI (y/n: local AI moderation model) TS_AI_PORT TS_AI_THREADS TS_AI_LLAMA (llama.cpp .tar.gz file or URL)
 #   (TS_USER: lowercase letters, digits, - and _, not root; empty = torrentsearch)
 #
@@ -37,7 +38,7 @@ for a in "$@"; do
   case "$a" in
     -y|--yes) YES=1 ;;
     --uninstall) UNINSTALL=1 ;;
-    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown option: $a (see --help)"; exit 2 ;;
   esac
 done
@@ -84,6 +85,34 @@ unit_arg() {   # current value of --flag in the installed unit (for updates)
   [ -f $UNIT ] || return 0
   trim "$(tr -d '\r' < $UNIT | grep -E '^ExecStart=' | grep -oE -- "--$1[ =][^ ]+" | head -1 | sed -E "s/--$1[ =]//" || true)"
 }
+# --- sizing (begin: tests/test_install_sizing.py extracts this block)
+detect_cores() {  # cores this machine/container may use: nproc (affinity) limited by the cgroup CPU quota
+  local root=${1:-/sys/fs/cgroup} n q p c
+  n=$(nproc 2>/dev/null || echo 1)
+  if [ -r "$root/cpu.max" ]; then
+    read -r q p < "$root/cpu.max" || true
+  else
+    q=$(cat "$root/cpu/cpu.cfs_quota_us" 2>/dev/null || true); p=$(cat "$root/cpu/cpu.cfs_period_us" 2>/dev/null || true)
+  fi
+  if [[ "${q:-}" =~ ^[0-9]+$ ]] && [[ "${p:-}" =~ ^[0-9]+$ ]] && [ "$p" -gt 0 ] && [ "$q" -gt 0 ]; then
+    c=$(( q / p )); [ $c -lt 1 ] && c=1
+    [ $c -lt $n ] && n=$c
+  fi
+  [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] || n=1
+  echo $n
+}
+clamp() { local v=$1; [ $v -lt $2 ] && v=$2; [ $v -gt $3 ] && v=$3; echo $v; }
+suggest_sizing() {  # suggest_sizing CORES MEM_BUDGET_MB -> "max_probes connection_speed connections_limit"
+  # The crawler is limited by the network, not the CPU (libtorrent: 1 network thread): probe slots and connection
+  # attempts are what scale. Probes are also capped by the memory budget (the memory guard still has the last word).
+  local cores=$1 mem=$2 probes speed conns
+  probes=$(clamp $(( 125 * cores )) 150 600); [ $probes -gt $mem ] && probes=$(clamp $mem 150 600)
+  speed=$(clamp $(( 40 * cores )) 30 300)
+  conns=$(clamp $(( 3 * mem )) 3000 6000)
+  echo "$probes $speed $conns"
+}
+in_range() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]; }
+# --- sizing (end)
 
 [ "$(id -u)" -eq 0 ] || die "run it as root:  sudo $0 $*"
 command -v systemctl >/dev/null && [ -d /run/systemd/system ] || die "systemd is required (this system does not run it)."
@@ -178,13 +207,6 @@ while :; do
   if port_busy "$DHT_PORT" udp && ! systemctl is-active -q $SERVICE; then warn "UDP $DHT_PORT is already in use by another program"; [ $YES -eq 1 ] && die "choose another TS_DHT_PORT"; continue; fi
   break
 done
-while :; do
-  DEF=${TS_MAX_PROBES:-$(unit_arg max-probes || true)}
-  ask MAX_PROBES "Simultaneous metadata downloads (more = more network load)" "${DEF:-150}"
-  [[ "$MAX_PROBES" =~ ^[0-9]+$ ]] && [ "$MAX_PROBES" -ge 1 ] && break
-  [ $YES -eq 1 ] && die "invalid TS_MAX_PROBES: $MAX_PROBES"
-  warn "a positive number, please"
-done
 
 echo
 OLD_PW=$(sed -nE 's/^TS_ADMIN_PASSWORD=//p' $ENVFILE 2>/dev/null | head -1 || true)
@@ -240,6 +262,33 @@ while :; do
   warn "a number of MB, at least 128"
 done
 MEM_HIGH=$(( MEM_BUDGET * 2 )); MEM_MAX=$(( MEM_BUDGET * 5 / 2 ))
+
+echo
+CORES=$(detect_cores)
+read -r SUG_PROBES SUG_SPEED SUG_CONNS <<< "$(suggest_sizing $CORES $MEM_BUDGET)"
+echo "  Crawler capacity: suggested for $CORES core(s) and a ${MEM_BUDGET} MB budget. More probe slots and connection"
+echo "  attempts = more torrents indexed and more health scans per hour (network load, little CPU/RAM)."
+while :; do
+  DEF=${TS_MAX_PROBES:-$(unit_arg max-probes || true)}
+  ask MAX_PROBES "Simultaneous probes (metadata downloads + health scans)" "${DEF:-$SUG_PROBES}"
+  in_range "$MAX_PROBES" 1 5000 && break
+  [ $YES -eq 1 ] && die "invalid TS_MAX_PROBES: $MAX_PROBES (1-5000)"
+  warn "a number between 1 and 5000, please"
+done
+while :; do
+  DEF=${TS_CONNECTION_SPEED:-$(unit_arg connection-speed || true)}
+  ask CONN_SPEED "Peer connection attempts per second (all probes together)" "${DEF:-$SUG_SPEED}"
+  in_range "$CONN_SPEED" 1 1000 && break
+  [ $YES -eq 1 ] && die "invalid TS_CONNECTION_SPEED: $CONN_SPEED (1-1000)"
+  warn "a number between 1 and 1000, please"
+done
+while :; do
+  DEF=${TS_CONNECTIONS_LIMIT:-$(unit_arg connections-limit || true)}
+  ask CONN_LIMIT "Peer connections open at once" "${DEF:-$SUG_CONNS}"
+  in_range "$CONN_LIMIT" 100 100000 && break
+  [ $YES -eq 1 ] && die "invalid TS_CONNECTIONS_LIMIT: $CONN_LIMIT (100-100000)"
+  warn "a number between 100 and 100000, please"
+done
 [ $MEM_MAX -gt $(( MEM_TOTAL * 85 / 100 )) ] && MEM_MAX=$(( MEM_TOTAL * 85 / 100 ))
 [ $MEM_HIGH -gt $(( MEM_MAX * 9 / 10 )) ] && MEM_HIGH=$(( MEM_MAX * 9 / 10 ))
 
@@ -264,7 +313,11 @@ fi
 echo
 say "Summary"
 echo "  version $VERSION -> $DIR  (data: $DATA, user: $SUSER)"
-echo "  web http://$HOST:$WEB_PORT   DHT UDP/TCP $DHT_PORT   $MAX_PROBES simultaneous downloads   firewall: $([ $OPEN_FW = y ] && echo "open in $FW" || echo unchanged)"
+echo "  web http://$HOST:$WEB_PORT   DHT UDP/TCP $DHT_PORT   firewall: $([ $OPEN_FW = y ] && echo "open in $FW" || echo unchanged)"
+echo "  crawler: $MAX_PROBES simultaneous probes, $CONN_SPEED connection attempts/s, $CONN_LIMIT connections at once"
+if [ "$MAX_PROBES" -lt "$SUG_PROBES" ] || [ "$CONN_SPEED" -lt "$SUG_SPEED" ]; then
+  warn "suggested for $CORES core(s): $SUG_PROBES probes, $SUG_SPEED attempts/s, $SUG_CONNS connections (TS_MAX_PROBES=$SUG_PROBES TS_CONNECTION_SPEED=$SUG_SPEED)"
+fi
 echo "  memory: budget ${MEM_BUDGET} MB (systemd: reclaim above ${MEM_HIGH} MB, hard limit ${MEM_MAX} MB incl. file cache)"
 if [ $INSTALL_AI = y ]; then echo "  AI moderation model: llama.cpp + Qwen3Guard-Gen-0.6B on 127.0.0.1:$AI_PORT ($AI_THREADS thread(s); off until enabled in Admin)"; fi
 [ $YES -eq 1 ] || ask_yn "Install with these settings" y || { echo "Cancelled: nothing was changed."; exit 0; }
@@ -395,7 +448,7 @@ Type=simple
 User=$SUSER
 Group=$SUSER
 WorkingDirectory=$DIR
-ExecStart=$VENV/bin/python $DIR/app.py --host $HOST --port $WEB_PORT --dht-port $DHT_PORT --max-probes $MAX_PROBES --mem-budget $MEM_BUDGET --data-dir $DATA
+ExecStart=$VENV/bin/python $DIR/app.py --host $HOST --port $WEB_PORT --dht-port $DHT_PORT --max-probes $MAX_PROBES --connection-speed $CONN_SPEED --connections-limit $CONN_LIMIT --mem-budget $MEM_BUDGET --data-dir $DATA
 # Admin password (not visible in ps or in this file)
 EnvironmentFile=-$ENVFILE
 Environment=PYTHONUNBUFFERED=1

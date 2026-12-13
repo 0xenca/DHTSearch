@@ -396,7 +396,12 @@ assert captured["connection_speed"] == 30, "by default, the same connection budg
 cr12 = C.Crawler(Store(tempfile.mkdtemp()), {"state_file": "/nonexistent/x.bin", "max_probes": 1}); cr12.ses = Ses3()
 cr12.store.add_hash("33" * 20, "bep51"); cr12._fill_probes(); jj = cr12.jobs["33" * 20]; jj.started -= 60
 jj.handle.status = lambda: types.SimpleNamespace(num_seeds=0, num_peers=0, list_peers=0, list_seeds=0)
-cr12._service_jobs(time.time()); assert "33" * 20 in cr12.jobs, "early abandonment disabled by default"
+cr12._service_jobs(time.time()); assert "33" * 20 not in cr12.jobs, "4.6: early abandonment at 30 s by default"
+assert cr12.store.counters["fail_nopeers"] == 1
+cr13 = C.Crawler(Store(tempfile.mkdtemp()), {"state_file": "/nonexistent/x.bin", "max_probes": 1, "nopeer_giveup": 0}); cr13.ses = Ses3()
+cr13.store.add_hash("34" * 20, "bep51"); cr13._fill_probes(); jj = cr13.jobs["34" * 20]; jj.started -= 60
+jj.handle.status = lambda: types.SimpleNamespace(num_seeds=0, num_peers=0, list_peers=0, list_seeds=0)
+cr13._service_jobs(time.time()); assert "34" * 20 in cr13.jobs, "--nopeer-giveup 0 disables it"
 print("connection settings (connection_speed, smooth_connects, max_metadata_size…) filtered by version: OK")
 
 
@@ -474,4 +479,92 @@ cr7._on_session_stats({"net.recv_bytes": 1000, "net.sent_bytes": 400})
 cr7._on_session_stats({"net.recv_bytes": 5000, "net.sent_bytes": 900})
 assert st7.stats.life["rx_bytes"] == 4000 and st7.stats.life["tx_bytes"] == 500, st7.stats.life
 print("cumulative traffic by deltas: OK")
+
+# --- 4.6: adaptive re-scan share, known peers on re-scans, failure reasons, adaptive timeout, CPU brake
+sta = Store(tempfile.mkdtemp()); sta.queue_max = 20000
+cra = C.Crawler(sta, {"state_file": os.path.join(sta.dir, "x.bin"), "max_probes": 100, "refresh_share": 0.15,
+                      "refresh_share_max": 0.40})
+sta.live_count, sta.overdue_n = 1000, 10
+assert abs(cra.refresh_share_now() - 0.15) < 1e-9, "≤ 2 % overdue: the base share"
+sta.overdue_n = 110
+assert abs(cra.refresh_share_now() - 0.275) < 1e-9, cra.refresh_share_now()
+sta.overdue_n = 770
+assert abs(cra.refresh_share_now() - 0.40) < 1e-9, "≥ 20 % overdue: the top share"
+cra.cfg["refresh_share_max"] = 0.10
+assert abs(cra.refresh_share_now() - 0.15) < 1e-9, "a max below the base never lowers it"
+cra.cfg["refresh_share_max"] = 0.40
+cra.ses = Ses2()
+for i in range(200):
+    ih = "%040x" % (i + 70000)
+    sta.save_torrent(ih, {"name": f"o{i}", "size": 10, "files": [("a.mkv", 10)]})
+    sta.update_health(ih, 3, 1, "scrape", 1, at=time.time() - 3 * 86400,
+                      detail={"at": int(time.time() - 3 * 86400), "tr": [], "cs": 0, "cp": 0, "ci": 0, "dht": 0, "md": 0})
+for i in range(500): sta.add_hash("%040x" % (i + 90000), "bep51")
+sta.live_count = 200                                     # (it was faked above)
+sta.refresh_due()                                        # first refill: counts what is overdue (all of it)
+assert sta.overdue_n == 200
+cra._fill_probes()
+kinds = Counter(j.kind for j in cra.jobs.values())
+assert kinds["refresh"] == 40 and kinds["fetch"] == 60, kinds
+assert cra.live["refresh_target"] == 40 and cra.live["refresh_share_now"] == 0.4
+cra.brake.factor = 0.5
+assert cra.max_probes_now() == 50, "the CPU brake scales --max-probes like the memory guard"
+cra.brake.factor = 1.0
+print("adaptive re-scan share (15 % … 40 % with the overdue backlog): OK")
+
+# a re-scan connects straight to who announced it or seeded it in the last 24 h (not to old ones, private IPs or leechers)
+ihk = "%040x" % 70001
+now_ = time.time()
+sta.peers.note(ihk, "8.8.8.8", 6001, -1, "", "a", now=now_ - 3600)                 # announcer 1 h ago
+sta.peers.note(ihk, "9.9.9.9", 6002, 1, "qB", "c", now=now_ - 600)                 # seeder 10 min ago
+sta.peers.note(ihk, "1.1.1.1", 6003, 0, "qB", "c", now=now_ - 600)                 # leecher: no
+sta.peers.note(ihk, "4.4.4.4", 6004, -1, "", "a", now=now_ - 3 * 86400)            # announcer 3 days ago: no
+sta.peers.note(ihk, "10.0.0.7", 6005, -1, "", "a", now=now_ - 60)                  # private: no
+assert sorted(cra._known_peers(ihk, now_)) == [("8.8.8.8", 6001), ("9.9.9.9", 6002)], cra._known_peers(ihk, now_)
+crk = C.Crawler(sta, {"state_file": os.path.join(sta.dir, "y.bin"), "max_probes": 1}); crk.ses = Ses3()
+crk._start_job(ihk, "refresh")
+assert sorted(crk.ses.added[-1].connected) == [("8.8.8.8", 6001), ("9.9.9.9", 6002)]
+assert sta.counters["known_connects"] == 2
+print("re-scan: direct connection to recent announcers/seeders: OK")
+
+# why a probe failed
+J = lambda **kw: types.SimpleNamespace(**{"cand": 0, "dht_ips": set(), "peer_ips": set(), "conn_peers": 0, "conn_seeds": 0, **kw})
+assert C.Crawler._fail_reason(J()) == "fail_nopeers"
+assert C.Crawler._fail_reason(J(cand=12)) == "fail_noconnect"
+assert C.Crawler._fail_reason(J(dht_ips={"8.8.8.8"})) == "fail_noconnect"
+assert C.Crawler._fail_reason(J(cand=3, peer_ips={"8.8.8.8"})) == "fail_nometa"
+stf = Store(tempfile.mkdtemp())
+crf = C.Crawler(stf, {"state_file": os.path.join(stf.dir, "x.bin"), "max_probes": 1, "probe_timeout": 40}); crf.ses = Ses3()
+stf.add_hash("5a" * 20, "bep51"); crf._fill_probes(); jf = crf.jobs["5a" * 20]
+jf.handle.status = lambda: types.SimpleNamespace(num_seeds=0, num_peers=0, list_peers=9, list_seeds=0)
+crf._service_jobs(time.time()); jf.deadline = time.time() - 1; crf._service_jobs(time.time())
+assert "5a" * 20 not in crf.jobs and stf.counters["fail_noconnect"] == 1 and stf.counters["probe_timeouts"] == 1
+print("failure reasons (no peers / no connection / no metadata): OK")
+
+# adaptive timeout: p95 of recent successes × 1.5, between 30 s and --probe-timeout; fixed until there are enough
+crt = C.Crawler(Store(tempfile.mkdtemp()), {"state_file": "/nonexistent/x.bin", "probe_timeout": 90})
+assert crt.probe_timeout_now == 90 and crt._update_timeout() == 90
+crt._meta_dt.extend([5.0] * 50); assert crt._update_timeout() == 90, "fewer than 100 successes: --probe-timeout"
+crt._meta_dt.extend([5.0] * 45 + [40.0] * 5); assert crt._update_timeout() == 60, crt.probe_timeout_now
+crt._meta_dt.clear(); crt._meta_dt.extend([3.0] * 200); assert crt._update_timeout() == 30, "never below 30 s"
+crt._meta_dt.clear(); crt._meta_dt.extend([80.0] * 200); assert crt._update_timeout() == 90, "never above --probe-timeout"
+crt.cfg["adaptive_timeout"] = False; crt._meta_dt.extend([3.0] * 400); assert crt._update_timeout() == 90
+crt.cfg["adaptive_timeout"] = True; crt._update_timeout()
+stt = crt.store; stt.add_hash("6b" * 20, "bep51"); crt.ses = Ses3(); crt._fill_probes()
+assert abs(crt.jobs["6b" * 20].deadline - crt.jobs["6b" * 20].started - 30) < 0.01, "new probes use the effective timeout"
+print("adaptive probe timeout: OK")
+
+# CPU brake wired into the loop: a slow loop for a minute cuts the probes, a fast one brings them back
+clk = [0.0]
+from sysload import LoopBrake
+crb = C.Crawler(Store(tempfile.mkdtemp()), {"state_file": "/nonexistent/x.bin", "max_probes": 200})
+crb.brake = LoopBrake(clock=lambda: clk[0])
+for _ in range(62):
+    crb._note_loop(800.0); clk[0] += 1
+assert crb.brake.factor == 0.75 and crb.max_probes_now() == 150 and crb.live["cpu_brake"] == 0.75
+for _ in range(62):
+    crb._note_loop(50.0); clk[0] += 1
+assert crb.brake.factor == 1.0 and crb.max_probes_now() == 200
+print("CPU brake in the crawler loop: OK")
+
 print("ALL OK", sys.version.split()[0])

@@ -2,6 +2,19 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 4.6.0 — 2026-12-13
+
+Health scans that keep up with the catalogue. Unconfirmed and quiet torrents that nobody answers are spaced out (12 h → 24 h →
+2 d → 3 d, new column `miss`); overdue torrents are taken by relative lateness, and one announced in the DHT after its last scan
+goes first (column `ann_at`); a re-scan connects straight to whoever announced or seeded it in the last 24 h. The share of probe
+slots for re-scans adapts to the backlog (15 % → `--refresh-share-max` 40 %). New batch scrape (`scraper.py`, 70 hashes per UDP
+packet, `--batch-scrape-pps`): pre-selects pending hashes some tracker knows and refreshes tracker figures of dead, quiet and
+unanswered torrents. Probes: give up after 30 s without any candidate peer (`--nopeer-giveup` default), adaptive metadata timeout,
+reasons for failure counted. CPU is measured (KPI, charts) and a CPU brake cuts probes when the crawler loop is saturated.
+Analytics show scans needed vs done per hour, the adaptive share, success by queue, time until metadata and why probes fail.
+`install.sh` suggests probes, connection attempts and connections from the cores and memory budget. The new columns load as
+zeros from older data: no conversion needed.
+
 ## 4.5.1 — 2026-12-13
 
 Installer: an update could stop at "useradd: invalid user name ''" when the service user came out empty. The user name is now

@@ -421,8 +421,24 @@ const st_of = (a, k) => ((a.health_states || []).find(x => x.name === k) || {}).
 function scansKpi(a) {
   const c = a.checks; if (!c) return kpi("Health scans", "—", "");
   const cv = c.coverage, tot = Math.max(a.torrents, 1);
-  return kpi("Health scans (24 h)", fmtNum(c.last_24h), `${fmtDec(cv.ok / tot * 100)} % up to date · ${fmtNum(cv.overdue)} overdue · ${fmtNum(cv.never)} never scanned` +
+  return kpi("Health scans (24 h)", fmtNum(c.last_24h), (c.demand_per_h ? `≈ ${fmtNum(c.rate_per_h)}/h done, ≈ ${fmtNum(c.demand_per_h)}/h needed · ` : "") +
+    `${fmtDec(cv.ok / tot * 100)} % up to date · ${fmtNum(cv.overdue)} overdue · ${fmtNum(cv.never)} never scanned` +
     (c.backfilled ? "" : " · filling confirmed figures…"));
+}
+function cpuKpi(lv) {
+  if (lv.cpu == null) return kpi("CPU", "—", "not measured yet");
+  const brake = lv.cpu_brake != null && lv.cpu_brake < 1 ? ` · CPU brake: probes at ${Math.round(lv.cpu_brake * 100)} %` : "";
+  return kpi("CPU", fmtDec(lv.cpu_pct) + " %", `of ${fmtDec(lv.cpu_cores)} core${lv.cpu_cores === 1 ? "" : "s"} available · ${fmtDec(lv.cpu)} % of one core · ` +
+    `crawler loop ${fmtDec(lv.loop_ms)} ms per iteration${brake}`);
+}
+// change of a cumulative counter over the last hour of history (null if the history does not cover it)
+function perHour(hist, key) {
+  if (!hist || hist.length < 2) return null;
+  const last = hist[hist.length - 1], t0 = last.t - 3600;
+  let first = null;
+  for (const p of hist) { if (p.t >= t0 && p[key] != null) { first = p; break; } }
+  if (!first || last[key] == null || last.t - first.t < 600) return null;
+  return Math.max(0, (last[key] - first[key]) / (last.t - first.t) * 3600);
 }
 function availKpi(life) {
   if (life.availability_30d == null) return kpi("Availability (30 d)", "—", "");
@@ -444,13 +460,15 @@ function renderKpis(st, hist) {
     kpi("Infohashes discovered", fmtNum(a.hashes_discovered), `${fmtNum(a.hashes_pending)} queued · ${fmtNum(a.hashes_retry)} to retry · ${fmtNum(a.hashes_dropped)} dropped as stale · ${fmtNum(a.hashes_failed)} without metadata`),
     kpi("DHT nodes (routing table)", fmtNum(lv.dht_nodes), `≈ ${fmtNum(a.nodes_seen)} unique nodes seen in total (all-time)`),
     kpi("Connected peers", fmtNum(lv.peers_connected), `${fmtNum((lv.peers_connected || 0) + (lv.peers_half_open || 0))} connections (${fmtNum(lv.peers_half_open)} half-open) · ≈ ${fmtNum(a.peers_seen)} unique peers (all-time)`),
-    kpi("Metadata downloads", fmtNum(lv.active_probes), `${fmtNum(lv.refresh_probes || 0)} refreshing health · ${success}`),
+    kpi("Metadata downloads", fmtNum(lv.active_probes), `${fmtNum(lv.refresh_probes || 0)} refreshing health · ` +
+      (perHour(hist, "torrents") != null ? `${fmtNum(perHour(hist, "torrents"))} indexed/h · ` : "") + success),
     kpi("Total traffic ↓ / ↑", `${fmtBytes(life.rx_bytes)}`, `↑ ${fmtBytes(life.tx_bytes)} · now ↓ ${fmtRate(lv.rx_bps)} ↑ ${fmtRate(lv.tx_bps)} · all sessions`),
     kpi("BEP 51 (DHT sampling)", lv.sampling === false ? "off" : fmtNum(cn.bep51_replies),
       lv.sampling === false ? "disabled (passive only)" : `replies to ${fmtNum(cn.bep51_queries)} queries (cumulative)`),
     kpi("Alive torrents", fmtNum(st_of(a, "alive")), `seeder reached · ${fmtNum(st_of(a, "weak"))} weak · ${fmtNum(st_of(a, "claimed"))} unconfirmed (only trackers) · ${fmtNum(st_of(a, "dead"))} dead · ${fmtNum(st_of(a, "unknown"))} not measured`),
     scansKpi(a),
     memKpi(st.memory),
+    cpuKpi(lv),
     availKpi(life));
 }
 
@@ -473,6 +491,12 @@ const DEFS = [
              { key: "fail", name: "Probes without metadata", c: C.s3 }, { key: "drop", name: "Dropped as stale", c: C.s4 }] },
   { sec: "Indexing", id: "success", kind: "line", title: "Metadata success rate", ratio: { num: "ok", plus: "fail" }, fixedMax: 100,
     fmt: v => fmtDec(v) + " %", series: [{ key: "ok", name: "Success", c: C.s1 }] },
+  { sec: "Indexing", id: "byqueue", kind: "bars", title: "Metadata success by queue", fmt: v => fmtDec(v) + " %", extraHead: "Found / probed",
+    get: a => queueRows(a.counters || {}) },
+  { sec: "Indexing", id: "meta_t", kind: "bars", title: "Time until the metadata arrived (successful probes)", extraHead: "Share",
+    get: a => metaTimeRows(a.counters || {}) },
+  { sec: "Indexing", id: "whyfail", kind: "bars", title: "Why probes end without metadata", extraHead: "Share",
+    get: a => failRows(a.counters || {}) },
   { sec: "Indexing", id: "verified", kind: "line", title: "Torrents with verified health (tracker)", fmt: fmtNum, int: true, axis: "fit",
     series: [{ key: "verified", name: "Verified", c: C.s3 }] },
   { sec: "Indexing", id: "queue", kind: "line", title: "Queued infohashes", fmt: fmtNum, int: true, axis: "fit",
@@ -497,8 +521,33 @@ const DEFS = [
     get: a => [{ name: "Crawler connected", v: a.health_reached || 0 }, { name: "A tracker answered", v: a.health_verified }, { name: "No tracker answer", v: a.health_unverified }] },
   { sec: "Content", id: "ages", kind: "bars", title: "Age of indexed content", get: a => (a.age_buckets || []).map(x => ({ name: x.name, v: x.count })) },
   { sec: "Content", id: "top", kind: "top", title: "Most seeded torrents (seeders reached by connecting)", get: a => a.top_seeded || [] },
+  { sec: "System", id: "cpu", kind: "line", title: "CPU of the program (% of one core)", fmt: v => fmtDec(v) + " %",
+    series: [{ key: "cpu", name: "CPU", c: C.s1 }] },
+  { sec: "System", id: "loop", kind: "line", title: "Crawler loop work per iteration (ms)", fmt: v => fmtDec(v) + " ms",
+    series: [{ key: "loop_ms", name: "Loop", c: C.s3 }] },
   { sec: "System", id: "life", kind: "life", title: "All-time summary", get: a => a.life || {} },
 ];
+
+/* ---------- indexing breakdowns (cumulative counters) ---------- */
+const QUEUE_NAMES = { peer: "Announced + IP:port", prio: "Priority", getpeers: "Searched (get_peers)",
+                      other: "BEP 51 samples", prescraped: "Pre-scrape hits" };
+function queueRows(cn) {
+  return Object.keys(QUEUE_NAMES).map(k => {
+    const n = cn["probes_" + k] || 0, ok = cn["metadata_ok_" + k] || 0;
+    return n ? { name: QUEUE_NAMES[k], v: Math.min(ok / n * 100, 100), extra: `${fmtNum(ok)} / ${fmtNum(n)}` } : null;
+  }).filter(Boolean);
+}
+const META_T = [["lt10", "< 10 s"], ["lt20", "10–20 s"], ["lt30", "20–30 s"], ["lt45", "30–45 s"], ["lt60", "45–60 s"], ["lt90", "60–90 s"], ["ge90", "≥ 90 s"]];
+function shareRows(pairs) {
+  const tot = pairs.reduce((x, [, , v]) => x + v, 0);
+  return tot ? pairs.map(([, name, v]) => ({ name, v, extra: fmtDec(v / tot * 100) + " %" })) : [];
+}
+function metaTimeRows(cn) { return shareRows(META_T.map(([k, name]) => [k, name, cn["meta_t_" + k] || 0])); }
+function failRows(cn) {
+  return shareRows([["fail_nopeers", "No peer found", cn.fail_nopeers || 0],
+                    ["fail_noconnect", "No peer accepted", cn.fail_noconnect || 0],
+                    ["fail_nometa", "Connected, no metadata", cn.fail_nometa || 0]]);
+}
 
 function viewOf(def) { return def.rateOnly || def.ratio ? "rate" : (def.cumulative && prefs.view[def.id]) || "total"; }
 function axisOf(def) { return prefs.axis[def.id] || (viewOf(def) === "total" && def.axis) || "zero"; }
@@ -562,9 +611,9 @@ function makeCard(def) {
       if (card.segBtns) for (const [v, b] of card.segBtns) { b.classList.toggle("on", v === viewOf(def)); if (v === "rate") b.textContent = "Rate /" + UNIT_LABEL[unitOf(def)]; }
     } else if (def.kind === "bars") {
       const rows = def.get(st.analytics);
-      node = asTable ? barTable(rows) : hbars(rows);
+      node = asTable ? barTable(rows, def.extraHead, def.fmt) : hbars(rows, def.fmt);
     } else if (def.kind === "life") node = lifeTable(def.get(st.analytics), st.analytics, st);
-    else if (def.kind === "coverage") node = coverageBar(def.get(st.analytics), st.analytics);
+    else if (def.kind === "coverage") node = coverageBar(def.get(st.analytics), st.analytics, st.live || {});
     else if (def.kind === "matrix") node = scanMatrix(def.get(st.analytics));
     else node = topTable(def.get(st.analytics));
     if (card.tbBtn) card.tbBtn.textContent = asTable ? "Show chart" : "Show table";
@@ -704,15 +753,16 @@ function lineTable(mdl, def) {
 }
 
 /* ---------- bars and tables ---------- */
-function hbars(rows) {
+function hbars(rows, fmt) {
   if (!rows.length) return h("div", { class: "empty" }, "No data yet.");
-  const max = Math.max(...rows.map(r => r.v), 1);
-  return h("div", { class: "hbars" }, rows.map(r => h("div", { class: "hb", title: r.extra ? `${r.name}: ${fmtNum(r.v)} (${r.extra})` : `${r.name}: ${fmtNum(r.v)}` },
-    h("span", { class: "n" }, r.name), h("span", { class: "bar" }, h("i", { style: `width:${(r.v / max * 100).toFixed(1)}%` })), h("span", { class: "val" }, fmtNum(r.v)))));
+  const f = fmt || fmtNum, max = Math.max(...rows.map(r => r.v), fmt ? 0.001 : 1);
+  return h("div", { class: "hbars" }, rows.map(r => h("div", { class: "hb", title: r.extra ? `${r.name}: ${f(r.v)} (${r.extra})` : `${r.name}: ${f(r.v)}` },
+    h("span", { class: "n" }, r.name), h("span", { class: "bar" }, h("i", { style: `width:${(r.v / max * 100).toFixed(1)}%` })), h("span", { class: "val" }, f(r.v)))));
 }
-function barTable(rows) {
-  return h("table", { class: "data" }, h("thead", null, h("tr", null, h("th", null, "Name"), h("th", null, "Count"), rows.some(r => r.extra) ? h("th", null, "Size") : null)),
-    h("tbody", null, rows.map(r => h("tr", null, h("td", null, r.name), h("td", null, fmtNum(r.v)), rows.some(x => x.extra) ? h("td", null, r.extra || "") : null))));
+function barTable(rows, extraHead, fmt) {
+  const f = fmt || fmtNum, ex = rows.some(r => r.extra);
+  return h("table", { class: "data" }, h("thead", null, h("tr", null, h("th", null, "Name"), h("th", null, fmt ? "Value" : "Count"), ex ? h("th", null, extraHead || "Size") : null)),
+    h("tbody", null, rows.map(r => h("tr", null, h("td", null, r.name), h("td", null, f(r.v)), ex ? h("td", null, r.extra || "") : null))));
 }
 function topTable(rows) {
   if (!rows.length) return h("div", { class: "empty" }, "No seeder reached yet.");
@@ -745,11 +795,11 @@ function lifeTable(life, a, st) {
 }
 
 /* ---------- health scans: coverage bar and state x freshness matrix ---------- */
-const COV_PARTS = [["ok", "Up to date", "var(--good)", "scanned within the interval of its state (alive 6 h, weak/unconfirmed 12 h, dead 3 d…)"],
+const COV_PARTS = [["ok", "Up to date", "var(--good)", "scanned within the interval of its state (alive 6 h, weak 12 h, unconfirmed 12 h growing to 3 d while nobody answers, dead 3 d…)"],
                    ["soon", "Due within 1 h", "var(--s1)", "its next scan is due within the hour"],
                    ["overdue", "Overdue", "var(--s4)", "its next scan is past due: waiting for a free probe slot"],
                    ["never", "Never scanned", "var(--s2)", "only its metadata was fetched; seeders/peers never measured"]];
-function coverageBar(c, a) {
+function coverageBar(c, a, lv) {
   if (!c) return h("div", { class: "empty" }, "No data yet.");
   const cv = c.coverage, tot = Math.max(COV_PARTS.reduce((x, [k]) => x + (cv[k] || 0), 0), 1);
   const pct = k => (cv[k] || 0) / tot * 100;
@@ -758,8 +808,14 @@ function coverageBar(c, a) {
       COV_PARTS.map(([k, l, col, help]) => pct(k) > 0 ? h("i", { style: `width:${pct(k).toFixed(2)}%;background:${col}`, title: `${l}: ${fmtNum(cv[k])} torrents (${fmtDec(pct(k))} %) — ${help}` }) : null)),
     h("div", { class: "covleg" }, COV_PARTS.map(([k, l, col, help]) => h("span", { title: help },
       h("i", { style: `background:${col}` }), l, " ", h("b", null, fmtNum(cv[k] || 0)), h("span", { class: "muted" }, ` · ${fmtDec(pct(k))} %`)))),
-    h("p", { class: "note" }, `${fmtNum(c.last_24h)} torrents scanned in the last 24 h · ${fmtNum(c.done)} scans in total. ` +
-      "Each scan asks the trackers and connects to the swarm; only peers that accept the connection count as seeders/peers." +
+    c.demand_per_h ? h("p", { class: "note" },
+      `Needed ≈ ${fmtNum(c.demand_per_h)} scans/h to keep everything up to date · doing ≈ ${fmtNum(c.rate_per_h)}/h` +
+      (lv.refresh_target != null ? ` · ${fmtNum(lv.refresh_target)} of ${fmtNum(lv.max_probes_now)} probe slots re-scan now` +
+        ` (${fmtDec((lv.refresh_share_now || 0) * 100)} %: the share grows while scans are overdue)` : "") +
+      (c.light_scans ? ` · ${fmtNum(c.light_scans)} light tracker-only refreshes (batch scrape) of dead, quiet and unanswered torrents` : "")) : null,
+    h("p", { class: "note" }, `${fmtNum(c.last_24h)} torrents scanned in the last 24 h · ${fmtNum(c.done)} scans counted since 4.5. ` +
+      "A scan re-adds the torrent for ~20 s: it asks every tracker (scrape), looks the swarm up in the DHT and connects to the peers; " +
+      "only peers that accept the connection count as seeders/peers. Torrents nobody answers are spaced out (12 h → 3 d)." +
       (c.backfilled ? "" : " Filling the confirmed figures of the existing catalogue (first start after upgrading)…")));
 }
 function scanMatrix(c) {
