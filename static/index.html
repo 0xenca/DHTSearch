@@ -18,6 +18,13 @@
     <button role="tab" id="tab-admin" data-tab="admin" aria-selected="false" hidden>Admin</button>
   </nav>
   <div class="top-right">
+    <span class="autoref" title="Auto-refresh">
+      <select id="auto-refresh" aria-label="Auto-refresh">
+        <option value="0">Auto: off</option><option value="10">Auto: 10 s</option><option value="30">Auto: 30 s</option>
+        <option value="60">Auto: 1 min</option><option value="300">Auto: 5 min</option>
+      </select>
+      <button class="icon-btn" id="refresh-now" type="button" aria-label="Refresh now">↻</button>
+    </span>
     <span class="pill" id="pill-live" title="Crawler status"><i class="dot"></i><span id="pill-text">…</span></span>
     <button class="icon-btn" id="theme-btn" title="Toggle theme" aria-label="Toggle theme">◐</button>
   </div>
@@ -28,7 +35,7 @@
   <section id="view-search" class="view">
     <div class="hero" id="hero">
       <h1>Search the DHT</h1>
-      <p class="sub" id="hero-sub">Torrents discovered by the crawler, with magnet links, seeders, peers and files.</p>
+      <p class="sub" id="hero-sub">Torrents discovered by the crawler. Seeders and peers are those the crawler actually reached.</p>
     </div>
     <form class="searchbar" id="search-form" role="search" autocomplete="off">
       <div class="qwrap">
@@ -51,7 +58,7 @@
 
   <!-- ============ ANALYTICS ============ -->
   <section id="view-stats" class="view" hidden>
-    <h2 class="stats-title">Crawler analytics</h2>
+    <h2 class="stats-title">Crawler analytics <span class="meta small">· last 30 days at most</span></h2>
     <div class="stats-head">
       <div class="ctrls">
         <div class="range" role="group" aria-label="Time range">
@@ -61,17 +68,7 @@
           <button data-r="86400">24 h</button>
           <button data-r="604800">7 d</button>
           <button data-r="2592000">30 d</button>
-          <button data-r="7776000">90 d</button>
-          <button data-r="31536000">1 year</button>
         </div>
-        <label class="switch" title="When off, data stays frozen until you click &quot;Refresh now&quot;">
-          <input type="checkbox" id="auto-on"><span>Auto refresh</span>
-        </label>
-        <select id="auto-every" aria-label="Refresh interval">
-          <option value="5">every 5 s</option><option value="10">every 10 s</option>
-          <option value="30">every 30 s</option><option value="60">every 1 min</option>
-        </select>
-        <button type="button" class="btn-s" id="refresh-now">Refresh now</button>
         <span class="meta" id="updated"></span>
       </div>
     </div>

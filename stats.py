@@ -503,7 +503,11 @@ class Stats:
 
     def uptime_30d(self, now=None):
         now = now or time.time()
-        up, span, down = uptime_window(self.life["runs"], self.life["first_start"], self.life.get("runs_since"), now)
+        runs = self.life["runs"]
+        if self.session and runs and runs[-1][1] >= self._last_tick - 1:
+            # this process is running right now: its run reaches "now", not the last 10 s tick
+            runs = runs[:-1] + [[runs[-1][0], max(runs[-1][1], int(now))]]
+        up, span, down = uptime_window(runs, self.life["first_start"], self.life.get("runs_since"), now)
         return {"uptime_30d": int(up), "window_30d": int(span),
                 "availability_30d": round(up / span * 100, 3) if span else 100.0,
                 "downtime_30d": int(max(span - up, 0)), "downtimes_30d": down[:20], "outages_30d": len(down)}

@@ -42,9 +42,26 @@ refreshing seeders/peers of what is already indexed), `--mem-budget MB` (see Mem
 `--host 0.0.0.0` (local only by default), `--data-dir PATH`.
 `python app.py --help` lists them all.
 
-The running version is shown in the web header, in the analytics tab and at `/api/version` (with the changelog, see `version.py`).
+The running version number is shown in the web header, in the analytics tab and at `/api/version` (`{"version": "4.5.0"}`, nothing
+else). The version history is in `CHANGELOG.md` (it travels with the code but is not published by the web).
 
 ## Upgrading
+
+**The installer does everything:** `sudo ./install.sh` (or `--yes`) on an existing installation shows `Updating X -> Y`, offers a
+backup of `data/`, stops the service, copies the code, reinstalls/upgrades the Python dependencies, runs the libtorrent self-test and then
+**converts the data offline** with `tools.py upgrade` (as the service user) before starting it again. If the conversion fails it stops,
+prints the log and leaves the service stopped (the backup path is shown).
+
+`tools.py upgrade` can also be run by hand, with the service stopped (idempotent; a second run changes nothing):
+```bash
+systemctl stop torrent-search
+sudo -u torrentsearch /opt/torrentcrawler/.venv/bin/python /opt/torrentcrawler/tools.py upgrade --data /opt/torrentcrawler/data
+systemctl start torrent-search
+```
+What it does: converts ≤ 3.x data to the current format; **4.5**: fills the new "seeders/peers reached" columns of every torrent from the
+last per-source breakdown stored in `health.bin` (marked in the `state.bin` header, `conf_backfill`), rebuilds the 30-day uptime record
+from the 5-min history and removes `history_h1.jsonl` (the 1-hour tier of up to 2 years is retired: analytics cover 30 days at most).
+Without it (manual update) the service does the same in the background on its first start.
 
 **4.0 changes the data format.** `pip install -r requirements.txt` (adds numpy), stop the service, back up `data/`, start
 it: the first start converts `torrents.jsonl` once (it is kept as `torrents.jsonl.v3`) and builds the search index in the
@@ -110,7 +127,7 @@ Other directories: `--src DIR --dst DIR`.
 | `index/` | Search index (names, file names, extensions): immutable segments written sequentially, merged in the background. Safe to delete: it is rebuilt |
 | `hashes.json` + `hashes.jsonl` | Discovered infohashes: snapshot on shutdown + change log |
 | `hidden.json` | Torrents hidden by the admin rules (saved with the checkpoint so a restart does not rescan every file list) |
-| `stats.json`, `history_raw.jsonl`, `history_m5.jsonl`, `history_h1.jsonl` | Counters and history at 3 resolutions |
+| `stats.json`, `history_raw.jsonl`, `history_m5.jsonl` | Counters, running ranges of the last 30 days (`life.runs`) and history at 2 resolutions (10 s · 24 h, 5 min · 30 days). `history_h1.jsonl` (≤ 4.4) is deleted |
 | `nodes.json`, `blocklist.txt`, `hidden_rules.json`, `peers.jsonl` | As before (`peers.jsonl` holds IPs: personal data) |
 | `admin_secret.key` | Session signing key — never share or commit it |
 
@@ -137,10 +154,19 @@ Syntax (also under the "Search syntax" button on the site):
 | `seeders>=10` · `peers>5` · `files>100` · `files:10..50` | |
 | `age<7d` · `age>30d` · `indexed:24h` | indexed less / more than … ago (`h d w mo y`) |
 | `in:name` · `in:files` · `name:x` · `file:x` | where to search |
-| `health:verified` · `alive:yes` · `health:dead` | verified health / with seeders / verified without seeders |
+| `health:verified` · `alive:yes` · `health:dead` · `health:claimed` | a tracker answered / seeder reached / confirmed dead / only trackers claim peers |
+| `checked:24h` · `checked:week` · `checked:old` · `checked:never` · `checked:overdue` | last periodic health scan (< 24 h, < 7 d, older, never) or overdue |
 | `hash:6f3a9c` | by infohash (≥ 6 characters) |
 
-Ranking weighs name > files, rarity of each word (IDF), density, exact phrase and, slightly, **verified** seeders.
+Ranking weighs name > files, rarity of each word (IDF), density, exact phrase and, slightly, the seeders **reached by connecting**.
+
+Results are a dense table (name, size, files, Seeders ✓, Peers ✓, last scan, indexed, magnet/copy); clicking a row opens its detail
+(figures reached vs. what trackers claim, sources, matching files). Sortable columns include "Last scan". A ⚠ next to 0 seeders means trackers
+claim seeders nobody could reach.
+
+**Auto-refresh** is **off by default**. One selector in the header (Off · 10 s · 30 s · 1 min · 5 min, remembered in the browser) and a
+↻ button refresh whatever is open: the search results (without moving the scroll or closing expanded rows, and never while typing), the
+analytics, a torrent page (only its health cards) and the admin panel. Hidden browser tabs do not refresh.
 
 ## AI moderation (Admin → AI moderation)
 
@@ -196,7 +222,8 @@ Limits worth knowing:
 
 ## Torrent page (`/torrent/<infohash>`)
 
-A standalone, shareable page: current health **and its evolution** over time, technical details (infohash, pieces, creator, comment,
+A standalone, shareable page: current health (seeders/peers **reached**, what trackers claim, last and next scan or "overdue")
+**and its evolution over the last 30 days** (solid: seeders reached; dashed: trackers), technical details (infohash, pieces, creator, comment,
 trackers, how it was discovered), composition by file type, a **browsable folder tree** (text and extension filter, sorting, list mode,
 expand/collapse) and similar torrents. "Back" keeps the search and its filters.
 
@@ -304,8 +331,10 @@ reachable or not (NAT without a forwarded port, uTP/encryption only), stale or e
 | direct connection | seeders and leechers that **accepted the crawler's connection** and sent their bitfield | **yes** |
 | DHT | addresses returned by `get_peers` | no |
 
-It is shown in the result list ("Sources" line), on each torrent page ("Who reports what", with "Confirmed seeders" and when one was last
-connected) and in the admin panel ("Trackers: do they really answer?", response rate and last error of each tracker).
+**Since 4.5 the seeders and peers shown, sorted and filtered everywhere are the ones reached by connecting** (`seeders`/`peers` in the
+API; what trackers claim is `claimed_seeders`/`claimed_peers`; `conf_at` = when they were measured). A probe that reached nobody at all
+(network problem, no free slot) does not erase figures confirmed less than 24 h before.
+It is shown in the result detail ("Sources" line), on each torrent page ("Who reports what") and in the admin panel ("Trackers: do they really answer?", response rate and last error of each tracker).
 
 **Independent verification** (uses neither libtorrent nor the crawler): scrape and announce to each tracker, DHT lookup and a BitTorrent
 handshake with each address to see whether it has the complete torrent.
@@ -334,15 +363,21 @@ taken. The source and the number of trackers that answered are stored. From that
 
 | State | Criterion | Rechecked |
 |---|---|---|
-| **Alive** | there are seeders (seen by a tracker or by connecting) | every 6 h |
-| **Weak** | no seeders but some peers | every 12 h |
+| **Alive** | at least one seeder **reached by connecting** | every 6 h |
+| **Weak** | no seeder reached, but some leecher reached | every 12 h |
+| **Unconfirmed** (`claimed`) | trackers claim seeders/peers, but the crawler could reach none (inflated, stale, NAT…) | every 12 h |
 | **Quiet** | 0 seeders and 0 peers according to trackers, **unconfirmed** | every 6 h |
-| **Dead (confirmed)** | 0/0 in ≥ 3 measurements verified by ≥ 2 trackers each, spread ≥ 12 h apart | every 3 days (in case it revives) |
+| **Dead (confirmed)** | 0/0 in ≥ 3 measurements verified by ≥ 2 trackers each, spread ≥ 12 h apart, and no seeder reached meanwhile | every 3 days (in case it revives) |
 | **Unknown** | never measured, or no tracker answered | 30 min, with exponential backoff up to 3 days |
 
 *A tracker that does not know the torrent answers "0" even if the swarm is alive on the DHT*, which is why "dead" requires repeated
-confirmation. More trackers = a more reliable verdict. Filter: `health:alive|weak|quiet|dead|unknown|verified`. Each torrent keeps its last
-40 measurements (chart on its page).
+confirmation. More trackers = a more reliable verdict. Filter: `health:alive|weak|claimed|quiet|dead|unknown|verified`. Each torrent keeps its last
+40 measurements (the API and its page show those of the last 30 days).
+
+**Which torrents were scanned?** Every result shows its last scan ("6 h", "never", or "overdue" when its next scan is past due), with the
+next one in the tooltip; `checked:` filters by it. Analytics → *Health scans* shows the coverage of the whole catalogue (up to date / due
+within 1 h / overdue / never scanned), a matrix *state × time since the last scan* (a state whose row fills the right-hand columns is not
+being re-scanned), scans done per hour and the overdue queue over time.
 
 ### Creation date, comment and original trackers
 **These cannot be obtained over the DHT**: BEP 9 only transfers the `info` dictionary; `creation date`, `comment`, `created by` and
@@ -358,8 +393,8 @@ print(n,'torrents;',c,'with a creation date')"
 
 ## Measurement accuracy
 
-- **Verified seeders/peers** (`✓` = at least one tracker answered; `≥ n` = only peers seen when connecting (lower bound); `?` = not measured).
-  A worse measurement without a scrape **does not overwrite** a recent verified one. Only verified measurements count as "no seeders".
+- **Seeders ✓ / Peers ✓** = reached by connecting (`?` = never measured). Tracker figures are kept apart ("Trackers claim") and never
+  counted as seeders. A worse tracker measurement without a scrape **does not overwrite** a recent verified one.
 - **Per-torrent health history** (last 40 measurements).
 - **Guaranteed refresh**: with the pending queue always full, already indexed torrents were never refreshed; they now have a reserved share (`--refresh-share`).
 - **Deferred retries** (5 min) that actually run; previously, with the queue full, the retry was dropped immediately.
@@ -367,10 +402,14 @@ print(n,'torrents;',c,'with a creation date')"
 
 ## Persistent analytics
 
-They survive restarts and deployments: cumulative counters, **total uptime and number of sessions**, **cumulative traffic** (↓/↑),
-**unique nodes and peers** seen (HyperLogLog ±1 %) and a history with ranges from 15 min to **1 year**. Total/rate (per hour, per day on
-long ranges), Y axis "from 0 / fitted", infohash flow, metadata success, BEP 51, catalogue health, seeder distribution, age, top torrents
-and an "All-time summary". Configurable auto refresh (5 s–1 min), updated in place without scroll jumps.
+They survive restarts and deployments: cumulative counters, number of sessions, **cumulative traffic** (↓/↑), **unique nodes and peers**
+seen (HyperLogLog ±1 %) and a history with ranges from 15 min to **30 days** (10 s points for 24 h, 5-min points for 30 days).
+Total/rate (per hour, per day on long ranges), Y axis "from 0 / fitted", health scans, infohash flow, metadata success, BEP 51, catalogue
+health, seeder distribution, age, top torrents and a summary. Updated in place without scroll jumps, with the header's auto-refresh.
+
+**Availability is measured over the last 30 days**, not since the first start: the service records the time ranges it was running
+(`life.runs` in `stats.json`, a gap > 2 min is a stop) and shows "Availability (30 d)", the time up and the list of stops of the last 30
+days, so a long planned shutdown stops counting after 30 days. A new installation counts from its first start.
 
 ## Pending queue
 
@@ -405,6 +444,7 @@ python tests/test_verify.py            # verify.py verdicts
 python tests/test_migrate_es.py        # importing Spanish-format data, undo, --to-legacy
 python tests/test_memory.py            # cold data on disk, history split, compaction with concurrent writes, file index, packed peers
 python tests/test_lowmem.py            # mapped columns, checkpoint adoption, 4.3 checkpoints, memory guard, packed history
+python tests/test_tools_upgrade.py     # tools.py upgrade on 4.4 data: confirmed figures, 30-day uptime, idempotent
 N=20000 python tests/test_migration_perf.py   # migration from the old format and performance
 ```
 

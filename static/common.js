@@ -48,8 +48,10 @@ function fmtDur(s) {
   const d = Math.floor(s / 86400), hh = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60);
   return d ? `${d} d ${hh} h` : hh ? `${hh} h ${m} min` : `${m} min`;
 }
-function fmtRel(t) {                       // "5 min ago"
+function fmtRel(t) {                       // "5 min ago" (or "in 3 h" for a future time)
   if (!t) return "—";
+  const d = t - Date.now() / 1000;
+  if (d >= 90) return "in " + fmtAgo(Date.now() / 1000 - d);
   const s = Math.max(0, Date.now() / 1000 - t);
   if (s < 90) return "just now";
   if (s < 3600) return `${Math.round(s / 60)} min ago`;
@@ -95,11 +97,13 @@ function copyText(text, btn) {
 function hlNodes(segs) { return (segs || []).map(([t, on]) => on ? h("mark", null, t) : t); }
 const SRC_LONG = { announce: "announce_peer (a node announced it to us)", get_peers: "get_peers (a node looked for it)", bep51: "BEP 51 sampling" };
 
-// Health states (see records.health_state on the server)
-const STATE_LABEL = { alive: "Alive", weak: "Weak (peers only)", quiet: "No activity", dead: "Dead (confirmed)", unknown: "Not measured" };
+// Health states (see records.health_state on the server). Only what the crawler REACHED by connecting counts as real.
+const STATE_ORDER = ["alive", "weak", "claimed", "quiet", "dead", "unknown"];
+const STATE_LABEL = { alive: "Alive", weak: "Weak (leechers only)", claimed: "Unconfirmed", quiet: "No activity", dead: "Dead (confirmed)", unknown: "Not measured" };
 const STATE_HELP = {
-  alive: "There are seeders: a tracker or our own connections have seen them.",
-  weak: "No seeders, but peers are visible.",
+  alive: "The crawler connected to at least one seeder (complete torrent) in the latest scan.",
+  weak: "No seeder reached, but the crawler connected to leechers.",
+  claimed: "Trackers report seeders/peers, but the crawler could not reach any of them: stale, unreachable (NAT, uTP/encryption only) or inflated figures.",
   quiet: "Trackers report 0 seeders and 0 peers, but it is not confirmed yet: a tracker that does not know the torrent also answers 0.",
   dead: "0 seeders and 0 peers in 3 or more measurements verified by 2 or more trackers, spread over at least 12 h.",
   unknown: "Not measured yet, or no tracker has answered.",
@@ -158,6 +162,59 @@ function sourcesLine(hd) {
   return h("div", { class: "srcline", title: "Measured " + fmtRel(hd.at) }, h("span", { class: "muted" }, "Sources:"), parts);
 }
 
+/* ---------- seeders/peers: CONFIRMED by connecting; what trackers claim is secondary ---------- */
+function claimTitle(r) {
+  return `Reached by connecting: ${fmtNum(r.seeders)} seeders · ${fmtNum(r.peers)} leechers` +
+    (r.conf_at ? ` (${fmtRel(r.conf_at)})` : " (never connected)") +
+    (r.claimed_seeders != null ? ` · trackers claim ${fmtNum(r.claimed_seeders)} seeders` + (r.claimed_peers != null ? ` / ${fmtNum(r.claimed_peers)} leechers` : "") : "");
+}
+function seedsBrief(r) {
+  return h("span", { class: "seeds " + (r.seeders ? "ver" : "est"), title: claimTitle(r) }, "Seeders ✓ ", h("b", null, fmtNum(r.seeders)),
+    r.claimed_seeders > r.seeders ? h("span", { class: "muted" }, ` (trackers: ${fmtNum(r.claimed_seeders)})`) : null);
+}
+// "2 h", "3 d", "now": compact relative time for table cells
+function fmtAgo(t) {
+  if (!t) return "—";
+  const s = Math.max(0, Date.now() / 1000 - t);
+  return s < 90 ? "now" : s < 3600 ? Math.round(s / 60) + " min" : s < 86400 ? Math.round(s / 3600) + " h" : s < 86400 * 400 ? Math.round(s / 86400) + " d" : fmtDate(t);
+}
+function scanText(r) {                          // last periodic health scan + next one
+  const now = Date.now() / 1000;
+  if (!r.checked_at) return { text: "never", cls: "never", title: "Never scanned: only its metadata was fetched. It is in the scan queue." };
+  const over = r.next_check_at && r.next_check_at <= now;
+  return { text: fmtAgo(r.checked_at), cls: over ? "over" : "", title: `Last health scan ${fmtDateTime(r.checked_at)} (${fmtRel(r.checked_at)})` +
+    (r.next_check_at ? (over ? ` · OVERDUE since ${fmtRel(r.next_check_at)}: waiting for a free slot` : ` · next around ${fmtDateTime(r.next_check_at)}`) : "") };
+}
+
+/* ---------- auto-refresh: ONE selector in the header, off by default, remembered in this browser ---------- */
+const autoRefresh = (() => {
+  const sel = $("#auto-refresh"), btn = $("#refresh-now");
+  let timer = null, handler = null, busy = false, last = 0;
+  const every = () => { const v = +(store.get("autoRefresh") || 0); return [0, 10, 30, 60, 300].includes(v) ? v : 0; };
+  function stamp() {
+    if (btn) btn.title = "Refresh now" + (last ? ` · updated ${new Date(last).toLocaleTimeString(LOCALE)}` : "");
+    if (sel) sel.title = every() ? `Auto-refresh every ${sel.selectedOptions[0].text}` : "Auto-refresh is off: data only changes when you click ↻";
+  }
+  async function run(manual) {
+    if (!handler || busy) return;
+    busy = true; if (btn) btn.classList.add("busy");
+    try { await handler({ manual: !!manual }); last = Date.now(); } catch {}
+    finally { busy = false; if (btn) btn.classList.remove("busy"); stamp(); }
+  }
+  function arm() {
+    clearInterval(timer); timer = null;
+    const s = every();
+    if (sel) sel.value = String(s);
+    document.documentElement.classList.toggle("auto-on", s > 0);
+    if (s > 0 && handler) timer = setInterval(() => { if (!document.hidden) run(false); }, s * 1000);
+    stamp();
+  }
+  if (sel) sel.onchange = () => { store.set("autoRefresh", sel.value); arm(); if (every()) run(false); };
+  if (btn) btn.onclick = () => run(true);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && every() && last && Date.now() - last > every() * 1000) run(false); });
+  return { set(fn) { handler = fn; arm(); }, run, every, touch() { last = Date.now(); stamp(); } };
+})();
+
 /* ---------- running version (header) ---------- */
 let APP_VERSION = null;
 (async function showVersion() {
@@ -165,6 +222,6 @@ let APP_VERSION = null;
   try {
     APP_VERSION = await api("/api/version");
     el.textContent = "v" + APP_VERSION.version;
-    el.title = `Version ${APP_VERSION.version} · ${fmtDate(Date.parse(APP_VERSION.date) / 1000)}\n${APP_VERSION.changelog[0].summary}`;
+    el.title = "Running version";
   } catch {}
 })();

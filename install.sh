@@ -103,7 +103,15 @@ echo "${B}DHT Search installer${N}  (source: $SRC)"
 [ -f "$SRC/app.py" ] && [ -f "$SRC/requirements.txt" ] || die "run install.sh from the project directory (app.py not found in $SRC)."
 VERSION=$(sed -nE 's/^__version__ = "([^"]+)".*/\1/p' "$SRC/version.py")
 UPDATE=0; [ -f $UNIT ] && UPDATE=1
-[ $UPDATE -eq 1 ] && echo "An existing installation was found: its current settings are the defaults." || true
+OLD_VERSION=""
+if [ $UPDATE -eq 1 ]; then
+  OLD_DIR=$(grep -E '^WorkingDirectory=' $UNIT 2>/dev/null | cut -d= -f2- || true)
+  OLD_VERSION=$(sed -nE 's/^__version__ = "([^"]+)".*/\1/p' "${OLD_DIR:-/nonexistent}/version.py" 2>/dev/null || true)
+  echo "An existing installation was found: its current settings are the defaults."
+  echo "Updating ${B}${OLD_VERSION:-unknown version}${N} -> ${B}$VERSION${N} (code, dependencies and data conversion)."
+else
+  echo "New installation of version $VERSION."
+fi
 echo
 
 # ------------------------------------------------------------------ settings
@@ -278,6 +286,7 @@ fi
 mkdir -p "$DIR" "$DATA"
 if [ "$(realpath "$SRC")" != "$(realpath "$DIR")" ]; then
   KEEP=(); case "$DATA/" in "$DIR"/*) KEEP=(--exclude "/${DATA#"$DIR"/}/");; esac    # never touch a data dir inside DIR
+  # CHANGELOG.md travels with the code (version history for the operator; the web only shows the version number)
   rsync -a --delete "${KEEP[@]}" \
     --exclude 'data/' --exclude 'data-demo/' --exclude 'data.bak*' --exclude '.venv/' --exclude 'venv/' \
     --exclude '__pycache__/' --exclude '*.pyc' --exclude '.git/' \
@@ -300,7 +309,9 @@ if [ ! -x "$VENV/bin/python" ]; then
   python3 -m venv --system-site-packages "$VENV"      # system-site-packages: sees python3-libtorrent from apt
 fi
 "$VENV/bin/pip" install -q --upgrade pip >/dev/null
-"$VENV/bin/pip" install -q -r <(grep -viE '^\s*libtorrent' "$DIR/requirements.txt")
+# always (also when updating): new versions may need new or newer packages
+"$VENV/bin/pip" install -q --upgrade -r <(grep -viE '^\s*libtorrent' "$DIR/requirements.txt")
+"$VENV/bin/python" -c 'import flask, numpy' 2>/dev/null || die "the Python dependencies did not install (flask/numpy cannot be imported from $VENV)"
 LT_OK=$("$VENV/bin/python" - <<'EOF' 2>/dev/null || echo none
 try:
     import libtorrent as lt
@@ -318,6 +329,26 @@ fi
   && ok "libtorrent self-test passed ($(grep -oE 'libtorrent [0-9.]+' /tmp/ts-selftest.log | head -1))" \
   || { cat /tmp/ts-selftest.log; die "libtorrent self-test failed (see above). The web alone can be tried with: $VENV/bin/python $DIR/app.py --demo"; }
 ok "dependencies installed in $VENV"
+
+# ------------------------------------------------------------------ data conversion (service stopped)
+# Brings the existing data up to this version, offline and idempotent: older formats are converted, new columns are
+# filled (4.5: seeders/peers actually reached, from the stored per-source breakdowns), the 30-day uptime record is
+# rebuilt and retired files are removed. A new installation has nothing to convert.
+say "Data conversion"
+if systemctl is-active -q $SERVICE; then systemctl stop $SERVICE; fi
+RUNAS=(runuser -u "$SUSER" --); command -v runuser >/dev/null || RUNAS=(su -s /bin/sh "$SUSER" -c '"$0" "$@"')
+if "${RUNAS[@]}" "$VENV/bin/python" "$DIR/tools.py" upgrade --data "$DATA" --force >/tmp/ts-upgrade.log 2>&1; then
+  RES=$(sed -nE 's/^ *"result": "([^"]*)".*/\1/p' /tmp/ts-upgrade.log | tail -1)
+  TOR=$(sed -nE 's/^ *"torrents": ([0-9]+).*/\1/p' /tmp/ts-upgrade.log | tail -1)
+  FIL=$(sed -nE 's/^ *"confirmed_filled": ([0-9]+).*/\1/p' /tmp/ts-upgrade.log | tail -1)
+  AV=$(sed -nE 's/^ *"availability_30d": ([0-9.]+).*/\1/p' /tmp/ts-upgrade.log | tail -1)
+  if [ "$RES" = ok ]; then ok "data converted: ${TOR:-0} torrents, ${FIL:-0} with confirmed figures filled, availability (30 d) ${AV:-?} %"
+  else ok "${RES:-done}"; fi
+else
+  tail -n 40 /tmp/ts-upgrade.log
+  [ "${BK:-}" ] && warn "your data before this update is in $BK"
+  die "the data conversion failed (log above, full log in /tmp/ts-upgrade.log). The service was left stopped."
+fi
 
 # ------------------------------------------------------------------ admin password + systemd unit
 say "Service"

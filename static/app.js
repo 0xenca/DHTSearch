@@ -21,37 +21,39 @@ addEventListener("hashchange", () => setTab(location.hash.slice(1)));
    SEARCH
    ===================================================================== */
 const DEFAULT_S = { q: "", page: 1, sort: "relevance", order: "", per_page: 20, cat: "", ext: "", min_size: 0, max_size: 0,
-                    min_seeds: 0, min_files: 0, max_files: 0, age: "", scope: "", health: "" };
+                    min_seeds: 0, min_files: 0, max_files: 0, age: "", scope: "", health: "", checked: "" };
 const S = { ...DEFAULT_S };
-const SORTS = [["relevance", "Relevance"], ["seeders", "Seeders"], ["peers", "Peers"], ["size", "Size"], ["files", "No. of files"],
-               ["date", "Newest (indexed)"], ["name", "Name (A-Z)"]];
+const SORTS = [["relevance", "Relevance"], ["seeders", "Seeders ✓"], ["peers", "Peers ✓"], ["size", "Size"], ["files", "No. of files"],
+               ["date", "Newest (indexed)"], ["checked", "Last health scan"], ["name", "Name (A-Z)"]];
 const MB = 2 ** 20, GB = 2 ** 30;
 const SIZE_FACETS = { "< 1 MB": [0, MB - 1], "1–100 MB": [MB, 100 * MB - 1], "100 MB–1 GB": [100 * MB, GB - 1],
                       "1–10 GB": [GB, 10 * GB - 1], "10–50 GB": [10 * GB, 50 * GB - 1], "> 50 GB": [50 * GB, 0] };
 const AGES = [["", "Any date"], ["24h", "Last 24 h"], ["7d", "Last 7 days"], ["30d", "Last 30 days"], ["90d", "Last 90 days"]];
-const HEALTHS = [["", "Any"], ["alive", "Alive (has seeders)"], ["weak", "Weak (peers only)"], ["quiet", "No activity (unconfirmed)"],
-                 ["dead", "Dead (confirmed)"], ["unknown", "Not measured"], ["verified", "Verified with a tracker"]];
+const HEALTHS = [["", "Any"], ["alive", "Alive (seeder reached)"], ["weak", "Weak (leechers reached)"], ["claimed", "Unconfirmed (only trackers claim it)"],
+                 ["quiet", "No activity (unconfirmed)"], ["dead", "Dead (confirmed)"], ["unknown", "Not measured"], ["verified", "A tracker answered"]];
+const CHECKS = [["", "Any"], ["24h", "Last 24 h"], ["week", "1–7 days ago"], ["old", "More than 7 days ago"], ["never", "Never"], ["overdue", "Overdue"]];
 const SCOPES = [["", "Name and files"], ["name", "Name only"], ["files", "Files only"]];
 const HELP = [
   ["ubuntu desktop", "all words"], ['"the matrix"', "exact phrase"], ["debian OR ubuntu", "alternatives"], ["linux -server", "exclude a word"],
   ["ext:mkv,mp4", "with files of those extensions (-ext:srt excludes)"], ["cat:video", "category: video, audio, images, docs, software, archives, data"],
-  ["size>1gb", "size (size<700mb · size:1gb..4gb)"], ["seeders>=10", "seeders (peers>5 too)"], ["files>100", "number of files (files:10..50)"],
+  ["size>1gb", "size (size<700mb · size:1gb..4gb)"], ["seeders>=10", "seeders reached by connecting (peers>5 too)"], ["files>100", "number of files (files:10..50)"],
   ["age<7d", "indexed less than … ago (h, d, w, mo, y) · age>30d = older"], ["in:name", "search the name only (in:files: files only)"],
-  ["name:matrix file:sunset", "a word only in the name / only in the files"], ["health:alive", "state: alive · weak · quiet · dead (confirmed) · unknown · verified"], ["hash:6f3a9c", "by infohash (≥ 6 characters)"],
+  ["name:matrix file:sunset", "a word only in the name / only in the files"], ["health:alive", "state: alive · weak · claimed · quiet · dead · unknown · verified"], ["checked:overdue", "health scan: 24h · week · old · never · overdue"],
+  ["hash:6f3a9c", "by infohash (≥ 6 characters)"],
 ];
 let searchSeq = 0, lastFacets = null, lastSearch = null;
 
 function isHome() { return !S.q.trim() && !hasFilters(); }
 // category names used in links before 2.9 (Spanish) -> current names
 const LEGACY_CAT = { "Vídeo": "Video", "Imágenes": "Images", "Documentos": "Documents", "Comprimidos": "Archives", "Datos": "Data", "Otros": "Other" };
-function hasFilters() { return !!(S.cat || S.ext || S.min_size || S.max_size || S.min_seeds || S.min_files || S.max_files || S.age || S.scope || S.health); }
+function hasFilters() { return !!(S.cat || S.ext || S.min_size || S.max_size || S.min_seeds || S.min_files || S.max_files || S.age || S.scope || S.health || S.checked); }
 
 function toParams(forApi) {
   const p = new URLSearchParams();
   const put = (k, v) => { if (v !== "" && v != null && v !== 0 && v !== false) p.set(k, v); };
   put("q", S.q.trim()); put("cat", S.cat); put("ext", S.ext); put("min_size", S.min_size); put("max_size", S.max_size);
   put("min_seeds", S.min_seeds); put("min_files", S.min_files); put("max_files", S.max_files); put("age", S.age);
-  put("scope", S.scope); put("health", S.health);
+  put("scope", S.scope); put("health", S.health); put("checked", S.checked);
   if (S.sort !== "relevance") p.set("sort", S.sort);
   put("order", S.order);
   if (forApi) { p.set("per_page", S.per_page); p.set("page", S.page); if (S.page > 1) p.set("facets", "0"); }
@@ -61,7 +63,7 @@ function toParams(forApi) {
 function fromParams(p) {
   Object.assign(S, DEFAULT_S);
   S.q = p.get("q") || ""; S.cat = LEGACY_CAT[p.get("cat")] || p.get("cat") || ""; S.ext = p.get("ext") || ""; S.age = p.get("age") || "";
-  S.scope = p.get("scope") || ""; S.health = p.get("health") || ""; S.sort = p.get("sort") || "relevance"; S.order = p.get("order") || "";
+  S.scope = p.get("scope") || ""; S.health = p.get("health") || ""; S.checked = p.get("checked") || ""; S.sort = p.get("sort") || "relevance"; S.order = p.get("order") || "";
   for (const k of ["min_size", "max_size", "min_seeds", "min_files", "max_files"]) S[k] = Math.max(0, +p.get(k) || 0);
   S.page = Math.max(1, +p.get("page") || 1); S.per_page = [10, 20, 30, 50].includes(+p.get("per_page")) ? +p.get("per_page") : DEFAULT_S.per_page;
 }
@@ -107,10 +109,11 @@ function buildAdvanced() {
   $("#adv").replaceChildren(
     field("Category", cats), field("Extension", ext), field("Search in", select("f-scope", SCOPES, () => { S.scope = F["f-scope"].value; newSearch(); })),
     field("Min size", size("min")), field("Max size", size("max")),
-    field("Min seeders", numInput("f-seeds", "0", () => { S.min_seeds = +F["f-seeds"].value || 0; newSearch(); })),
+    field("Min seeders ✓", numInput("f-seeds", "0", () => { S.min_seeds = +F["f-seeds"].value || 0; newSearch(); })),
     field("No. of files", files),
     field("Indexed", select("f-age", AGES, () => { S.age = F["f-age"].value; newSearch(); })),
     field("Health", select("f-health", HEALTHS, () => { S.health = F["f-health"].value; newSearch(); })),
+    field("Last health scan", select("f-checked", CHECKS, () => { S.checked = F["f-checked"].value; newSearch(); })),
     field("Sort by", h("span", { class: "pair" }, select("f-sort", SORTS, () => { S.sort = F["f-sort"].value; S.order = ""; newSearch(); }), order)),
     field("Per page", select("f-pp", [[10, "10"], [20, "20"], [30, "30"], [50, "50"]], () => { S.per_page = +F["f-pp"].value; newSearch(); })),
     h("div", { class: "fld actions-end" }, reset));
@@ -124,7 +127,7 @@ function orderIsAsc() { return S.order ? S.order === "asc" : S.sort === "name"; 
 function syncForm() {
   $("#q").value = S.q;
   const set = (id, v) => { if (F[id] && document.activeElement !== F[id]) F[id].value = v; };
-  set("f-cat", S.cat); set("f-ext", S.ext.replace(/,/g, ", ")); set("f-scope", S.scope); set("f-age", S.age); set("f-health", S.health);
+  set("f-cat", S.cat); set("f-ext", S.ext.replace(/,/g, ", ")); set("f-scope", S.scope); set("f-age", S.age); set("f-health", S.health); set("f-checked", S.checked);
   set("f-sort", S.sort); set("f-pp", S.per_page); set("f-seeds", S.min_seeds || ""); set("f-minfiles", S.min_files || ""); set("f-maxfiles", S.max_files || "");
   for (const w of ["min", "max"]) {
     const v = S[w + "_size"], u = v >= 2 ** 40 ? 2 ** 40 : v >= GB ? GB : v >= MB ? MB : GB;
@@ -149,16 +152,17 @@ function activeChips() {
   if (S.age) add("Indexed: " + (AGES.find(a => a[0] === S.age) || [, S.age])[1], () => S.age = "");
   if (S.scope) add("Only " + (S.scope === "name" ? "name" : "files"), () => S.scope = "");
   if (S.health) add("Health: " + (HEALTHS.find(a => a[0] === S.health) || [, S.health])[1], () => S.health = "");
+  if (S.checked) add("Health scan: " + (CHECKS.find(a => a[0] === S.checked) || [, S.checked])[1], () => S.checked = "");
   return c;
 }
 
 /* ---------- search ---------- */
-async function doSearch() {
+async function doSearch(opts = {}) {
   const seq = ++searchSeq;
   document.body.classList.toggle("searching", !isHome());
   let data;
   try { data = await api("/api/search?" + toParams(true)); }
-  catch (e) { $("#results").replaceChildren(h("div", { class: "empty" }, "Could not reach the server.")); return; }
+  catch (e) { if (!opts.silent) $("#results").replaceChildren(h("div", { class: "empty" }, "Could not reach the server.")); return; }
   if (seq !== searchSeq) return;                  // a newer search arrived
   lastSearch = data;
   if (data.facets) lastFacets = data.facets;
@@ -173,8 +177,10 @@ async function doSearch() {
     $("#pager").replaceChildren();
     return;
   }
-  for (const r of data.results) box.append(resultCard(r));
+  const y = scrollY;
+  box.append(resultsTable(data.results));
   renderPager(data);
+  if (opts.silent && Math.abs(scrollY - y) > 1) scrollTo(0, y);     // an auto-refresh never moves the page
 }
 
 function renderSummary(d) {
@@ -201,51 +207,76 @@ function facetGroup(title, items, active, onclick, label) {
   const shown = items.filter(i => i.count > 0 || active(i.name));
   if (!shown.length) return null;
   return h("div", { class: "fgroup" }, h("span", { class: "flabel" }, title),
-    shown.map(i => h("button", { type: "button", class: "chip f" + (active(i.name) ? " on" : ""), title: STATE_HELP[i.name] || null, onclick: () => onclick(i.name) }, label ? label(i.name) : i.name, " ", h("i", null, fmtNum(i.count)))));
+    shown.map(i => h("button", { type: "button", class: "chip f" + (active(i.name) ? " on" : ""), title: title === "Health" ? STATE_HELP[i.name] || null : null, onclick: () => onclick(i.name) }, label ? label(i.name) : i.name, " ", h("i", null, fmtNum(i.count)))));
 }
 function renderFacets() {
   const f = lastFacets, box = $("#facets");
   if (!f || (lastSearch && !lastSearch.total && !hasFilters())) { box.replaceChildren(); return; }
   const sizeActive = n => { const r = SIZE_FACETS[n]; return r && S.min_size === r[0] && S.max_size === r[1]; };
-  box.replaceChildren(
+  box.replaceChildren(...[                        // replaceChildren(null) would insert the text "null"
     facetGroup("Category", f.categories, n => S.cat === n, n => { S.cat = S.cat === n ? "" : n; newSearch(); }),
     facetGroup("Extension", f.extensions, n => S.ext === n, n => { S.ext = S.ext === n ? "" : n; newSearch(); }),
-    f.states ? facetGroup("Health", f.states.map(x => ({ name: x.name, count: x.count })), n => S.health === n, n => { S.health = S.health === n ? "" : n; newSearch(); }, n => STATE_LABEL[n] || n) : null,
-    facetGroup("Size", f.sizes, sizeActive, n => { const r = SIZE_FACETS[n]; if (sizeActive(n)) { S.min_size = 0; S.max_size = 0; } else { S.min_size = r[0]; S.max_size = r[1]; } newSearch(); }));
+    f.states ? facetGroup("Health", STATE_ORDER.map(k => f.states.find(x => x.name === k)).filter(Boolean), n => S.health === n, n => { S.health = S.health === n ? "" : n; newSearch(); }, n => STATE_LABEL[n] || n) : null,
+    f.checked ? facetGroup("Last scan", f.checked, n => S.checked === n, n => { S.checked = S.checked === n ? "" : n; newSearch(); }, n => (CHECKS.find(c => c[0] === n) || [, n])[1]) : null,
+    facetGroup("Size", f.sizes, sizeActive, n => { const r = SIZE_FACETS[n]; if (sizeActive(n)) { S.min_size = 0; S.max_size = 0; } else { S.min_size = r[0]; S.max_size = r[1]; } newSearch(); })].filter(Boolean));
 }
 
-function seedsNode(r) {
-  const cs = r.hd ? r.hd.cs : 0;
-  const old = r.checked_at && r.checked_at - r.health_at > 3600 ? ` · figure from ${fmtRel(r.health_at)}; the last check (${fmtRel(r.checked_at)}) got no answer from any tracker` : "";
-  if (r.verified) return h("span", { class: "seeds ver", title: `Highest figure reported by a tracker (${fmtRel(r.health_at)})` +
-      (cs ? ` · ${cs} seeder(s) confirmed by connecting` : " · no seeder confirmed by connecting in the last probe") + old },
-    "Seeders ", h("b", null, fmtNum(r.seeders)), cs ? h("span", { class: "vok" }, " ✓" + fmtNum(cs)) : h("span", { class: "vbad" }, " ?"));
-  const none = !r.seeders;
-  return h("span", { class: "seeds est", title: none ? "Not measured: no tracker has answered yet" : "Estimate (no tracker answer): may be lower than reality" },
-    "Seeders ", h("b", null, none ? "?" : "≥ " + fmtNum(r.seeders)));
-}
 function detailUrl(r) { const q = S.q.trim(); return "/torrent/" + r.ih + (q ? "?q=" + encodeURIComponent(q) : ""); }
-function resultCard(r) {
-  const copy = h("button", { class: "btn-s", type: "button" }, "Copy magnet");
-  copy.onclick = () => copyText(r.magnet, copy);
-  return h("article", { class: "card" },
-    h("h3", null, h("a", { href: detailUrl(r), class: "tlink" }, hlNodes(r.name_hl))),
-    h("div", { class: "row" },
-      seedsNode(r),
-      h("span", null, "Peers ", h("b", null, fmtNum(r.peers))),
-      h("span", null, "Size ", h("b", null, fmtBytes(r.size))),
-      h("span", null, "Files ", h("b", null, fmtNum(r.file_count))),
-      h("span", { class: "chip" }, r.category),
-      r.exts.slice(0, 4).map(e => h("span", { class: "chip ext" }, "." + e)),
-      r.private ? h("span", { class: "chip warn", title: "Private torrent: DHT/PEX are not used" }, "private") : null,
-      ["dead", "quiet", "weak"].includes(r.state) ? h("span", { class: "chip st-" + r.state, title: STATE_HELP[r.state] }, STATE_LABEL[r.state]) : null,
-      h("span", { title: fmtDateTime(r.indexed_at) }, "Indexed ", fmtRel(r.indexed_at))),
+const openRows = new Set();                       // expanded rows survive an auto-refresh
+const COLS = [["name", "Torrent", null], ["size", "Size", "size"], ["files", "Files", "files"], ["seeds", "Seeders ✓", "seeders"],
+              ["peers", "Peers ✓", "peers"], ["scan", "Last scan", "checked"], ["idx", "Indexed", "date"], ["act", "", null]];
+function resultsTable(rows) {
+  const head = h("tr", null, COLS.map(([k, label, sort]) => {
+    if (!sort) return h("th", { class: "c-" + k }, label);
+    const on = S.sort === sort;
+    return h("th", { class: "c-" + k + " sortable" + (on ? " on" : ""), title: k === "seeds" || k === "peers" ? "Reached by connecting (confirmed), not what trackers claim · click to sort" : "Click to sort" },
+      h("button", { type: "button", onclick: () => { if (on) S.order = orderIsAsc() ? "desc" : "asc"; else { S.sort = sort; S.order = ""; } newSearch(); } },
+        label, on ? (orderIsAsc() ? " ↑" : " ↓") : ""));
+  }));
+  return h("table", { class: "rtable" }, h("thead", null, head), h("tbody", null, rows.flatMap(resultRows)));
+}
+function resultRows(r) {
+  const copy = h("button", { class: "ibtn", type: "button", title: "Copy magnet link", "aria-label": "Copy magnet link" }, "⧉");
+  copy.onclick = e => { e.stopPropagation(); copyText(r.magnet, copy); };
+  const sc = scanText(r);
+  const fake = r.state === "claimed" && r.claimed_seeders > 0;
+  const detail = h("tr", { class: "rdetail", hidden: !openRows.has(r.ih) }, h("td", { colspan: COLS.length }, detailBox(r)));
+  const row = h("tr", { class: "rrow" + (openRows.has(r.ih) ? " open" : ""), "data-ih": r.ih },
+    h("td", { class: "c-name" },
+      h("a", { href: detailUrl(r), class: "tlink" }, hlNodes(r.name_hl)),
+      h("span", { class: "rtags" },
+        h("span", { class: "chip" }, r.category),
+        r.exts.slice(0, 3).map(e => h("span", { class: "chip ext" }, "." + e)),
+        r.private ? h("span", { class: "chip warn", title: "Private torrent: DHT/PEX are not used" }, "private") : null,
+        r.state !== "alive" ? h("span", { class: "chip st-" + r.state, title: STATE_HELP[r.state] }, STATE_LABEL[r.state]) : null)),
+    h("td", { class: "c-size num" }, fmtBytes(r.size)),
+    h("td", { class: "c-files num" }, fmtNum(r.file_count)),
+    h("td", { class: "c-seeds num" + (r.seeders ? " good" : ""), title: claimTitle(r) }, fmtNum(r.seeders),
+      fake ? h("span", { class: "clm", title: `Trackers claim ${fmtNum(r.claimed_seeders)} seeders, but nobody could be reached` }, " ⚠") : null),
+    h("td", { class: "c-peers num", title: claimTitle(r) }, fmtNum(r.peers)),
+    h("td", { class: "c-scan num " + sc.cls, title: sc.title }, sc.text, sc.cls === "over" ? h("span", { class: "ovr" }, " overdue") : null),
+    h("td", { class: "c-idx num", title: fmtDateTime(r.indexed_at) }, fmtAgo(r.indexed_at)),
+    h("td", { class: "c-act" }, h("a", { class: "ibtn mag", href: r.magnet, title: "Open in your BitTorrent client", "aria-label": "Magnet link" }, "🧲"), copy));
+  row.onclick = e => {
+    if (e.target.closest("a, button")) return;
+    const open = detail.hidden;
+    detail.hidden = !open; row.classList.toggle("open", open);
+    if (open) openRows.add(r.ih); else openRows.delete(r.ih);
+  };
+  return [row, detail];
+}
+function detailBox(r) {
+  return h("div", { class: "rdbox" },
+    h("div", { class: "rdline" },
+      h("span", null, "Reached by connecting: ", h("b", null, `${fmtNum(r.seeders)} seeders · ${fmtNum(r.peers)} leechers`), r.conf_at ? ` (${fmtRel(r.conf_at)})` : " (never connected)"),
+      h("span", { class: r.state === "claimed" ? "warn" : "muted" }, `Trackers claim ${fmtNum(r.claimed_seeders)} seeders / ${fmtNum(r.claimed_peers)} leechers`),
+      h("span", { class: "muted" }, scanText(r).title)),
     sourcesLine(r.hd),
     (r.matched_files || []).length ? h("div", { class: "mfiles" }, h("span", null, "Matches in files:"),
       r.matched_files.map(m => h("div", { class: "mf", title: m.path }, h("span", null, hlNodes(m.hl)), h("i", null, fmtBytes(m.size))))) : null,
     r.top_files ? h("p", { class: "top-files" }, r.top_files.join("  ·  ") + (r.file_count > 3 ? "  …" : "")) : null,
     h("div", { class: "actions" },
-      h("a", { class: "btn-s primary", href: r.magnet, title: "Open in your BitTorrent client" }, "🧲 Magnet"), copy,
+      h("a", { class: "btn-s primary", href: r.magnet }, "🧲 Magnet"),
       h("a", { class: "btn-s", href: detailUrl(r) }, "View details →")));
 }
 
@@ -297,10 +328,13 @@ addEventListener("popstate", () => { fromParams(new URLSearchParams(location.sea
    Cards are built ONCE and afterwards only their content is updated, in the same instant
    (without destroying the page or repainting in another frame): so scrolling does not jump on refresh.
    ===================================================================== */
-const prefs = Object.assign({ auto: true, every: 10, range: 3600, view: {}, axis: {}, table: {} },
+const RANGE_MAX = 30 * 86400;                    // analytics show 30 days at most
+const prefs = Object.assign({ range: 3600, view: {}, axis: {}, table: {} },
   (() => { try { return JSON.parse(store.get("prefs") || "{}"); } catch { return {}; } })());
+delete prefs.auto; delete prefs.every;           // (4.4: analytics had their own auto refresh; now the header selector)
+if (!(prefs.range > 0) || prefs.range > RANGE_MAX) prefs.range = RANGE_MAX;
 const savePrefs = () => store.set("prefs", JSON.stringify(prefs));
-let statsTimer = null, inflight = false, lastData = null, built = false;
+let inflight = false, lastData = null, built = false;
 const cards = [];
 const C = { s1: "var(--s1)", s2: "var(--s2)", s3: "var(--s3)", s4: "var(--s4)" };
 const UNIT = { d: 86400, h: 3600, m: 60 }, UNIT_LABEL = { d: "day", h: "h", m: "min" };
@@ -308,33 +342,28 @@ function unitOf(def) { return def.unit === "h" && prefs.range >= 7 * 86400 ? "d"
 const fmtDec = n => n == null ? "—" : n === 0 ? "0" : (n >= 100 ? fmtNum(n) : n.toFixed(n >= 10 ? 1 : 2));
 
 /* ---------- controls ---------- */
-$("#auto-on").checked = !!prefs.auto;
-$("#auto-every").value = String(prefs.every);
 document.querySelectorAll(".range button").forEach(b => b.classList.toggle("on", +b.dataset.r === prefs.range));
 for (const b of document.querySelectorAll(".range button")) b.onclick = () => {
   prefs.range = +b.dataset.r; savePrefs();
   document.querySelectorAll(".range button").forEach(x => x.classList.toggle("on", x === b));
   loadStats({ force: true });
 };
-$("#auto-on").onchange = e => { prefs.auto = e.target.checked; savePrefs(); schedule(); showUpdated(); };
-$("#auto-every").onchange = e => { prefs.every = +e.target.value; savePrefs(); schedule(); };
-$("#refresh-now").onclick = () => loadStats({ force: true });
-document.addEventListener("visibilitychange", () => { if (!document.hidden && prefs.auto && currentTab === "stats") loadStats(); });
-
-function schedule() {
-  clearInterval(statsTimer); statsTimer = null;
-  if (prefs.auto && currentTab === "stats")
-    statsTimer = setInterval(() => { if (!document.hidden) loadStats(); }, prefs.every * 1000);
-}
 function onTabChange() {
   if (currentTab === "stats") loadStats({ force: true });
   if (currentTab === "admin" && window.onAdminTab) window.onAdminTab();
-  schedule();
+}
+// the header's ↻ / auto-refresh: refreshes whatever view is open (search results silently, analytics in place)
+async function refreshView(o) {
+  if (currentTab === "stats") return loadStats({ force: !!o.manual });
+  refreshPill();
+  if (currentTab === "admin") { if (window.onAdminRefresh) window.onAdminRefresh(); return; }
+  if (!o.manual && (document.activeElement === $("#q") && (acItems.length || $("#q").value.trim() !== S.q))) return;   // typing
+  return doSearch({ silent: true });
 }
 let lastUpdate = 0;
 function showUpdated() {
   const t = lastUpdate ? new Date(lastUpdate).toLocaleTimeString(LOCALE) : "";
-  $("#updated").textContent = !lastUpdate ? "" : prefs.auto ? `updated ${t}` : `paused · data from ${t}`;
+  $("#updated").textContent = !lastUpdate ? "" : autoRefresh.every() ? `updated ${t}` : `data from ${t} · auto-refresh off (↻ to update)`;
 }
 
 async function loadStats(opts = {}) {
@@ -346,7 +375,7 @@ async function loadStats(opts = {}) {
     if (currentTab !== "stats") return;
     lastData = { st, hist };
     render(!!opts.force);
-    lastUpdate = Date.now(); showUpdated();
+    lastUpdate = Date.now(); showUpdated(); autoRefresh.touch();
   } catch (e) { setPill("bad", "no connection to the server"); }
   finally { inflight = false; }
 }
@@ -368,8 +397,8 @@ function updatePill(st) {
   const n = lv.dht_nodes;
   setPill("ok", `${fmtNum(st.analytics.torrents)} torrents · ${n != null ? fmtNum(n) + " DHT nodes" : "starting…"}`);
   $("#hero-sub").textContent = st.analytics.torrents
-    ? `${fmtNum(st.analytics.torrents)} torrents and ${fmtNum(st.analytics.files)} files indexed.`
-    : "Torrents discovered by the crawler, with magnet links, seeders, peers and files.";
+    ? `${fmtNum(st.analytics.torrents)} torrents and ${fmtNum(st.analytics.files)} files indexed · seeders and peers are those the crawler actually reached.`
+    : "Torrents discovered by the crawler. Seeders and peers are those the crawler actually reached.";
 }
 function setPill(cls, text) { const p = $("#pill-live"); p.className = "pill " + cls; $("#pill-text").textContent = text; }
 
@@ -389,12 +418,23 @@ function memKpi(m) {
   return kpi("Program memory", mb(m.rss_anon_mb != null ? m.rss_anon_mb : m.rss_mb), sub);
 }
 const st_of = (a, k) => ((a.health_states || []).find(x => x.name === k) || {}).count || 0;
+function scansKpi(a) {
+  const c = a.checks; if (!c) return kpi("Health scans", "—", "");
+  const cv = c.coverage, tot = Math.max(a.torrents, 1);
+  return kpi("Health scans (24 h)", fmtNum(c.last_24h), `${fmtDec(cv.ok / tot * 100)} % up to date · ${fmtNum(cv.overdue)} overdue · ${fmtNum(cv.never)} never scanned` +
+    (c.backfilled ? "" : " · filling confirmed figures…"));
+}
+function availKpi(life) {
+  if (life.availability_30d == null) return kpi("Availability (30 d)", "—", "");
+  const days = (life.window_30d || 0) / 86400;
+  return kpi("Availability (30 d)", fmtDec(life.availability_30d) + " %",
+    `up ${fmtDur(life.uptime_30d || 0)} of the last ${days >= 29.5 ? "30 d" : fmtDur(life.window_30d || 0)} · ${fmtNum(life.outages_30d || 0)} stop${life.outages_30d === 1 ? "" : "s"} (${fmtDur(life.downtime_30d || 0)}) · this session ${fmtDur(life.session_uptime || 0)}`);
+}
 function renderKpis(st, hist) {
   const a = st.analytics, lv = st.live || {}, cn = a.counters || {}, life = a.life || {};
   const days = Math.max((Date.now() / 1000 - (life.first_start || Date.now() / 1000)) / 86400, 1 / 24);
   const okN = cn.metadata_ok || 0, failN = cn.probe_timeouts || 0;
   const success = okN + failN ? fmtDec(okN / (okN + failN) * 100) + " % success (cumulative)" : "—";
-  const vpct = a.torrents ? Math.round(a.health_verified / a.torrents * 100) : 0;
   $("#kpis").replaceChildren(
     kpi("Torrents indexed", fmtNum(a.torrents), `${fmtNum(a.torrents / days)} per day on average since the start`),
     kpi("Files found", fmtNum(a.files), a.file_index ? (a.file_index.backlog
@@ -408,14 +448,22 @@ function renderKpis(st, hist) {
     kpi("Total traffic ↓ / ↑", `${fmtBytes(life.rx_bytes)}`, `↑ ${fmtBytes(life.tx_bytes)} · now ↓ ${fmtRate(lv.rx_bps)} ↑ ${fmtRate(lv.tx_bps)} · all sessions`),
     kpi("BEP 51 (DHT sampling)", lv.sampling === false ? "off" : fmtNum(cn.bep51_replies),
       lv.sampling === false ? "disabled (passive only)" : `replies to ${fmtNum(cn.bep51_queries)} queries (cumulative)`),
-    kpi("Alive torrents", fmtNum(st_of(a, "alive")), `${fmtNum(st_of(a, "weak"))} weak · ${fmtNum(st_of(a, "quiet"))} no activity · ${fmtNum(st_of(a, "dead"))} dead · ${fmtNum(st_of(a, "unknown"))} not measured · ${vpct} % verified`),
+    kpi("Alive torrents", fmtNum(st_of(a, "alive")), `seeder reached · ${fmtNum(st_of(a, "weak"))} weak · ${fmtNum(st_of(a, "claimed"))} unconfirmed (only trackers) · ${fmtNum(st_of(a, "dead"))} dead · ${fmtNum(st_of(a, "unknown"))} not measured`),
+    scansKpi(a),
     memKpi(st.memory),
-    kpi("Total uptime", fmtDur(life.uptime_total || 0), `${fmtNum(life.sessions)} session${life.sessions === 1 ? "" : "s"} · since ${fmtDate(life.first_start)} · this session: ${fmtDur(life.session_uptime || 0)}`));
+    availKpi(life));
 }
 
 /* ---------- chart definitions ---------- */
 const SRC_NAMES = { announce: "announce_peer", get_peers: "get_peers", bep51: "BEP 51 (sampling)" };
+const CHECK_LABEL = { "< 6 h": "< 6 h", "6-24 h": "6–24 h", "1-7 d": "1–7 d", "> 7 d": "> 7 d", never: "never" };
 const DEFS = [
+  { sec: "Health scans (periodic refresh of seeders/peers)", id: "coverage", kind: "coverage", title: "Scan coverage of the catalogue", wide: true, get: a => a.checks },
+  { sec: "Health scans (periodic refresh of seeders/peers)", id: "matrix", kind: "matrix", span2: true, title: "Health state × time since the last scan", get: a => a.checks },
+  { sec: "Health scans (periodic refresh of seeders/peers)", id: "scans", kind: "line", title: "Health scans done", rateOnly: true, unit: "h",
+    series: [{ key: "chk", name: "Scans", c: C.s3 }] },
+  { sec: "Health scans (periodic refresh of seeders/peers)", id: "overdue", kind: "line", title: "Torrents with an overdue scan", fmt: fmtNum, int: true, axis: "fit",
+    series: [{ key: "overdue", name: "Overdue", c: C.s4 }] },
   { sec: "Indexing", id: "torrents", kind: "line", title: "Torrents indexed", fmt: fmtNum, cumulative: true, unit: "h", int: true, axis: "fit",
     series: [{ key: "torrents", name: "Torrents", c: C.s1 }] },
   { sec: "Indexing", id: "files", kind: "line", title: "Files found", fmt: fmtNum, cumulative: true, unit: "h", int: true, axis: "fit",
@@ -440,15 +488,15 @@ const DEFS = [
   { sec: "Content", id: "cats", kind: "bars", title: "Torrents by category",
     get: a => a.categories.map(x => ({ name: x.name, v: x.count, extra: fmtBytes(x.bytes) })) },
   { sec: "Content", id: "sizes", kind: "bars", title: "Size distribution", get: a => a.size_buckets.map(x => ({ name: x.name, v: x.count })) },
-  { sec: "Content", id: "seeds", kind: "bars", title: "Seeder distribution", get: a => (a.seed_buckets || []).map(x => ({ name: x.name, v: x.count })) },
+  { sec: "Content", id: "seeds", kind: "bars", title: "Seeders reached by connecting (distribution)", get: a => (a.seed_buckets || []).map(x => ({ name: x.name, v: x.count })) },
   { sec: "Content", id: "exts", kind: "bars", title: "Most frequent extensions", get: a => a.extensions.map(x => ({ name: "." + x.name, v: x.count })) },
   { sec: "Content", id: "src", kind: "bars", title: "How infohashes are discovered", get: a => a.sources.map(x => ({ name: SRC_NAMES[x.name] || x.name, v: x.count })) },
   { sec: "Content", id: "states", kind: "bars", title: "Torrent state (still alive?)",
-    get: a => (a.health_states || []).map(x => ({ name: STATE_LABEL[x.name], v: x.count, extra: STATE_HELP[x.name] })) },
-  { sec: "Content", id: "health", kind: "bars", title: "Health measurement quality",
-    get: a => [{ name: "Verified (tracker)", v: a.health_verified }, { name: "Estimated / not measured", v: a.health_unverified }] },
+    get: a => STATE_ORDER.map(k => (a.health_states || []).find(x => x.name === k)).filter(Boolean).map(x => ({ name: STATE_LABEL[x.name], v: x.count, extra: STATE_HELP[x.name] })) },
+  { sec: "Content", id: "health", kind: "bars", title: "Evidence behind the figures",
+    get: a => [{ name: "Crawler connected", v: a.health_reached || 0 }, { name: "A tracker answered", v: a.health_verified }, { name: "No tracker answer", v: a.health_unverified }] },
   { sec: "Content", id: "ages", kind: "bars", title: "Age of indexed content", get: a => (a.age_buckets || []).map(x => ({ name: x.name, v: x.count })) },
-  { sec: "Content", id: "top", kind: "top", title: "Most seeded torrents (verified)", get: a => a.top_seeded || [] },
+  { sec: "Content", id: "top", kind: "top", title: "Most seeded torrents (seeders reached by connecting)", get: a => a.top_seeded || [] },
   { sec: "System", id: "life", kind: "life", title: "All-time summary", get: a => a.life || {} },
 ];
 
@@ -471,7 +519,7 @@ function buildOnce() {
 
 function makeCard(def) {
   const card = { def, hover: false };
-  const body = h("div", { class: "cbody" + (def.kind === "line" ? "" : " bars") });
+  const body = h("div", { class: "cbody" + (def.kind === "line" ? "" : " bars") + (def.kind === "coverage" ? " cov" : "") });
   const badge = h("span", { class: "badge", hidden: true, title: "The Y axis does not start at 0: it magnifies small changes" }, "fitted axis");
   const tools = h("div", { class: "tools" }, badge);
   card.badge = badge;
@@ -490,14 +538,14 @@ function makeCard(def) {
     card.axBtn.onclick = () => { prefs.axis[def.id] = axisOf(def) === "fit" ? "zero" : "fit"; savePrefs(); card.paint(true); };
     tools.append(card.axBtn);
   }
-  if (def.kind !== "top" && def.kind !== "life") {
+  if (!["top", "life", "coverage", "matrix"].includes(def.kind)) {
     card.tbBtn = h("button", { type: "button", class: "tbl-btn" });
     card.tbBtn.onclick = () => { prefs.table[def.id] = !prefs.table[def.id]; savePrefs(); card.paint(true); };
     tools.append(card.tbBtn);
   }
   const legend = def.kind === "line" && def.series.length > 1
     ? h("div", { class: "legend" }, def.series.map(s => h("span", null, h("i", { style: `background:${s.c}` }), s.name))) : null;
-  card.el = h("section", { class: "chart" + (def.kind === "top" || def.kind === "life" ? " wide" : "") }, h("header", null, h("h3", null, def.title), tools), legend, body);
+  card.el = h("section", { class: "chart" + (def.kind === "top" || def.kind === "life" || def.wide ? " wide" : "") + (def.span2 ? " span2" : "") }, h("header", null, h("h3", null, def.title), tools), legend, body);
   // while hovered the card is not redrawn (the tooltip is not lost); it updates on mouse leave
   card.el.addEventListener("mouseenter", () => { card.hover = true; });
   card.el.addEventListener("mouseleave", () => { card.hover = false; });
@@ -516,6 +564,8 @@ function makeCard(def) {
       const rows = def.get(st.analytics);
       node = asTable ? barTable(rows) : hbars(rows);
     } else if (def.kind === "life") node = lifeTable(def.get(st.analytics), st.analytics, st);
+    else if (def.kind === "coverage") node = coverageBar(def.get(st.analytics), st.analytics);
+    else if (def.kind === "matrix") node = scanMatrix(def.get(st.analytics));
     else node = topTable(def.get(st.analytics));
     if (card.tbBtn) card.tbBtn.textContent = asTable ? "Show chart" : "Show table";
     body.replaceChildren(node);                           // a single synchronous change: no gaps between frames
@@ -591,7 +641,7 @@ function lineChart(mdl, def, mode) {
   if (T.length < 2 || !arrs.some(a => a.some(v => v != null)))
     return h("div", { class: "empty" }, def.rateOnly || mdl.view === "rate" ? "Collecting data… (the rate needs a few minutes of history)" : "Collecting data… (one point every 10 s)");
   const sc = yScale(arrs, mode, def, !!def.int && mdl.view === "total");
-  const W = 520, H = 200, mg = { r: 10, t: 8, b: 22 };
+  const W = 520, H = 170, mg = { r: 10, t: 8, b: 22 };
   mg.l = Math.max(52, Math.max(...sc.ticks.map(t => fmt(t).length)) * 6.4 + 12);
   const iw = W - mg.l - mg.r, ih = H - mg.t - mg.b, t0 = T[0], t1 = T[T.length - 1], gap = Math.max(60, medStep(T) * 4);
   const X = t => mg.l + (t - t0) / Math.max(t1 - t0, 1) * iw;
@@ -665,32 +715,65 @@ function barTable(rows) {
     h("tbody", null, rows.map(r => h("tr", null, h("td", null, r.name), h("td", null, fmtNum(r.v)), rows.some(x => x.extra) ? h("td", null, r.extra || "") : null))));
 }
 function topTable(rows) {
-  if (!rows.length) return h("div", { class: "empty" }, "No verified data yet.");
-  return h("table", { class: "data toptbl" }, h("thead", null, h("tr", null, h("th", null, "Torrent"), h("th", null, "Seeders"), h("th", null, "Size"))),
+  if (!rows.length) return h("div", { class: "empty" }, "No seeder reached yet.");
+  return h("table", { class: "data toptbl" }, h("thead", null, h("tr", null, h("th", null, "Torrent"), h("th", null, "Seeders ✓"), h("th", null, "Peers ✓"),
+      h("th", { title: "What trackers claim" }, "Trackers claim"), h("th", null, "Size"))),
     h("tbody", null, rows.map(r => h("tr", null,
       h("td", null, h("a", { href: "/torrent/" + r.ih, class: "tlink", title: "View details" }, r.name)),
-      h("td", null, fmtNum(r.seeders)), h("td", null, fmtBytes(r.size))))));
+      h("td", null, fmtNum(r.seeders)), h("td", null, fmtNum(r.peers)), h("td", { class: "muted" }, r.claimed_seeders != null ? fmtNum(r.claimed_seeders) : "—"),
+      h("td", null, fmtBytes(r.size))))));
 }
-const TIER_LABEL = { raw: "10 s · last 24 h", m5: "5 min · up to 30 days", h1: "1 h · up to 2 years" };
+const TIER_LABEL = { raw: "10 s · last 24 h", m5: "5 min · last 30 days" };
 function lifeTable(life, a, st) {
   const days = Math.max((Date.now() / 1000 - life.first_start) / 86400, 1 / 24);
   const cov = life.coverage || {};
-  const ver = st && st.version ? `${st.version} (${fmtDate(Date.parse(st.version_date) / 1000)})` + (APP_VERSION ? " — " + APP_VERSION.changelog[0].summary : "") : "—";
+  const downs = life.downtimes_30d || [];
   const rows = [
-    ["Running version", ver],
+    ["Running version", st && st.version ? "v" + st.version : "—"],
+    ["Availability (30 d)", life.availability_30d == null ? "—" : `${fmtDec(life.availability_30d)} % · up ${fmtDur(life.uptime_30d)} of ${fmtDur(life.window_30d)} · this session ${fmtDur(life.session_uptime || 0)}`],
+    ["Stops (30 d)", downs.length ? h("ul", { class: "downs" }, downs.slice(0, 8).map(([f, t, s]) => h("li", null, `${fmtDateTime(f)} → ${fmtDateTime(t)} (${fmtDur(s)})`)),
+      downs.length > 8 ? h("li", { class: "muted" }, `… and ${downs.length - 8} more`) : null) : "none"],
     ["First start", fmtDateTime(life.first_start) + ` (${fmtDur(Date.now() / 1000 - life.first_start)} ago)`],
-    ["Cumulative uptime", `${fmtDur(life.uptime_total)} in ${fmtNum(life.sessions)} session${life.sessions === 1 ? "" : "s"} · availability ${fmtDec(Math.min(100, life.uptime_total / 864 / days))} %`],
     ["Cumulative traffic", `↓ ${fmtBytes(life.rx_bytes)} · ↑ ${fmtBytes(life.tx_bytes)} (average ${fmtRate((life.rx_bytes + life.tx_bytes) / Math.max(life.uptime_total, 1))})`],
     ["Torrents indexed", `${fmtNum(a.torrents)} (${fmtNum(a.torrents / days)}/day on average)`],
     ["Infohashes discovered", `${fmtNum(a.hashes_discovered)} (${fmtNum(a.hashes_discovered / days)}/day) · ${fmtDec(a.torrents / Math.max(a.hashes_discovered, 1) * 100)} % ended up indexed`],
     ["Unique seen (estimate ±1 %)", `≈ ${fmtNum(life.nodes_unique)} DHT nodes · ≈ ${fmtNum(life.peers_unique)} peers`],
-    ["Verified health", `${fmtNum(a.health_verified)} of ${fmtNum(a.torrents)} torrents (${a.torrents ? fmtDec(a.health_verified / a.torrents * 100) : 0} %)`],
-    ...Object.entries(cov).map(([k, v]) => ["History " + TIER_LABEL[k], v.points ? `${fmtNum(v.points)} points · since ${fmtDateTime(v.from)}` : "no data yet"]),
+    ["Health evidence", `crawler connected to ${fmtNum(a.health_reached || 0)} · a tracker answered for ${fmtNum(a.health_verified)} of ${fmtNum(a.torrents)} torrents`],
+    ...Object.entries(cov).map(([k, v]) => ["History " + (TIER_LABEL[k] || k), v.points ? `${fmtNum(v.points)} points · since ${fmtDateTime(v.from)}` : "no data yet"]),
   ];
-  const table = h("table", { class: "data life" }, h("tbody", null, rows.map(([k, v]) => h("tr", null, h("th", null, k), h("td", null, v)))));
-  if (!APP_VERSION) return table;
-  return h("div", null, table, h("details", { class: "small" }, h("summary", null, `Version history (${APP_VERSION.changelog.length})`),
-    h("ul", { class: "changelog" }, APP_VERSION.changelog.map(c => h("li", null, h("b", null, "v" + c.version), ` · ${fmtDate(Date.parse(c.date) / 1000)} — ${c.summary}`)))));
+  return h("table", { class: "data life" }, h("tbody", null, rows.map(([k, v]) => h("tr", null, h("th", null, k), h("td", null, v)))));
+}
+
+/* ---------- health scans: coverage bar and state x freshness matrix ---------- */
+const COV_PARTS = [["ok", "Up to date", "var(--good)", "scanned within the interval of its state (alive 6 h, weak/unconfirmed 12 h, dead 3 d…)"],
+                   ["soon", "Due within 1 h", "var(--s1)", "its next scan is due within the hour"],
+                   ["overdue", "Overdue", "var(--s4)", "its next scan is past due: waiting for a free probe slot"],
+                   ["never", "Never scanned", "var(--s2)", "only its metadata was fetched; seeders/peers never measured"]];
+function coverageBar(c, a) {
+  if (!c) return h("div", { class: "empty" }, "No data yet.");
+  const cv = c.coverage, tot = Math.max(COV_PARTS.reduce((x, [k]) => x + (cv[k] || 0), 0), 1);
+  const pct = k => (cv[k] || 0) / tot * 100;
+  return h("div", { class: "cov" },
+    h("div", { class: "covbar", role: "img", "aria-label": COV_PARTS.map(([k, l]) => `${l} ${fmtDec(pct(k))} %`).join(", ") },
+      COV_PARTS.map(([k, l, col, help]) => pct(k) > 0 ? h("i", { style: `width:${pct(k).toFixed(2)}%;background:${col}`, title: `${l}: ${fmtNum(cv[k])} torrents (${fmtDec(pct(k))} %) — ${help}` }) : null)),
+    h("div", { class: "covleg" }, COV_PARTS.map(([k, l, col, help]) => h("span", { title: help },
+      h("i", { style: `background:${col}` }), l, " ", h("b", null, fmtNum(cv[k] || 0)), h("span", { class: "muted" }, ` · ${fmtDec(pct(k))} %`)))),
+    h("p", { class: "note" }, `${fmtNum(c.last_24h)} torrents scanned in the last 24 h · ${fmtNum(c.done)} scans in total. ` +
+      "Each scan asks the trackers and connects to the swarm; only peers that accept the connection count as seeders/peers." +
+      (c.backfilled ? "" : " Filling the confirmed figures of the existing catalogue (first start after upgrading)…")));
+}
+function scanMatrix(c) {
+  if (!c) return h("div", { class: "empty" }, "No data yet.");
+  const idx = Object.fromEntries(c.states.map((k, i) => [k, i]));
+  const rows = STATE_ORDER.filter(k => k in idx).map(k => [k, c.matrix[idx[k]]]);
+  const max = Math.max(1, ...rows.flatMap(([, r]) => r));
+  const cell = (n, k, b) => h("td", { class: "hm" + (n ? "" : " zero"), title: `${STATE_LABEL[k]} · last scan ${CHECK_LABEL[b] || b}: ${fmtNum(n)} torrents`,
+    style: n ? `--a:${Math.round(12 + Math.sqrt(n / max) * 70)}%` : null }, n ? fmtNum(n) : "·");
+  return h("div", { class: "tscroll" }, h("table", { class: "data hmap" },
+    h("thead", null, h("tr", null, h("th", null, "State \\ last scan"), c.buckets.map(b => h("th", null, CHECK_LABEL[b] || b)), h("th", null, "Total"))),
+    h("tbody", null, rows.map(([k, r]) => h("tr", null, h("th", { title: STATE_HELP[k] }, STATE_LABEL[k]), r.map((n, j) => cell(n, k, c.buckets[j])),
+      h("td", { class: "tot" }, fmtNum(r.reduce((x, y) => x + y, 0))))))),
+    h("p", { class: "note" }, "Darker = more torrents. A row filling the right-hand columns is a state whose torrents are not being re-scanned."));
 }
 
 /* ---------- startup ---------- */
@@ -702,5 +785,5 @@ function lifeTable(life, a, st) {
   setTab(location.hash.slice(1) || "search");
   doSearch();
   refreshPill();
-  setInterval(() => { if (!document.hidden && currentTab !== "stats") refreshPill(); }, 15000);
+  autoRefresh.set(refreshView);                  // off by default: nothing reloads by itself unless chosen in the header
 })();

@@ -15,6 +15,13 @@
     <a class="tabl" href="/#stats">Analytics</a>
   </nav>
   <div class="top-right">
+    <span class="autoref" title="Auto-refresh">
+      <select id="auto-refresh" aria-label="Auto-refresh">
+        <option value="0">Auto: off</option><option value="10">Auto: 10 s</option><option value="30">Auto: 30 s</option>
+        <option value="60">Auto: 1 min</option><option value="300">Auto: 5 min</option>
+      </select>
+      <button class="icon-btn" id="refresh-now" type="button" aria-label="Refresh now">↻</button>
+    </span>
     <button class="icon-btn" id="theme-btn" title="Toggle theme" aria-label="Toggle theme">◐</button>
   </div>
 </header>

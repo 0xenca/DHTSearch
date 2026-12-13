@@ -402,7 +402,7 @@
         h("span", { class: "chip " + chip[0] }, chip[1]),
         ...t.cats.map(c => h("span", { class: "chip" }, catLabel(c))),
         t.error ? h("span", { class: "chip warn", title: "The model gave an unexpected answer for this one" }, "model error") : null,
-        h("span", { class: "seeds " + (t.verified ? "ver" : "est") }, "Seeders ", h("b", null, (t.verified ? "" : "≥ ") + fmtNum(t.seeders))),
+        seedsBrief(t),
         h("span", null, "Size ", h("b", null, fmtBytes(t.size))), h("span", { class: "chip" }, t.category),
         h("span", { title: fmtDateTime(t.indexed_at) }, "Indexed ", fmtRel(t.indexed_at))),
       h("div", { class: "actions" },
@@ -566,7 +566,7 @@
     return h("article", { class: "card adm-card" },
       h("h3", null, h("a", { class: "tlink", href: "/torrent/" + t.ih, target: "_blank", rel: "noopener", title: "Torrent page (visible only to you)" }, spanNodes(t.name, nameSpans))),
       h("div", { class: "row" },
-        h("span", { class: "seeds " + (t.verified ? "ver" : "est") }, "Seeders ", h("b", null, (t.verified ? "" : "≥ ") + fmtNum(t.seeders))),
+        seedsBrief(t),
         h("span", null, "Peers ", h("b", null, fmtNum(t.peers))),
         h("span", null, "Peers with known IP ", h("b", null, fmtNum(t.known_peers))),
         h("span", null, "Size ", h("b", null, fmtBytes(t.size))),
@@ -632,7 +632,7 @@
       h("div", { class: "row" },
         h("span", null, h("b", null, fmtNum(t.match_count)), ` matching peer${t.match_count === 1 ? "" : "s"}`, t.match_seeds ? ` (${fmtNum(t.match_seeds)} as seeder)` : ""),
         t.hidden_by.length ? h("span", { class: "chip warn", title: "Already hidden by: " + t.hidden_by.map(ruleName).join(", ") }, "hidden") : h("span", { class: "chip ok" }, "visible in search"),
-        h("span", null, "Seeders ", h("b", null, (t.verified ? "" : "≥ ") + fmtNum(t.seeders))), h("span", null, "Peers ", h("b", null, fmtNum(t.peers))),
+        seedsBrief(t), h("span", null, "Peers ✓ ", h("b", null, fmtNum(t.peers))),
         h("span", null, "Size ", h("b", null, fmtBytes(t.size))), h("span", { class: "chip" }, t.category)),
       h("div", { class: "adm-ips" }, t.matched.map(m => h("button", { type: "button", class: "chip ipchip r" + m.role, title: `${ROLE_LABEL[m.role]} · seen ${fmtRel(m.last)} · click: search this IP`, onclick: () => searchIp(m.ip) }, m.ip, m.role === 1 ? " ⬆" : "")),
         t.match_count > t.matched.length ? h("span", { class: "muted small" }, ` … and ${t.match_count - t.matched.length} more`) : null),
@@ -673,7 +673,7 @@
     let ip = null;
     try { ip = sessionStorage.getItem("admSearchIp"); sessionStorage.removeItem("admSearchIp"); } catch {}
     if (ip) setTimeout(() => searchIp(ip), 300);
-    clearInterval(A.statusTimer);
-    A.statusTimer = setInterval(() => { if (!document.hidden && currentTab === "admin") { loadStatus(); loadAI(); } else if (currentTab !== "admin") clearInterval(A.statusTimer); }, 10000);
   };
+  // refreshed by the global auto-refresh selector in the header (off by default), not by a fixed timer
+  window.onAdminRefresh = () => { loadStatus(); loadAI(); };
 })();
