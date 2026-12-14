@@ -2,6 +2,15 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 4.11.0 — 2026-12-14
+
+Web redesign: the whole screen is used and everything is more compact, with every function kept. One header bar holds the
+brand, tabs, the search box (also on torrent pages, where it starts a new search), auto-refresh, status and theme. Search
+results take the full width with the refine groups in a side bar on wide screens (folded behind "Refine" on phones);
+analytics, torrent pages and the admin panel fill as many columns as fit (settings are one table per group, side by side);
+table heads and toolbars stay under the header while scrolling. The admin panel can be opened on a phone with the URL
+`/#admin` (password prompt, or the panel if the session is open); nothing visible advertises it. No data conversion.
+
 ## 4.10.2 — 2026-12-14
 
 Code-scanning and CI fixes. The own engine's DHT write tokens are now an HMAC-SHA256 of the asking IP with a rotating 16-byte

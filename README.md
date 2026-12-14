@@ -181,6 +181,10 @@ Syntax (also under the "Search syntax" button on the site):
 
 Ranking weighs name > files, rarity of each word (IDF), density, exact phrase and, slightly, the seeders **reached by connecting**.
 
+The layout uses the whole width of the screen (4.11): the search box lives in the header (on every page; on a torrent page it opens a
+new search), the refine groups (category, extension, health, last scan, size) sit in a side bar next to the results on wide screens
+and fold behind **Refine** on phones; analytics, torrent and admin cards fill as many columns as fit.
+
 Results are a dense table (name, size, files, Seeders ✓, Peers ✓, last scan, indexed, magnet/copy); clicking a row opens its detail
 (figures reached vs. what trackers claim, sources, matching files). Sortable columns include "Last scan". A ⚠ next to 0 seeders means trackers
 claim seeders nobody could reach.
@@ -210,9 +214,11 @@ first; `Max requests / s` caps it). Copyright is never asked (every film would b
 names: expect false positives and misses — review the list, and use `blocklist.txt` for content that must not be
 indexed at all.
 
-## Admin panel (Ctrl+Alt+A)
+## Admin panel (Ctrl+Alt+A or `/#admin`)
 
-On any page press **Ctrl+Alt+A** (Mac: ⌃⌥A) to open a password prompt. With the right password the **Admin** tab appears.
+On any page press **Ctrl+Alt+A** (Mac: ⌃⌥A) to open a password prompt. On a phone (no keyboard shortcut) open the site's URL
+followed by **`/#admin`**: it shows the same prompt, or the panel straight away when the session is still open. Nothing on the
+pages advertises the panel. With the right password the **Admin** tab appears.
 The password is checked **on the server** and yields a signed session cookie (HttpOnly, SameSite=Strict, 12 h); without it `/api/admin/*` returns 401.
 5 failed attempts per IP within 5 min → temporary lockout. Changing the password closes open sessions.
 

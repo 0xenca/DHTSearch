@@ -69,7 +69,7 @@ CI (`.github/workflows/tests.yml`) runs every `tests/test_*.py` except `test_mig
 | `search.py` | Query parser/operators, filters, sorting, ranking, facets, related; works on whole columns |
 | `segindex.py` | Log-structured inverted index on disk (`data/index/`) |
 | `stats.py` | Persistent counters, history tiers (`raw` 10 s · 24 h, `m5` 5 min · 30 d), HyperLogLog, uptime runs / 30-day availability |
-| `admin.py`, `hiderules.py`, `aimod.py`, `peers.py` | Admin panel API (incl. `/config`, `/config/reset`, `/password`, `/restart`), hide rules, AI moderation (local llama.cpp model), peers per torrent |
+| `admin.py`, `hiderules.py`, `aimod.py`, `peers.py` | Admin panel API (opened with Ctrl+Alt+A or `/#admin`) (incl. `/config`, `/config/reset`, `/password`, `/restart`), hide rules, AI moderation (local llama.cpp model), peers per torrent |
 | `settings.py` | Panel settings: `SPEC` (type, range, group, apply, env, CLI dest), `check`/`consistency_problem`/`password_problem` (problems as values; the admin API returns these, never `str(exception)`) wrapped by `validate`/`check_consistency`/`set_password` (raise), `settings.json`, password hash, auto-tune log, `Manager` (effective values, live apply, update/reset, describe) |
 | `advisor.py` | Suggestions, forecast, scaling table and auto-tune from a snapshot dict (pure functions + `Advisor.tick` called by the memory guard thread) |
 | `memguard.py`, `memstat.py` | Memory budget enforcement and accounting |
@@ -246,6 +246,14 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   keeping scroll and expanded rows and never while typing; analytics `loadStats`; torrent page repaints only the health cards;
   admin `window.onAdminRefresh`). Nothing else may poll on a timer.
 - Admin panel styles: `.adm-tabs`, `.adm-sg` + `.sev` (bad/warn/info), `.adm-fc`, `.adm-scale`, `.adm-set`, `.adm-help` (`<details>`).
+- Layout (4.11): full width (no `max-width` on `main`; `--pad`), one header bar with the search form inside (`#search-form` in
+  `.top`; hidden on the analytics/admin tabs via `body[data-tab]`, set by `setTab`; torrent.html has a plain GET form to `/?q=`),
+  `--top-h` = header height (ResizeObserver in common.js) for sticky table heads/toolbars. Search view: `.slayout` = `#facets`
+  side bar (≥ 1200 px, `:has()`) + `.smain` (summary, results, pager); ≤ 860 px the facets fold behind `#refine-toggle`.
+  One stylesheet, rules grouped by page; no override blocks at the end. Admin settings: one `table.adm-set` per group in `.adm-setgrid`.
+- Admin access: Ctrl+Alt+A or the URL `/#admin` (phones): `setTab("admin")` without a session calls `window.askAdmin` (= `openLogin`),
+  admin.js opens the dialog when `/api/admin/me` says no session and the hash was `#admin`; torrent.html sends `#admin` to `/#admin`.
+  Nothing visible advertises the panel.
 - Results are a dense table (`resultsTable`/`resultRows` in `app.js`); expanded rows survive refreshes (`openRows`).
 - Analytics cards are built once (`DEFS` in `app.js`) and repainted in place; kinds: line, bars, top, life, coverage, matrix.
 - Same CSS variables for light and dark themes; compact overrides live at the end of `style.css`.

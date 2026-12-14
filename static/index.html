@@ -17,6 +17,13 @@
     <button role="tab" id="tab-stats" data-tab="stats" aria-selected="false">Analytics</button>
     <button role="tab" id="tab-admin" data-tab="admin" aria-selected="false" hidden>Admin</button>
   </nav>
+  <form class="searchbar" id="search-form" role="search" autocomplete="off">
+    <div class="qwrap">
+      <input id="q" type="search" placeholder='Search torrents and files…  "phrase", -exclude, ext:mkv, size>1gb' aria-label="Search" autofocus>
+      <div id="ac" class="ac" hidden></div>
+    </div>
+    <button type="submit">Search</button>
+  </form>
   <div class="top-right">
     <span class="autoref" title="Auto-refresh">
       <select id="auto-refresh" aria-label="Auto-refresh">
@@ -37,30 +44,28 @@
       <h1>Search the DHT</h1>
       <p class="sub" id="hero-sub">Torrents discovered by the crawler. Seeders and peers are those the crawler actually reached.</p>
     </div>
-    <form class="searchbar" id="search-form" role="search" autocomplete="off">
-      <div class="qwrap">
-        <input id="q" type="search" placeholder='Search torrents and files…   "phrase", -exclude, ext:mkv, size>1gb' aria-label="Search" autofocus>
-        <div id="ac" class="ac" hidden></div>
-      </div>
-      <button type="submit">Search</button>
-    </form>
     <div class="advbar">
       <button type="button" class="linkbtn" id="adv-toggle">Advanced options ▾</button>
       <button type="button" class="linkbtn" id="help-toggle">Search syntax</button>
+      <button type="button" class="linkbtn" id="refine-toggle" aria-controls="facets" aria-expanded="false">Refine ▾</button>
     </div>
     <div id="helpwrap"></div>
     <div id="advwrap" hidden><div id="adv" class="adv"></div></div>
-    <div id="summary"></div>
-    <div id="facets" class="facets"></div>
-    <div id="results" aria-live="polite"></div>
-    <div class="pager" id="pager"></div>
+    <div class="slayout">
+      <aside id="facets" class="facets" aria-label="Refine"></aside>
+      <div class="smain">
+        <div id="summary"></div>
+        <div id="results" aria-live="polite"></div>
+        <div class="pager" id="pager"></div>
+      </div>
+    </div>
   </section>
 
   <!-- ============ ANALYTICS ============ -->
   <section id="view-stats" class="view" hidden>
-    <h2 class="stats-title">Crawler analytics <span class="meta small">· last 30 days at most</span></h2>
     <div class="stats-head">
       <div class="ctrls">
+        <h2 class="stats-title">Crawler analytics <span class="meta small">· last 30 days at most</span></h2>
         <div class="range" role="group" aria-label="Time range">
           <button data-r="900">15 min</button>
           <button data-r="3600">1 h</button>
@@ -76,7 +81,7 @@
     <div class="grid" id="charts"></div>
   </section>
 
-  <!-- ============ ADMIN (Ctrl+Alt+A) — built by admin.js ============ -->
+  <!-- ============ ADMIN (Ctrl+Alt+A or the URL /#admin) — built by admin.js ============ -->
   <section id="view-admin" class="view" hidden></section>
 </main>
 

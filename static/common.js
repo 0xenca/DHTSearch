@@ -68,6 +68,13 @@ async function api(path) {
 const store = { get(k) { try { return localStorage.getItem(k); } catch { return null; } },
                 set(k, v) { try { localStorage.setItem(k, v); } catch {} } };
 
+/* ---------- header height -> --top-h (sticky table heads and toolbars sit right under the header) ---------- */
+(function topHeight() {
+  const top = document.querySelector(".top");
+  if (!top || !window.ResizeObserver) return;
+  new ResizeObserver(() => document.documentElement.style.setProperty("--top-h", top.offsetHeight + "px")).observe(top);
+})();
+
 /* ---------- theme ---------- */
 (function theme() {
   const t = store.get("theme");

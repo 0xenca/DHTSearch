@@ -6,11 +6,14 @@ window.INITIAL_HASH = location.hash;              // setTab rewrites it; admin.j
 let currentTab = "search";
 window.adminUnlocked = false;                     // set by admin.js after checking the session on the server
 function setTab(tab) {
+  // /#admin without a session (e.g. typed on a phone, which has no Ctrl+Alt+A): ask for the password (admin.js)
+  if (tab === "admin" && !window.adminUnlocked && window.askAdmin) window.askAdmin();
   currentTab = tab === "stats" ? "stats" : tab === "admin" && window.adminUnlocked ? "admin" : "search";
   for (const b of document.querySelectorAll(".tabs button")) b.setAttribute("aria-selected", b.dataset.tab === currentTab);
   $("#view-search").hidden = currentTab !== "search";
   $("#view-stats").hidden = currentTab !== "stats";
   $("#view-admin").hidden = currentTab !== "admin";
+  document.body.dataset.tab = currentTab;
   if (location.hash.slice(1) !== currentTab && !(currentTab === "search" && !location.hash)) history.replaceState(null, "", location.pathname + location.search + "#" + currentTab);
   onTabChange();
 }
@@ -139,6 +142,11 @@ function syncForm() {
 }
 $("#adv-toggle").onclick = () => { $("#advwrap").hidden = !$("#advwrap").hidden; store.set("advOpen", $("#advwrap").hidden ? "0" : "1"); syncForm(); };
 $("#help-toggle").onclick = () => { $("#help").hidden = !$("#help").hidden; };
+// phones: the refine groups (facets) fold behind "Refine" so the results start near the top
+$("#refine-toggle").onclick = () => {
+  const open = $("#facets").classList.toggle("open");
+  $("#refine-toggle").setAttribute("aria-expanded", open); $("#refine-toggle").textContent = open ? "Refine ▴" : "Refine ▾";
+};
 
 /* ---------- active filter chips ---------- */
 function sizeLabel(v) { return fmtBytes(v); }

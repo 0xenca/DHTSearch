@@ -1,6 +1,6 @@
 "use strict";
 /* admin.js — admin panel.
-   Shortcut: Ctrl+Alt+A (on Mac ⌃⌥A). Opens the password dialog; the password is checked ON THE SERVER,
+   Shortcut: Ctrl+Alt+A (on Mac ⌃⌥A), or the URL /#admin (phones). Opens the password dialog; the password is checked ON THE SERVER,
    which returns a session cookie. This file only renders: without a session, the /api/admin/* API answers 401. */
 (function () {
   const HAS_PANEL = !!document.getElementById("view-admin");
@@ -68,10 +68,15 @@
     if (e.ctrlKey && e.altKey && !e.shiftKey && !e.metaKey && e.code === "KeyA") { e.preventDefault(); openLogin(); }
   });
 
+  // The URL /#admin is the way in on a phone (no keyboard shortcut there): it opens the panel with a session, else the
+  // password dialog. Nothing visible advertises the panel. The torrent page sends /torrent/…#admin to /#admin.
+  window.askAdmin = openLogin;
+  if (!HAS_PANEL && location.hash === "#admin") { location.replace("/#admin"); return; }
+  const wantsAdmin = () => window.INITIAL_HASH === "#admin" || location.hash === "#admin";
   req("GET", "/api/admin/me").then(r => {
-    if (!r.admin) return;
+    if (!r.admin) { if (HAS_PANEL && wantsAdmin()) openLogin(); return; }
     unlock();
-    if (HAS_PANEL && (window.INITIAL_HASH === "#admin" || location.hash === "#admin")) setTab("admin");
+    if (HAS_PANEL && wantsAdmin()) setTab("admin");
   }).catch(() => {});
 
   if (!HAS_PANEL) return;
@@ -413,8 +418,10 @@
     const infoBody = h("tbody", null, h("tr", { class: "grp" }, h("th", { colspan: "5" }, "Installer only (run install.sh to change)")),
       [["Install directory", info.install_dir], ["Data directory", info.data_dir], ["Service user", info.service_user], ["Version", info.version],
        ["Firewall · backup", "asked by install.sh"]].map(([l, v]) => h("tr", null, h("td", null, l), h("td", { class: "mono small", colspan: "4" }, v || "—"))));
-    E.setBox.replaceChildren(h("div", { class: "tscroll" }, h("table", { class: "data adm-set" },
-      h("thead", null, h("tr", null, ["Setting", "Value", "Applies", "Source", "Suggestion"].map(x => h("th", null, x)))), ...groups, infoBody)));
+    // one table per group, laid out side by side on wide screens (4.11)
+    const head = () => h("thead", null, h("tr", null, ["Setting", "Value", "Applies", "Source", "Suggestion"].map(x => h("th", null, x))));
+    E.setBox.replaceChildren(h("div", { class: "adm-setgrid" },
+      [...groups, infoBody].map(body => h("div", { class: "tscroll" }, h("table", { class: "data adm-set" }, head(), body)))));
     mark();
     const log = d.autotune_log || [];
     E.autoLog.replaceChildren(log.length ? h("div", { class: "tscroll" }, h("table", { class: "data" },
