@@ -22,6 +22,7 @@ import time
 from collections import Counter, OrderedDict
 
 from .bencode import decode, encode
+from .utp import is_utp
 
 K = 8
 QUERY_TIMEOUT = 4.0
@@ -233,6 +234,7 @@ class Node(asyncio.DatagramProtocol):
         self.ext_ip = None
         self.stats = Counter()                  # q_in_<type>, q_out_<type>, r_in, timeouts, errors_in, dropped, bytes_in/out
         self.closed = False
+        self.utp = None                         # utp.Mux sharing this socket (uTP datagrams go to it)
 
     # -------------------------------------------------------------- transport
     def connection_made(self, transport):
@@ -260,11 +262,20 @@ class Node(asyncio.DatagramProtocol):
             return
         self.stats["bytes_out"] += len(data) + 28
 
+    def send_raw(self, data, addr):
+        """A datagram that is not KRPC (uTP) through the same socket."""
+        if self.transport is None or self.closed:
+            raise OSError("socket closed")
+        self.transport.sendto(data, addr)
+
     def datagram_received(self, data, addr):
-        self.stats["bytes_in"] += len(data) + 28
         addr = (addr[0], addr[1])
         if not is_global(addr[0], self.allow_private):
             return
+        if self.utp is not None and data[:1] != b"d" and is_utp(data):
+            self.utp.datagram_received(data, addr)
+            return
+        self.stats["bytes_in"] += len(data) + 28
         try:
             msg = decode(data)
         except ValueError:

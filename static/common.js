@@ -123,7 +123,7 @@ const ROLE_HELP = {
   "0": "Connected, without the complete torrent.",
   "-1": "We only know it is in the swarm (DHT or announce), not whether it has the complete torrent.",
 };
-const PEER_SRC = { c: "connected", d: "DHT get_peers", a: "announce_peer" };
+const PEER_SRC = { c: "connected", d: "DHT get_peers", a: "announce_peer", x: "peer exchange (PEX)" };
 function roleChip(role) {
   return h("span", { class: "chip role r" + role, title: ROLE_HELP[role] }, role === 1 ? "Seeder" : role === 0 ? "Leecher" : "?");
 }

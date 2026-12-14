@@ -603,7 +603,6 @@ def run(store, p):
         else:
             cands = res[0][0] if len(res) == 1 else np.unique(np.concatenate([s for s, _ in res]))
             maybe = {}
-            have = set()
             for _, m in res:
                 for d, chk in m.items():
                     maybe.setdefault(d, []).append(chk)

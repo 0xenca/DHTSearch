@@ -1,7 +1,6 @@
 """4.12: last sign of life (alive_at), the dead-torrent purge and its backfill. No network."""
 import hashlib, os, sys, tempfile, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-import numpy as np
 import settings as SET
 import tools
 from store import DEAD_MISS, Store

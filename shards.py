@@ -149,7 +149,7 @@ class _RemotePeers:
         self.known = {}                          # ih -> [(ip, port)] handed over with a re-scan
 
     def note(self, ih, ip, port=0, role=-1, client="", src="c", now=None):
-        if not self.enabled or (src == "d" and not self.keep_dht):
+        if not self.enabled or (src in ("d", "x") and not self.keep_dht):
             return
         self.rs.ev.append(("P", ih, ip, int(port or 0), role, client, src))
 
@@ -183,6 +183,7 @@ class RemoteStore:
         self.stats = _RemoteStats()
         self.seen = _LRU(int(lru_max))
         self.hp = {}                             # ih -> peers that announced it (fetch probes)
+        self.np = {}                             # ih -> number of pieces (re-scans: seeders told by their bitfield)
         self.sent_counters = Counter()           # running totals already sent (snapshot figures)
 
     def add_hash(self, ih, src, prio=False, peer=None):
@@ -214,6 +215,9 @@ class RemoteStore:
 
     def hash_peers(self, ih):
         return self.hp.pop(ih, [])
+
+    def num_pieces(self, ih):
+        return self.np.pop(ih, 0)
 
     # the engine's own _fill_probes is replaced by the coordinator's assignments
     def next_forced(self):
@@ -263,6 +267,7 @@ class Link:
                 eng._start_job(ih, kind)
             st.hp.pop(ih, None)                  # the engine took them at the start (or the probe did not start):
             st.peers.known.pop(ih, None)         # never kept beyond that
+            st.np.pop(ih, None)
             if ih not in eng.jobs:               # could not start: the engine already reported failed/deferred
                 self.assigned.discard(ih)
                 self._ended.append(ih)
@@ -273,12 +278,15 @@ class Link:
         k = msg[0]
         eng = self.eng
         if k == "jobs":
-            for ih, kind, peers in msg[1]:
+            for job in msg[1]:
+                ih, kind, peers = job[:3]
                 self.assigned.add(ih)
                 if kind == "fetch":
                     self.store.hp[ih] = [tuple(p) for p in peers]
                 else:
                     self.store.peers.known[ih] = [tuple(p) for p in peers]
+                    if len(job) > 3 and job[3]:
+                        self.store.np[ih] = int(job[3])
                 self.queue.append((ih, kind))
         elif k == "cfg":
             for key, v in msg[1].items():
@@ -745,9 +753,13 @@ class ShardedCrawler(threading.Thread):
                 elif t == "u":
                     st.update_health(e[1], e[2], e[3], e[4], e[5], detail=e[6])
                     d = e[6] or {}
-                    if d.get("cs", 0):           # health_checks / health_checks_reached are counted by the Store
-                        st.counters["scans_seeded"] += 1
-                        st.counters["seeds_reached"] += int(d["cs"])
+                    c = st.counters              # since 5.0 (the Store's health_checks* also count ≤ 4.12)
+                    c["scans"] += 1
+                    if d.get("ci", 0) or d.get("cs", 0) or d.get("cp", 0):
+                        c["scans_reached"] += 1
+                    if d.get("cs", 0):
+                        c["scans_seeded"] += 1
+                        c["seeds_reached"] += int(d["cs"])
                 elif t == "f":
                     st.mark_failed(e[1])
                 elif t == "d":
@@ -820,14 +832,16 @@ class ShardedCrawler(threading.Thread):
                 if kind == "fetch":
                     break
                 continue
+            np_ = 0
             if kind == "fetch":
                 peers = [p for p in st.hash_peers(ih) if is_global(p[0])]
             else:
                 peers = known_peers(st, ih)
+                np_ = st.num_pieces(ih)
                 n_ref += 1
             busy.add(ih)
             w.inflight[ih] = kind
-            out[w.i].append((ih, kind, peers))
+            out[w.i].append((ih, kind, peers, np_))
         for w in alive:
             if out[w.i] and not self._send(w, ("jobs", out[w.i])):
                 self._lost(w, "send failed")

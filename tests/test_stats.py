@@ -1,5 +1,5 @@
 """Tests for stats.py: HyperLogLog, multi-resolution aggregation, persistence and migration."""
-import json, os, random, sys, tempfile, time
+import json, os, sys, tempfile, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import stats as S
 from stats import HLL, Stats

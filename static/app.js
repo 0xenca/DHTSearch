@@ -826,7 +826,7 @@ function connsTable(d) {
   const c = d.c, lv = d.lv, g = n => c[n] || 0;
   const pct = (a, b) => b ? fmtDec(100 * a / b) + " %" : "—";
   const okFail = (ok, fail) => `${fmtNum(g(ok))} ok · ${fmtNum(g(fail))} failed (${pct(g(ok), g(ok) + g(fail))})`;
-  const scans = g("health_checks");
+  const scans = g("scans");                    // counted by the coordinator since 5.0 (health_checks also covers older versions)
   const rows = [
     ["uTP connections", okFail("conn_utp_ok", "conn_utp_fail"), "Outgoing uTP (BEP 29, over the DHT UDP port): tried first"],
     ["TCP connections", okFail("conn_tcp_ok", "conn_tcp_fail"), "Outgoing TCP: when uTP gets no answer, or the peer only speaks TCP"],
@@ -834,8 +834,8 @@ function connsTable(d) {
     ["Incoming uTP (total)", fmtNum(g("incoming_utp")), "Peers that connected to us over uTP (often behind NAT)"],
     ["PEX messages", fmtNum(g("pex_msgs")), "Peer exchange (BEP 11): connected peers telling us about other peers"],
     ["Peers learnt by PEX", `${fmtNum(g("pex_peers"))} · ${fmtNum(g("pex_connects"))} connected`],
-    ["Health measurements", fmtNum(scans)],
-    ["…reaching some peer", pct(g("health_checks_reached"), scans)],
+    ["Health measurements (since 5.0)", fmtNum(scans)],
+    ["…reaching some peer", pct(g("scans_reached"), scans)],
     ["…reaching a seeder", pct(g("scans_seeded"), scans)],
     ["Seeders reached per measurement", scans ? fmtDec(g("seeds_reached") / scans) : "—"],
     ["Metadata probes ended: nobody accepted", pct(g("fail_noconnect"), g("metadata_ok") + g("fail_nopeers") + g("fail_noconnect") + g("fail_nometa")),

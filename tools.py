@@ -142,7 +142,7 @@ def export_v3(dst, apply, legacy_categories=False):
 def upgrade(dst, quiet=False):
     """Brings a data directory up to this version, offline (service stopped). Everything is idempotent:
       · <= 3.x journal -> 4.x files (as on the first start)
-      · 5.0: libtorrent's DHT state files (dht_state.bin, dht_state-<i>.bin) removed: the engine keeps dht_own-<i>.bin
+      · 5.0: libtorrent's DHT state files (dht_state.bin, dht_state-<i>.bin) removed: the engine keeps dht_own[-<i>].bin
       · 4.12: last sign of life of every torrent (alive_at, for the dead-torrent purge; header alive_backfill = 1)
       · 4.5: confirmed seeders/peers of every torrent from its latest breakdown in health.bin (state.bin header gets
         conf_backfill = 1); uptime runs of the last 30 days rebuilt from the 5-min history; history_h1.jsonl removed."""

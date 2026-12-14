@@ -113,8 +113,9 @@ cr._send = lambda w, msg: sent.append(msg) or True
 assert st2.request_refresh([H(2), H(5), "0" * 40, H(2)]) == 2
 cr._fill()
 jobs = sent[0][1]
-assert sent[0][0] == "jobs" and [(ih, k) for ih, k, _ in jobs[:2]] == [(H(2), "refresh"), (H(5), "refresh")], sent
-print("crawler: forced refresh handed out first: OK")
+assert sent[0][0] == "jobs" and [(ih, k) for ih, k, *_ in jobs[:2]] == [(H(2), "refresh"), (H(5), "refresh")], sent
+assert jobs[0][3] == st2.num_pieces(H(2)), "re-scans carry the number of pieces (seeders told by their bitfield)"
+print("crawler: forced refresh handed out first, with its number of pieces: OK")
 
 # ---------------------------------------------------------------- API
 import app as A

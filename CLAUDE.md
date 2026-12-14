@@ -1,6 +1,6 @@
 # CLAUDE.md — working notes for this repository
 
-DHT Search: a BitTorrent DHT crawler (libtorrent 2.x) that indexes torrent metadata, measures the health of every swarm
+DHT Search: a BitTorrent DHT crawler (own pure-Python engine, `pyengine/`; no libtorrent since 5.0) that indexes torrent metadata, measures the health of every swarm
 periodically and serves a search web + analytics (Flask, vanilla JS). Built to run for months in a small container
 (hundreds of MB of RAM, millions of torrents). User-facing documentation is `README.md`; version history is `CHANGELOG.md`.
 
@@ -42,23 +42,22 @@ Never write public domains, deployment hosts/IPs, admin passwords or any other c
 ## Running
 
 ```bash
-pip install flask numpy regex          # + libtorrent>=2.0.9 for the real crawler (not needed by tests or demo)
+pip install -r requirements.txt        # flask numpy regex: the crawler engine is stdlib only
 python app.py --demo --port 8080       # synthetic data, no network: previews the whole UI
-python app.py --selftest               # libtorrent alert/scrape self-test (needs libtorrent)
+python app.py --selftest               # engine self-test on 127.0.0.1 (pyengine.selftest: MSE, DHT, metadata, uTP, PEX)
 python tools.py info|upgrade --data DIR
 for t in tests/test_*.py; do python "$t" || echo "FAIL $t"; done   # no network (127.0.0.1 only); test_migration_perf ~3 min
 ```
 Chromium + Playwright are useful to screenshot `--demo` (search, `/#stats`, `/torrent/<ih>`, light/dark, mobile).
-CI (`.github/workflows/tests.yml`) runs every `tests/test_*.py` except `test_migration_perf.py` without libtorrent.
+CI (`.github/workflows/tests.yml`) installs `requirements.txt` and runs every `tests/test_*.py` except `test_migration_perf.py`.
 
 ## Modules
 
 | File | Role |
 |---|---|
 | `app.py` | Flask app, routes (`/api/search`, `/api/torrent/<ih>`, `/api/stats`, `/api/history`, `/api/version`…), CLI flags, startup |
-| `shards.py` | Multi-core (4.8): `ShardedCrawler` (coordinator thread in the main process, same interface as `Crawler`), `worker_main`, `RemoteStore` (store facade inside a worker), `Link` (batches/telemetry), `WorkerCrawler`, `auto_workers`/`resolve_workers`/`worker_cfg`/`node_shard` |
-| `pyengine/` | Own engine (4.9, pure Python/asyncio, stdlib only): `bencode.py` (strict, bounded), `krpc.py` (DHT node, `Table`, `lookup`, BEP 42/51), `mse.py` (MSE/PE + RC4, `Stream`), `peerwire.py` (`Session`, `connect`, `accept`, ut_metadata, seeder bits), `trackers.py` (`Client`: batched UDP/HTTP scrape, UDP announce/stopped), `engine.py` (`OwnEngine`, `Job`, `extract`), `selftest.py` (127.0.0.1 checks + `FakeSeeder`/`SimpleJob`/`make_torrent` for tests) |
-| `crawler.py` | libtorrent session: DHT sampling (BEP 51), metadata probes, health probes (scrape + direct connection), records history points; adaptive re-scan share, adaptive probe timeout, failure reasons, CPU brake |
+| `shards.py` | The crawler (always, since 5.0): `ShardedCrawler` (coordinator thread in the main process: probe filling, adaptive share, telemetry, history points), `worker_main`, `RemoteStore` (store facade inside a worker), `Link` (batches/telemetry), `auto_workers`/`resolve_workers`/`worker_cfg`/`node_shard`, `is_global`/`known_peers`/`history_point` |
+| `pyengine/` | The crawler engine (4.9; the only one since 5.0; pure Python/asyncio, stdlib only): `bencode.py` (strict, bounded), `krpc.py` (DHT node, `Table`, `lookup`, BEP 42/51, uTP dispatch), `utp.py` (BEP 29: `Mux`, `UtpConn`, `listen`), `mse.py` (MSE/PE + RC4, `Stream`), `peerwire.py` (`Session`, `connect` (uTP/TCP race), `accept`, ut_metadata, ut_pex, seeder bits), `trackers.py` (`Client`: batched UDP/HTTP scrape, UDP announce/stopped), `engine.py` (`OwnEngine`, `Job`, `extract`), `selftest.py` (127.0.0.1 checks + `FakeSeeder`/`SimpleJob`/`make_torrent` for tests) |
 | `scraper.py` | Batch scrape thread (BEP 15 UDP, 70 hashes/packet): pre-scrape of pending hashes (promotion to `prio`) and light scan of dead/quiet/unanswered torrents |
 | `sysload.py` | `CpuMeter` (process CPU, cores from affinity + cgroup quota) and `LoopBrake` (crawler loop work → probe factor) |
 | `store.py` | The data store: columns + slots + WAL + checkpoint, health application, refresh schedule (`due()`), analytics, backfills |
@@ -87,8 +86,9 @@ CI (`.github/workflows/tests.yml`) runs every `tests/test_*.py` except `test_mig
 `conf_backfill`), `health-N.wal`, `health.bin` + `health.strings`, `index/`, `hashes.json(l)`, `hidden.json`, `stats.json`,
 `history_raw.jsonl`, `history_m5.jsonl`, `nodes.json`, `blocklist.txt`, `hidden_rules.json`, `peers.jsonl` (IPs: personal data),
 `ai.json`, `admin_secret.key` (secret), `settings.json` (panel settings), `admin_password.hash` (panel password, 0600),
-`autotune.jsonl`, `dht_state.bin` (single process / worker 0) and `dht_state-<i>.bin` (worker i, 4.8), `dht_own-<i>.bin`
-(own engine: bencoded node id + compact nodes; derived from `state_file` by replacing `dht_state`, never libtorrent's file).
+`autotune.jsonl`, `dht_own.bin` (worker 0) / `dht_own-<i>.bin` (worker i): bencoded node id + compact nodes; `worker_cfg` still names
+`state_file` `dht_state[-i].bin` and the engine replaces `dht_state` by `dht_own`. libtorrent's `dht_state*.bin` (≤ 4.12) are deleted by
+`tools.py upgrade` (`libtorrent_state_removed`).
 `compact.request` (admin asked for a compaction; run by `app.main` before the Store opens), `compact.last.json` (last report),
 `.compact/` and `.precompact/` (only while compacting: new files / old files until verified, the latter kept with `--keep`).
 `history_h1.jsonl` belongs to ≤ 4.4 and is deleted.
@@ -119,10 +119,11 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   Scan base = `checked_at`, else `health_at` (`records.scan_base`): the batch scrape updates `health_at` but must never postpone scans.
 - `store.scan_priority(docs, now)` = (now − due) / interval, +1 when `ann_at > checked_at`, ≥ `ANNOUNCE_MIN_GAP` 1 h since the scan
   and not alive/weak. `_due_refill` keeps the top 512 and counts `overdue_n`; `ann_at` is set in `add_hash` (indexed, src announce).
-- Crawler: re-scan target = `max_probes_now()` × `records.adaptive_share(refresh_share, refresh_share_max, overdue_n, live_count)`
+- Coordinator (`ShardedCrawler`): re-scan target = `max_probes_now()` × `records.adaptive_share(refresh_share, refresh_share_max, overdue_n, live_count)`
   (base at ≤ 2 % overdue, max at ≥ 20 %); `max_probes_now` = max_probes × mem_factor × brake.factor. Re-scans connect to
-  `_known_peers` (announcers or seeders seen < 24 h, ≤ 8). Fetch timeout = `probe_timeout_now` (1.5 × p95 of the last 400
-  successes, 30 s … `--probe-timeout`, fixed until 100). Failures: `fail_nopeers` / `fail_noconnect` / `fail_nometa`.
+  `shards.known_peers` (announcers or seeders seen < 24 h, ≤ `KNOWN_CONNECT_MAX` 8). Fetch timeout = engine `probe_timeout_now` (1.5 × p95
+  of the last 400 successes, 30 s … `--probe-timeout`, fixed until 100; the coordinator shows the workers' mean). Failures:
+  `fail_nopeers` / `fail_noconnect` / `fail_nometa`.
 - Batch scrape (`scraper.py`): `store.prescrape_candidates` marks `HashState.ps` = 1 (asked), `prescrape_result` sets 2 and enqueues in
   `prio`; `store.light_candidates` walks the catalogue with a cursor (≤ 4 chunks per call, one lap at most, rests 5 min after an
   empty lap); `store.update_light` → `_apply_light` (claims, health_at, src; never history, confirmed figures or checked_at).
@@ -162,22 +163,30 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
 
 ## Worker processes (4.8, `shards.py`)
 
-- `app.py`: `n = resolve_workers(args.workers, cores, budget)`; n ≤ 1 → `crawler.Crawler` (unchanged, used by tests/demo/small hosts),
-  else `ShardedCrawler(store, ccfg, n)`. Auto = `clamp(cores − 1, 1, 8)` and ≤ budget_mb // 150 (`MB_PER_WORKER`); setting `workers` 0–16.
+- `app.py` always runs `ShardedCrawler(store, ccfg, n)` with `n = resolve_workers(args.workers, cores, budget)` ≥ 1 (5.0: no in-process
+  crawler). Auto = `clamp(cores − 1, 1, 8)` and ≤ budget_mb // 150 (`MB_PER_WORKER`); setting `workers` 0–16. `--engine` and
+  `--dht-announce` (≤ 4.12 units) are accepted hidden and ignored (`--engine` logs a warning); `settings.OBSOLETE` = keys of an old
+  `settings.json` skipped silently (`engine`).
 - Processes use the **spawn** context + `Pipe`. Workers never import the Store or numpy. Worker i: port `port + i`, `state_file`
-  `dht_state-i.bin` (worker 0: `dht_state.bin`), `SPLIT_KEYS` (`connection_speed`, `connections_limit`, `sample_qps`, `max_probes`) split /N,
-  `alert_wait_ms` 100. BEP 51 nodes sharded by `crc32(addr) % N` (`WorkerCrawler._add_node`); seed nodes sent sharded at spawn.
-- **Engine contract** (what a worker runs, `ENGINES` or "module:Class"): `Engine(store, cfg)` with `run`, `stop`, `_start_job(ih, kind)`,
-  `jobs`, `live`, `tracker_stats`, `brake`, `apply_setting`, `set_memory_pressure`, `snapshot`; it must call `self._tick(now)` every loop
-  iteration (the worker sets it to `Link.tick`). `crawler.Crawler` satisfies it; `tests/fake_engine.py` is a minimal one.
+  `dht_state-i.bin` (worker 0: `dht_state.bin`; the engine stores `dht_own…`), `SPLIT_KEYS` (`connection_speed`, `connections_limit`,
+  `sample_qps`, `max_probes`) split /N. BEP 51 nodes sharded by `node_shard` = `crc32(addr) % N` (engine `_add_node`); seed nodes sent
+  sharded at spawn.
+- **Engine contract** (what a worker runs: `shards.ENGINE` = `pyengine.engine:OwnEngine`, or cfg `engine_class` "module:Class" in
+  tests): `Engine(store, cfg)` with `run`, `stop`, `_start_job(ih, kind)`, `jobs`, `live`, `tracker_stats`, `brake`, `apply_setting`,
+  `set_memory_pressure`, `snapshot`; it must call `self._tick(now)` every loop iteration (the worker sets it to `Link.tick`).
+  `tests/fake_engine.py` is a minimal one.
 - `RemoteStore` turns every store write into an ordered event: `h` add_hash (LRU dedup: only 1st and 2nd sighting travel, later ones are
   counted as `hash_events`), `m` save_torrent, `u` update_health, `f` mark_failed, `d` defer_refresh, `n` note_node, `p` note_peer,
-  `P` peers.note. Reads return what the job carried (`hp` known peers) or None.
-- Messages main → worker: `jobs` [(ih, kind, peers)], `cfg`, `mem`, `q` (length of the main `other` queue: BEP 51 back-pressure), `stop`.
+  `P` peers.note (src d/x dropped in the worker unless `keep_dht`). Reads return what the job carried (`hp` known peers, `np` number
+  of pieces via `num_pieces(ih)`, popped) or None.
+- Messages main → worker: `jobs` [(ih, kind, peers, num_pieces)] (num_pieces = `Store.num_pieces(ih)` for re-scans, else 0; 3-tuples
+  still accepted), `cfg`, `mem`, `q` (length of the main `other` queue: BEP 51 back-pressure), `stop`.
   Worker → main: `b` batches (ev, cnt deltas, ended, aborted, traffic, live every `LIVE_S` 2 s, trk) every `FLUSH_S` 0.2 s, `bye`.
 - Coordinator (`ShardedCrawler.run`): `_apply` (events to the Store; `P` with src a/d only when the ih is in flight or indexed), `_fill`
   (global `_fill_probes` logic every `FILL_S`; per-worker cap = split(max_probes_now, alive) × worker cpu_brake; own `dispatch` brake),
-  `_aggregate` (sums; CPU = own + workers; loop = max; mem = own + `child_mem_mb()`), `_record_point` via `crawler.history_point`.
+  `_aggregate` (sums; CPU = own + workers; loop = max; mem = own + `child_mem_mb()`), `_record_point` via `shards.history_point`.
+  `_apply` also counts `scans`, `scans_reached` (ci/cs/cp > 0), `scans_seeded`, `seeds_reached` (5.0; the analytics `conns` card divides
+  by `scans`, not by the Store's lifetime `health_checks`).
 - A dead worker: in-flight fetch probes → `Store.requeue_probe` (status probing → pending, front of the queue, `probes_requeued`),
   restart after 5 s doubling to 300 s (`worker_restarts`). `stop()` blocks ≤ 60 s while workers save their DHT state, then kills.
 - `memguard.check` adds `crawler.child_mem_mb()`. Gauges `workers`, `dispatch_ms`. `live.workers` = per-worker rows (port, alive,
@@ -186,8 +195,8 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   probes `clamp(125·cores, 150, 600·W)` ≤ budget, attempts/s `clamp(40·cores, 30, 300·W)`, connections `clamp(3·budget, 3000, 6000·W)`.
   `install.sh` validates the DHT range (≤ 65535, not the web/AI port, UDP free) and opens it (ufw `a:b`, firewalld `a-b`).
 - Tests: `tests/test_shards.py` runs 3 real worker processes with `tests/fake_engine.py` (ports 7000–7002, no network).
-- Memory (4.10): `worker_cfg` adds the shared caps (`SHARED_CAPS`: `nodes_max` 30 000, `dht_max_torrents` 1000, `alert_queue_size`
-  2000 split /N with minimums; `dht_max_peers` per torrent) and `lru_max` (`LRU_MAX // N`, ≥ `LRU_MIN`); `_LRU` keys are 20 bytes.
+- Memory (4.10): `worker_cfg` adds the shared caps (`SHARED_CAPS`: `nodes_max` 30 000, `dht_max_torrents` 1000, split /N with
+  minimums) and `lru_max` (`LRU_MAX // N`, ≥ `LRU_MIN`); `_LRU` keys are 20 bytes.
   `Link.tick` drops `hp`/`peers.known` once a probe started; a `mem` level ≥ 1 makes the worker `gc.collect()` + `trim()`.
   Telemetry `live.diag` = `mem_diag(eng, store, link)` (+ engine `mem_diag()`), logged every `DIAG_S` 600 s as `w<i> … memory:`.
   Recycling: `set_memory_budget` (called by `MemGuard.check` with the effective budget) → `worker_cap_mb` = (budget ×
@@ -195,8 +204,8 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   biggest at critical, ≤ 1 per `RECYCLE_GAP`; `_lost` restarts a recycled worker at once (not counted in `restarts`), kill after
   `RECYCLE_STOP_WAIT`. Counter `worker_recycles`; rows carry `recycles`, `cap_mb`.
 - Memory trend (4.10.1): `Link.periodic_trim` (every `TRIM_S` 60 s in `flush`: `gc.collect()` + `trim()`, RssAnon before/after →
-  diag `trim_last_kb`, `trim_freed_mb`, `gc_objects`). `crawler.LT_MEM_METRICS` (session counters copied to `lt_gauges` in
-  `_on_session_stats`) go into `Crawler.mem_diag` as `lt_*`. Coordinator `_mem_trend` (every `LIVE_S`, one sample per `TREND_S`,
+  diag `trim_last_kb`, `trim_freed_mb`, `gc_objects`; engine `mem_diag()` adds its structure sizes, `utp_conns` included).
+  Coordinator `_mem_trend` (every `LIVE_S`, one sample per `TREND_S`,
   `TREND_N` = 1 h; `Worker.finished` counts ended probes, reset with `trend` on spawn) → `w.mb_h` (after `TREND_MIN_S`), live
   `workers_mb_h`, `kb_per_probe` (≥ 100 probes), `trim_freed_mb`; `/api/stats` `memory.*` via `app._workers_trend`. Rows carry
   `mb_h`, `finished`, `diag` = `_public_diag` (numbers only: **mem_diag must hold counts only, never addresses or hashes**: it is
@@ -209,38 +218,51 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
 - `advisor.memory_verdict`: leak (any recycle, workers' hourly growth, or 8 h slope > `LEAK_MB_H` × budget per hour) vs ram (guard high > 10 % of 24 h or
   worker cap < `WORKER_MB_TYPICAL`) vs ok; a leak suppresses the "Larger memory budget" suggestion.
 
-## Own engine (4.9, `pyengine/`)
+## Crawler engine (4.9, `pyengine/`; the only engine since 5.0)
 
-- Setting `engine` (`settings.CHOICES`: libtorrent | own | mixed; str with choices → `<select>` in the panel; restart; `--engine`,
-  `TS_ENGINE`, installer question + `parse_panel` + `--engine` in the unit). `app.py` uses `ShardedCrawler` whenever engine ≠ libtorrent
-  (own only runs in workers; libtorrent not required for `own`). `shards.engine_of(setting, i)`: mixed → odd workers own;
-  `resolve_workers(…, engine)` gives ≥ 2 for mixed; "module:Class" strings pass through (tests). `shards.ENGINES["own"]` =
-  `pyengine.engine:OwnEngine`.
+- 5.0 removed libtorrent (`crawler.py`, `WorkerCrawler`, the `engine` setting, per-engine counters `eng_*`, `live.engines`, the Engines
+  card, `advisor.engine_comparison`, python3-libtorrent in install.sh/CI). Do not reintroduce engine choice without a reason.
 - `OwnEngine` is a `threading.Thread` subclass (do not name methods like Thread internals: `_bootstrap`, `_stop`… → `_dht_bootstrap`).
-  `run()` = `asyncio.run(_main)`: UDP DHT node on `port`, tracker UDP socket (ephemeral), TCP server on `port`; every `TICK` 0.05 s:
-  `_service_jobs`, `_connect_round` (token bucket `connection_speed`/s, `connections_limit` × mem factor, ≤ `JOB_CONNS` 12 open and
-  `JOB_ATTEMPTS` 100 per probe, round-robin), `_flush_scrapes`, `_sample_nodes`, `self._tick(now)`; loop work + event-loop lag feed
-  the `LoopBrake`. Constants shared with `crawler.py` are copied (importing crawler would load libtorrent): keep them in step.
-- Job rules mirror `Crawler`: fetch timeout `probe_timeout_now`, refresh `finish_at = start + refresh_window`, metadata →
-  `finish_at` 1/4/`health_window` s, `nopeer_giveup`, `_fail_reason`, `meta_t_*`, one re-lookup after `RELOOKUP_S` without candidates.
+  `run()` = `asyncio.run(_main)`: UDP DHT node on `port` (also uTP: `self.utp = node.utp = utp.Mux(node.send_raw, _on_incoming_utp)`),
+  tracker UDP socket (ephemeral), TCP server on `port`; every `TICK` 0.05 s: `_service_jobs`, `_connect_round` (token bucket
+  `connection_speed`/s, `connections_limit` × mem factor, ≤ `JOB_CONNS` 12 open and `JOB_ATTEMPTS` 100 per probe, round-robin),
+  `_flush_scrapes`, `_sample_nodes`, `self._tick(now)`; loop work + event-loop lag feed the `LoopBrake`. cfg `utp` False = TCP only.
+- Job rules: fetch timeout `probe_timeout_now`, refresh `finish_at = start + refresh_window`. Tracker answers (all in: +1 s, else +4 s)
+  and, for fetches, the metadata (+1/4/`health_window` s; `finish_at` capped at now + `health_window`) set `settle_at`; `_settled`
+  ends the probe after `settle_at` only when nothing is queued/open and no lookup runs, or `SETTLE_MIN_S` 6 s since the start (5.0:
+  before, the probe ended 1 s after the trackers, cutting connections still opening). Re-scans never shorten on metadata.
+  `nopeer_giveup`, `_fail_reason`, `meta_t_*`, one re-lookup after `RELOOKUP_S` without candidates.
   Peers are keyed by (ip, port); `cs` = seeders, `cp` = reached − seeders, `ci` = reached (distinct during the probe). Roles are decided
-  at the end (`Session.seeder(num_pieces)`: have_all, full bitfield, lazy bitfield + have; without metadata `looks_seed_bits`).
-  ≤ `META_FETCHERS` 2 sessions fetch metadata at once; `Job.release` closes a session once its role is known.
+  at the end (`Session.seeder(num_pieces)`: have_all, full bitfield, lazy bitfield + have; without num_pieces `looks_seed_bits`).
+  Re-scans get `num_pieces` from the coordinator; `Job.meta_known()` (metadata, or a re-scan with num_pieces) → no metadata fetch and
+  sessions released once their role is known. ≤ `META_FETCHERS` 2 sessions fetch metadata at once; `Job.release` closes a session once
+  its role is known, but keeps a `ut_pex` peer ≤ `PEX_WAIT` 3 s for its first PEX message.
 - Candidates: `hash_peers` (fetch, `direct_connects`), `store.peers.peers_of` = known peers sent with a re-scan (`known_connects`),
-  DHT values (≤ 60, `dht_connects`, `P` src d), UDP tracker announce peers, announce_peer to our node for a running probe (front).
+  DHT values (≤ 60, `dht_connects`, `P` src d), UDP tracker announce peers, announce_peer to our node for a running probe (front),
+  PEX (`Job.on_pex`: ≤ `PEX_MAX` 200 per probe, `pex_msgs`/`pex_peers`/`pex_connects`, `P` src x; `peers.py` `_SRC_BITS` x = 8).
 - DHT node: answers queries (rate cap `IN_QPS_MAX`), stores announced peers (≤ 2000 torrents × 100), token = sha1(secret+ip)[:8]
   rotated 5 min (HMAC-SHA256 since 4.10.2; MSE keeps SHA-1: the protocol mandates it); events `dht_get_peers` → add_hash get_peers, `dht_announce` → add_hash announce + note_peer + `P` src a,
   `dht_node` → `_add_node` (sharded with `node_shard`), `dht_query_in` (unsolicited = incoming), `dht_external_ip` (10 DISTINCT
-  voters; then BEP 42 id and table rebuild). Incoming (`live.incoming_connections`) = TCP in + unsolicited DHT queries.
-- peerwire `connect` always closes its socket and calls `job.on_closed` (also when cancelled at job end); MSE first then plain once
-  (`encryption` cfg: prefer | plain | require). `Stream.read_exactly` is safe to time out and retry (partial data stays buffered).
-- Per-engine counters (coordinator `_apply`/`_fill`): `eng_<lt|own>_` + `ENGINE_COUNTERS` (metadata_ok, fail_*, probe_nopeers,
-  meta_t_*), `probes_fetch`/`probes_refresh`, `scans`, `scans_reached`, `scans_seeded`, `seeds_reached`; `live.engines` = per engine
-  {workers, cpu, probes, dht_nodes, rx/tx, mem_mb, incoming}. Analytics card `engines` (`enginesTable`); advisor
-  `engine_comparison` (≥ 500 finished fetches each, ≥ 10 points apart).
-- Tests: `tests/test_pyengine.py` (localhost only: fake seeders, fake UDP tracker, extra DHT nodes, engine thread with a
-  `RemoteStore`, and a `ShardedCrawler` with engine own + real Store finding the seeder through the DHT). `--selftest` runs
-  `pyengine.selftest.run()` first.
+  voters; then BEP 42 id and table rebuild). `krpc.datagram_received`: non-"d" datagrams that `utp.is_utp` go to `node.utp`.
+  Incoming (`live.incoming_connections`) = TCP in + uTP in + unsolicited DHT queries.
+- uTP (`utp.py`, 5.0): header `>BBHIIIHH`, initiator recv_id r / send_id r+1, SYN seq 1, acceptor random seq; STATE does not use a seq.
+  `UtpConn` is its own reader/writer (`read`, `write`, `drain`, `close`, `abort`, `get_extra_info`, `kind = "utp"`). LEDBAT cwnd
+  (100 ms target), RFC 6298 RTO, fast retransmit after dup acks (early retransmit with few packets), NewReno partial-ack resend while
+  `recover`; a closed window is probed only from `_tick` (1/s); data beyond `RECV_MAX + MSS` is not taken. `close()` = "closing":
+  queued data then a FIN (in `outq`, retransmitted), conn kept until all acked or `LINGER_S` 5 s (then RESET); `abort()` forgets at
+  once; `Mux.close` = FIN + abort. RESETs are matched by id, id ± 1 against `send_id`. Limits: `UTP_MAX` 2000 conns, `HALF_OPEN_MAX`
+  256, `HALF_OPEN_S` 10, `SYN_PER_IP` 20/s, `RESETS_PER_S` 200, `IDLE_S` 60; incoming only when `on_accept` says so (a probe runs and
+  there is room). Stats in `Mux.stats` (packets/bytes in/out, retransmits, syn_in/rejected, resets).
+- peerwire `connect` always closes its connection and calls `job.on_closed` (also when cancelled at job end); MSE first then plain once
+  (`encryption` cfg: prefer | plain | require). `_open`: uTP SYN first (unless the address is in `job.no_utp`), TCP joins after
+  `UTP_HEADSTART` 1 s or when uTP fails; first to connect wins; uTP that did not win = `on_transport(utp, False)` + `no_utp`. Counters
+  `conn_<utp|tcp>_<ok|fail>` (outgoing), live `<kind>_ok`. `Stream.read_exactly` is safe to time out and retry (partial data stays buffered).
+- Analytics card `conns` (`connsTable`): uTP/TCP ok/fail, incoming (TCP, uTP), PEX, scans reached/seeded, seeders per scan,
+  fail_noconnect share. Engine `_stats`: `incoming_utp`, `utp_conns`, `utp_half_open`, `utp_retransmits`, `utp_syn_rejected`.
+- Tests: `tests/test_utp.py` (two Muxes on 127.0.0.1, lossy/reordering sendto, windows, FIN/linger, RESET, incoming limits, SYN
+  timeout, peerwire race), `tests/test_pyengine.py` (localhost only: fake seeders (TCP and/or uTP, PEX), fake UDP tracker, extra DHT
+  nodes, engine thread with a `RemoteStore` (fetch, re-scan, PEX over uTP with num_pieces, incoming TCP and uTP), and a
+  `ShardedCrawler` + real Store finding the seeder through the DHT). `--selftest` runs `pyengine.selftest.run()`.
 
 ## Dead-torrent purge and compaction (4.12)
 

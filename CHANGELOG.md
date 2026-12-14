@@ -2,6 +2,27 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 5.0.0 — 2026-12-14
+
+libtorrent is gone: the crawler always runs its own pure-Python engine (`pyengine/`) in worker processes, now with **uTP**
+(BEP 29) and **peer exchange** (BEP 11). libtorrent leaked native memory on every probed torrent, and most of what it did better
+(reaching peers behind NAT or that only speak uTP) is now done here:
+- **uTP** shares the DHT port (nothing new to forward). Every connection starts with uTP; TCP joins after 1 s if uTP has not
+  connected, and the first to connect wins. Incoming uTP connections are accepted while a probe runs, with limits (≤ 256
+  half-open, ≤ 20 SYNs/s per address, no amplification).
+- **PEX**: peers tell us the peers they know; up to 200 per probe are tried.
+- **Re-scans** know the torrent's number of pieces, so seeders are told exactly by their bitfield and the metadata is not
+  downloaded again.
+- **Probes no longer end 1 s after the trackers answer**: they end early only when no connection is left to try or open, or
+  after 6 s. Before, a probe cut connections that were still opening, which made "reached nobody" far too common.
+- Analytics → System: the "Engines compared" card is replaced by **Peer connections** (uTP / TCP ok and failed, incoming TCP / uTP,
+  PEX, scans that reached somebody or a seeder).
+
+Install and upgrade: `install.sh` no longer asks for an engine nor installs python3-libtorrent; the virtualenv only needs
+`requirements.txt` (flask, numpy, regex). The `engine` setting is dropped (old `settings.json` files are read without error);
+`--engine` and `--dht-announce` in an old unit are accepted and ignored. `tools.py upgrade` deletes libtorrent's DHT state files
+(`dht_state*.bin`); the engine keeps `dht_own*.bin`. The data format does not change: 4.12 can read the data.
+
 ## 4.12.0 — 2026-12-14
 
 Dead torrents are deleted to leave disk for live ones. Every torrent now remembers when it last showed any sign of life

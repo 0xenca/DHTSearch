@@ -1424,6 +1424,21 @@ class Store:
             out["hd"] = hd
         return out
 
+    def num_pieces(self, ih):
+        """ceil(size / piece length) of an indexed torrent, 0 if unknown: a re-scan tells seeders by their bitfield.
+        (Padding files are not in `size`: a torrent with them gets a slightly low count, which still never calls a
+        seeder a leecher.)"""
+        with self.lock:
+            d = self.doc(ih)
+            if d < 0:
+                return 0
+            on, size = int(self.cols.c["on"][d]), int(self.cols.c["size"][d])
+        try:
+            pl = int((self.meta.read(on).get("r") or {}).get("piece_length") or 0)
+        except Exception:
+            return 0
+        return math.ceil(size / pl) if pl > 0 else 0
+
     def get(self, ih):
         """Full record for the API (hot fields from the columns + cold fields from disk)."""
         with self.lock:

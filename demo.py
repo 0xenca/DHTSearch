@@ -230,6 +230,8 @@ class DemoCrawler(threading.Thread):
                         self.store.counters["probes_prescraped"] += 1
                 cn = self.store.counters                             # Connections card (transport, PEX, seeders reached)
                 seeded = self.rng.randint(0, 1)
+                cn["scans"] += 2
+                cn["scans_reached"] += 1 + seeded
                 cn["scans_seeded"] += seeded
                 cn["seeds_reached"] += seeded * self.rng.randint(1, 6)
                 for k, lo, hi in (("conn_utp_ok", 1, 6), ("conn_utp_fail", 0, 5), ("conn_tcp_ok", 0, 4), ("conn_tcp_fail", 0, 6),

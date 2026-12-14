@@ -95,7 +95,7 @@ REQUIRED_FILES=(
   migrate_es.py packing.py peers.py records.py scraper.py search.py segindex.py settings.py shards.py slots.py stats.py store.py
   sysload.py textutil.py tools.py trackers.py verify.py version.py compact.py
   pyengine/__init__.py pyengine/bencode.py pyengine/engine.py pyengine/krpc.py pyengine/mse.py pyengine/peerwire.py
-  pyengine/selftest.py pyengine/trackers.py
+  pyengine/selftest.py pyengine/trackers.py pyengine/utp.py
   static/admin.js static/app.js static/common.js static/index.html static/style.css static/torrent.html static/torrent.js
 )
 missing_files() {   # missing_files DIR -> the required files DIR lacks, one per line

@@ -2,7 +2,7 @@
 Run: python tests/test_verify.py"""
 import os, socket, struct, sys, threading, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import parse_qs, urlsplit, unquote_to_bytes
+from urllib.parse import urlsplit, unquote_to_bytes
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import verify as V
 
