@@ -2,6 +2,8 @@
 import argparse, json, os, socket, subprocess, sys, tempfile, types
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
+# the checks below run "outside systemd" (no restart from the panel); CI runners are systemd services themselves
+os.environ.pop("INVOCATION_ID", None)
 import settings as SET
 
 # ---------------------------------------------------------------- SPEC and validation

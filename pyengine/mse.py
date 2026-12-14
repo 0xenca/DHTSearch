@@ -29,6 +29,7 @@ class MSEError(Exception):
 
 
 def _sha1(*parts):
+    # SHA-1 is what the MSE/PE protocol specifies (HASH('req1', S), 'keyA'/'keyB' RC4 keys…): other clients only speak this
     h = hashlib.sha1()
     for p in parts:
         h.update(p)

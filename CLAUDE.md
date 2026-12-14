@@ -226,7 +226,7 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
 - Candidates: `hash_peers` (fetch, `direct_connects`), `store.peers.peers_of` = known peers sent with a re-scan (`known_connects`),
   DHT values (≤ 60, `dht_connects`, `P` src d), UDP tracker announce peers, announce_peer to our node for a running probe (front).
 - DHT node: answers queries (rate cap `IN_QPS_MAX`), stores announced peers (≤ 2000 torrents × 100), token = sha1(secret+ip)[:8]
-  rotated 5 min; events `dht_get_peers` → add_hash get_peers, `dht_announce` → add_hash announce + note_peer + `P` src a,
+  rotated 5 min (HMAC-SHA256 since 4.10.2; MSE keeps SHA-1: the protocol mandates it); events `dht_get_peers` → add_hash get_peers, `dht_announce` → add_hash announce + note_peer + `P` src a,
   `dht_node` → `_add_node` (sharded with `node_shard`), `dht_query_in` (unsolicited = incoming), `dht_external_ip` (10 DISTINCT
   voters; then BEP 42 id and table rebuild). Incoming (`live.incoming_connections`) = TCP in + unsolicited DHT queries.
 - peerwire `connect` always closes its socket and calls `job.on_closed` (also when cancelled at job end); MSE first then plain once

@@ -12,6 +12,7 @@ IPv4 only. Everything received is untrusted: malformed messages are dropped, siz
 import asyncio
 import hashlib
 import heapq
+import hmac
 import ipaddress
 import os
 import random
@@ -224,7 +225,7 @@ class Node(asyncio.DatagramProtocol):
         self.pending = {}                       # tid -> (future, addr, timer)
         self._tid = random.randrange(65536)
         self.peers = OrderedDict()              # ih -> OrderedDict((ip, port) -> t)
-        self._secret = [os.urandom(8), os.urandom(8)]
+        self._secret = [os.urandom(16), os.urandom(16)]
         self._secret_at = time.time()
         self._in_window = [0.0, 0]
         self.contacted = OrderedDict()          # addresses we sent to recently (to tell unsolicited queries apart)
@@ -362,10 +363,11 @@ class Node(asyncio.DatagramProtocol):
 
     # -------------------------------------------------------------- incoming queries
     def _token(self, ip, secret=None):
-        return hashlib.sha1((secret or self._secret[0]) + ip.encode()).digest()[:8]
+        # opaque write token (BEP 5 leaves the function to the node): HMAC-SHA256 of the asker's IP with a rotating secret
+        return hmac.new(secret or self._secret[0], ip.encode(), hashlib.sha256).digest()[:8]
 
     def _token_ok(self, ip, tok):
-        return tok in (self._token(ip, self._secret[0]), self._token(ip, self._secret[1]))
+        return any(hmac.compare_digest(tok, self._token(ip, s)) for s in self._secret) if isinstance(tok, bytes) else False
 
     def _on_query(self, msg, addr):
         now = time.time()
@@ -377,7 +379,7 @@ class Node(asyncio.DatagramProtocol):
             self.stats["dropped"] += 1
             return
         if now - self._secret_at > TOKEN_ROTATE:
-            self._secret = [os.urandom(8), self._secret[0]]
+            self._secret = [os.urandom(16), self._secret[0]]
             self._secret_at = now
         tid, q, a = msg.get(b"t"), msg.get(b"q"), msg.get(b"a")
         if not isinstance(tid, bytes) or len(tid) > 16 or not isinstance(q, bytes) or not isinstance(a, dict):

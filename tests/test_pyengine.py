@@ -44,7 +44,7 @@ def free_port():
         p = u.getsockname()[1]
         t = socket.socket()
         try:
-            t.bind(("0.0.0.0", p))
+            t.bind(("127.0.0.1", p))
             return p
         except OSError:
             continue
