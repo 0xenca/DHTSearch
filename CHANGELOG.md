@@ -2,6 +2,20 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 4.12.0 — 2026-12-14
+
+Dead torrents are deleted to leave disk for live ones. Every torrent now remembers when it last showed any sign of life
+(new column `alive_at`: a seeder or leecher reached, DHT peers, trackers claiming peers, a DHT sighting or announce, indexing).
+Once a day the service deletes those with no sign of life for 60 days (setting "Delete dead torrents after (days)", 0 = never,
+at least 14; `--purge-dead-days`, `TS_PURGE_DEAD_DAYS`) that were also indexed that long ago, scanned again after their last sign
+of life and missed at least 3 scans in a row. Deleted torrents leave search at once; their disk space comes back with a
+**compaction**: Admin → Overview → "Dead torrents and disk" shows how many are deleted and how much compaction would free, and
+"Compact now" restarts the service, rewrites the data without them before serving and rebuilds the search index (systemd only).
+Also `tools.py compact --data DIR` (service stopped) and the installer, which offers it when ≥ 10 % are deleted (`TS_COMPACT=y`).
+Compaction checks the free disk first, verifies the result and puts the previous files back on any failure.
+Data: the new column is filled from what is already stored (`tools.py upgrade`, or in the background on the first start);
+nothing is deleted until that is done. 4.11 can still read the data (it ignores the column) until a compaction.
+
 ## 4.11.0 — 2026-12-14
 
 Web redesign: the whole screen is used and everything is more compact, with every function kept. One header bar holds the

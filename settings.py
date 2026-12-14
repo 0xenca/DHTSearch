@@ -61,6 +61,9 @@ _S = [
      "Pending infohashes kept per queue (4 queues); the oldest are dropped when full."),
     ("mem_budget", int, 0, 65536, "Memory", "live", "TS_MEM_BUDGET", "mem_budget", "Memory budget (MB)",
      "Program memory the service may use; the memory guard slows the crawler above 75 %. 0 = automatic."),
+    ("purge_dead_days", int, 0, 3650, "Maintenance", "live", "TS_PURGE_DEAD_DAYS", "purge_dead_days", "Delete dead torrents after (days)",
+     "Torrents with no sign of life for this many days (nobody reached, no DHT address or sighting, no tracker claiming a "
+     "swarm, the last 3 scans reached nobody) are deleted once a day. 0 = never. Compact (Admin → Overview) to free the disk."),
     ("autotune", bool, None, None, "Automation", "live", None, None, "Auto-tune",
      "Apply the safe suggestions by itself (one step at most every 30 min, undone if CPU or memory suffer)."),
     ("host", str, None, None, "Network", "restart", "TS_HOST", "host", "Listen on",
@@ -134,6 +137,8 @@ def check(key, value, limits=None):
         return None, f"{key}: between {s['min']} and {hi}"
     if key == "mem_budget" and 0 < v < 128:
         return None, "mem_budget: 0 (automatic) or at least 128 MB"
+    if key == "purge_dead_days" and 0 < v < 14:
+        return None, "purge_dead_days: 0 (never) or at least 14 days"
     return (round(v, 3) if t is float else v), None
 
 
@@ -367,6 +372,10 @@ class Manager:
                 from memguard import auto_budget_mb
                 g.auto = not value
                 g.budget = int(value) if value else auto_budget_mb()
+        elif key == "purge_dead_days":
+            st = self._hook("store")
+            if st is not None:
+                st.purge_dead_days = int(value)
         elif key == "batch_scrape_pps":
             fn = self.hooks.get("scraper_pps")
             if fn:

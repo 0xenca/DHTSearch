@@ -129,6 +129,15 @@ class Breakdowns:
         at, cs, cp, ci, _dht, _md = _HD_HEAD.unpack_from(b, 2)
         return at, max(cs, 0), max(cp, 0), max(ci, 0)
 
+    def life_at(self, i):
+        """Date of the latest breakdown if it shows life (a peer reached or DHT addresses), else 0 (4.12 backfill)."""
+        b = self.hf.read(i, HD_OFF, 2 + _HD_HEAD.size)
+        n = _HDLEN.unpack_from(b, 0)[0]
+        if not _HD_HEAD.size <= n <= HD_LEN - 2:
+            return 0
+        at, cs, cp, ci, dht, _md = _HD_HEAD.unpack_from(b, 2)
+        return at if (cs > 0 or cp > 0 or ci > 0 or dht > 0) else 0
+
     def put(self, i, hd):
         hf = self.hf
         b = pack_hd(hd, hf.urls, hf.errs) if hd is not None else b""

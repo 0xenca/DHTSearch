@@ -79,6 +79,8 @@ out = psh(good, 'echo "$P_HOST $P_WEB_PORT $P_DHT_PORT $P_MAX_PROBES $P_CONN_SPE
 assert out == "127.0.0.1 8081 6882 300 90 4000 768 8092 2 1", out
 assert psh("TS_ENGINE=mixed", 'echo "$P_ENGINE"') == "mixed"
 assert psh("TS_ENGINE=$(id)\nTS_ENGINE=own x", 'echo "[$P_ENGINE]"') == "[]"
+assert psh("TS_PURGE_DEAD_DAYS=90", 'echo "$P_PURGE_DAYS"') == "90" and psh("TS_PURGE_DEAD_DAYS=0", 'echo "$P_PURGE_DAYS"') == "0"
+assert psh("TS_PURGE_DEAD_DAYS=7\nTS_PURGE_DEAD_DAYS=x", 'echo "[$P_PURGE_DAYS]"') == "[]"
 assert psh(good, 'echo "$P_WORKERS"') == "3" and psh("TS_WORKERS=17\nTS_WORKERS=x", 'echo "[$P_WORKERS]"') == "[]"
 assert "WEB_PORT=8081" in psh(good, 'echo "$P_LIST"') and "PANEL_PASSWORD" not in psh(good, 'echo "$P_LIST"')
 bad = "TS_HOST=$(touch /tmp/x)\nTS_WEB_PORT=70000\nTS_MAX_PROBES=0\nTS_MEM_BUDGET=0\nTS_CONNECTION_SPEED=9a\nTS_EVIL=1\n" \
@@ -94,7 +96,8 @@ assert psh("", "TS_MAX_PROBES= UNIT=200 SUG=150; " + expr) == "200"
 assert psh("", "TS_MAX_PROBES= UNIT= SUG=150; " + expr) == "150"
 for var in ("TS_HOST:-${P_HOST", "TS_WEB_PORT:-${P_WEB_PORT", "TS_DHT_PORT:-${P_DHT_PORT", "TS_MAX_PROBES:-${P_MAX_PROBES",
             "TS_CONNECTION_SPEED:-${P_CONN_SPEED", "TS_CONNECTIONS_LIMIT:-${P_CONN_LIMIT", "TS_MEM_BUDGET:-${P_MEM_BUDGET",
-            "TS_AI_PORT:-${P_AI_PORT", "TS_AI_THREADS:-${P_AI_THREADS", "TS_WORKERS:-${P_WORKERS", "TS_ENGINE:-${P_ENGINE"):
+            "TS_AI_PORT:-${P_AI_PORT", "TS_AI_THREADS:-${P_AI_THREADS", "TS_WORKERS:-${P_WORKERS", "TS_ENGINE:-${P_ENGINE",
+            "TS_PURGE_DEAD_DAYS:-${P_PURGE_DAYS"):
     assert "${" + var in src, var + " not used as a default in install.sh"
 
 # the real tools.py output feeds parse_panel
@@ -110,7 +113,7 @@ assert out == "320 8085 :: [] 1 own", (shell, out)
 # every installer variable has a panel setting
 envs = {s["env"] for s in SET.SPEC.values() if s["env"]}
 for env in ("TS_HOST", "TS_WEB_PORT", "TS_DHT_PORT", "TS_MAX_PROBES", "TS_CONNECTION_SPEED", "TS_CONNECTIONS_LIMIT",
-            "TS_MEM_BUDGET", "TS_AI_PORT", "TS_AI_THREADS", "TS_WORKERS", "TS_ENGINE"):
+            "TS_MEM_BUDGET", "TS_AI_PORT", "TS_AI_THREADS", "TS_WORKERS", "TS_ENGINE", "TS_PURGE_DEAD_DAYS"):
     assert env in envs, env + " missing from settings.SPEC"
 print("admin panel settings in the installer (parse, validation, precedence, tools.py output): OK")
 print("ALL OK (install sizing)")

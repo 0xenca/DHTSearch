@@ -75,7 +75,8 @@ CI (`.github/workflows/tests.yml`) runs every `tests/test_*.py` except `test_mig
 | `memguard.py`, `memstat.py` | Memory budget enforcement and accounting |
 | `metalog.py`, `jsonio.py`, `textutil.py`, `trackers.py` | Immutable metadata log, JSON helpers, text/categories, default trackers |
 | `verify.py` | Independent pure-Python seeder verification (scrape, announce, DHT, handshakes) |
-| `tools.py` | `info`, `upgrade`, `export-v3` maintenance commands |
+| `tools.py` | `info`, `upgrade`, `compact`, `settings`, `export-v3` maintenance commands |
+| `compact.py` | Compaction (4.12): rewrites meta.log/names.dat/state.bin/health.bin/health.strings without deleted docs (`compact`), admin request file run at start (`request`, `run_if_requested`), last report |
 | `migrate_es.py` | Import of ≤ 2.9 Spanish-format data |
 | `demo.py` | Synthetic activity for `--demo` (uses the real Store) |
 | `static/` | `common.js` (helpers `h()`, formatting, theme, version badge, **autoRefresh**, state labels), `app.js` (search + analytics), `torrent.js` (torrent page), `admin.js` (admin panel), `style.css` |
@@ -88,6 +89,8 @@ CI (`.github/workflows/tests.yml`) runs every `tests/test_*.py` except `test_mig
 `ai.json`, `admin_secret.key` (secret), `settings.json` (panel settings), `admin_password.hash` (panel password, 0600),
 `autotune.jsonl`, `dht_state.bin` (single process / worker 0) and `dht_state-<i>.bin` (worker i, 4.8), `dht_own-<i>.bin`
 (own engine: bencoded node id + compact nodes; derived from `state_file` by replacing `dht_state`, never libtorrent's file).
+`compact.request` (admin asked for a compaction; run by `app.main` before the Store opens), `compact.last.json` (last report),
+`.compact/` and `.precompact/` (only while compacting: new files / old files until verified, the latter kept with `--keep`).
 `history_h1.jsonl` belongs to ≤ 4.4 and is deleted.
 WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` light (batch-scrape) result.
 
@@ -238,6 +241,28 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
 - Tests: `tests/test_pyengine.py` (localhost only: fake seeders, fake UDP tracker, extra DHT nodes, engine thread with a
   `RemoteStore`, and a `ShardedCrawler` with engine own + real Store finding the seeder through the DHT). `--selftest` runs
   `pyengine.selftest.run()` first.
+
+## Dead-torrent purge and compaction (4.12)
+
+- Column `alive_at` (uint32, last COLUMNS entry) = last sign of life: `_ingest` (max(indexed, last_seen)), `add_hash` on an indexed doc
+  (DHT sighting / announce), `_apply` when seeders/peers claimed > 0 or the detail has `cs`/`cp`/`ci`/`dht` > 0, `_apply_light` with
+  claims > 0. `conf_at` alone is NOT life (empty probes set it). Backfill: `_backfill_alive_columns` (vectorized max of `seed_ok_at`,
+  `last_seen`, `ann_at`, `indexed_at`, `conf_at` where cseeds+cpeers > 0, `health_at` where seeders+peers > 0) after replay, then
+  `backfill_alive` reads `Breakdowns.life_at(d)` from `health.bin`; flag `alive_backfill` in the state.bin header (`tools.py upgrade`
+  or the background backfill thread). **Nothing is purged until it is set.**
+- `Store.dead_candidates(days, now)`: live, `alive_at` and `indexed_at` older than `days`, `checked_at > alive_at`, `miss ≥ DEAD_MISS` 3.
+  `purge_dead` (from `maintenance()`, every `PURGE_EVERY` 24 h, first `PURGE_FIRST` 1 h after start) deletes in `PURGE_BATCH` 5000 under
+  the lock like `Store.delete` (meta `d` record + `F_DELETED`), counter `dead_purged`. Setting `purge_dead_days` (0 = never, else ≥ 14,
+  live, `--purge-dead-days`, `TS_PURGE_DEAD_DAYS`, installer question + `parse_panel`, `PANEL_KEYS`).
+- `compact.compact(data_dir, keep)`: restores an interrupted `.precompact` first; opens the Store (no indexing/session), checkpoints;
+  "nothing to compact" without deleted docs; needs free disk = size × live share + 64 MB; copies raw meta records (`iterate(decode=False)`
+  + `MetaLog.append_raw`), names, non-empty 1 KiB health slots + `health.strings`, columns via memmap scratch arrays and `Columns.save`
+  (extras keep `conf_backfill`/`alive_backfill`); swaps files inside the data dir (old ones + WALs → `.precompact`); verifies with a new
+  Store that `live_count` matches; any failure removes the new files (`REPLACED` + `MOVED_ONLY`) and restores. The index is rebuilt.
+- Admin: `GET /api/admin/compact` (estimate: deleted, reclaim_bytes, last report, requested, systemd), `POST` writes the request and
+  restarts (`_restart_soon`, systemd only). Overview card `#adm-disk`. `tools.py compact --data DIR [--keep]` (refuses while running).
+  `install.sh` offers it when ≥ 10 % deleted (`TS_COMPACT`, one-shot like `TS_BACKUP`: no SPEC row), STAGE converting → converted.
+- Tests: `tests/test_purge.py`, `tests/test_compact.py`.
 
 ## Frontend conventions
 

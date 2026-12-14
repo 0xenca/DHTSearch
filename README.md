@@ -77,6 +77,8 @@ systemctl start torrent-search
 What it does: converts ≤ 3.x data to the current format; **4.5**: fills the new "seeders/peers reached" columns of every torrent from the
 last per-source breakdown stored in `health.bin` (marked in the `state.bin` header, `conf_backfill`), rebuilds the 30-day uptime record
 from the 5-min history and removes `history_h1.jsonl` (the 1-hour tier of up to 2 years is retired: analytics cover 30 days at most).
+**4.12**: fills the "last sign of life" column (`alive_at`) from the stored dates and from the last breakdown in `health.bin`;
+dead torrents are not deleted until this is done.
 Without it (manual update) the service does the same in the background on its first start.
 
 **4.0 changes the data format.** `pip install -r requirements.txt` (adds numpy), stop the service, back up `data/`, start
@@ -151,6 +153,8 @@ Other directories: `--src DIR --dst DIR`.
 | `autotune.jsonl` | The last 200 auto-tune steps (what, from, to, why) |
 | `dht_state.bin`, `dht_state-<i>.bin` | DHT routing table of the crawler (worker 0, or the single process) and of worker *i* (4.8): a fast start after a restart |
 | `dht_own-<i>.bin` | The same for workers running the own engine (4.9): node id + routing table (its own format, never libtorrent's file) |
+| `compact.request`, `compact.last.json` | Compaction asked from the admin panel (run at the next start, then removed) and the report of the last one (4.12) |
+| `.compact/`, `.precompact/` | Only while a compaction runs: the new files, and the old ones until the result is verified |
 
 **Do not commit `data/` to a repository.**
 
@@ -570,6 +574,37 @@ cores available, `cpu_cores` from affinity and the cgroup quota, `loop_ms` = cra
 `cpu_cores`, `loop_ms`; KPI and charts in Analytics → System). **CPU brake**: if the crawler loop works > 500 ms per iteration for a
 minute, probes drop by 25 % steps (down to 25 %), like the memory guard; < 200 ms for a minute brings them back (`live.cpu_brake`).
 
+## Dead torrents: deletion and compaction (4.12)
+
+A torrent that shows **no sign of life for 60 days** is deleted to leave disk for live ones. Signs of life (column `alive_at`):
+a seeder or leecher reached by connecting, peers found on the DHT, trackers claiming seeders/peers (also in a batch scrape),
+someone looking it up or announcing it on the DHT, and indexing itself. Once a day (the first pass one hour after the start) the
+service deletes, in batches of 5,000, the torrents that meet **all** of:
+
+- no sign of life for N days, and indexed more than N days ago;
+- scanned again after the last sign of life, and ≥ 3 scans in a row without reaching anybody (`miss`).
+
+N is the setting *Delete dead torrents after (days)* (Admin → Settings → Maintenance, applies at once; `--purge-dead-days`,
+`TS_PURGE_DEAD_DAYS`; default 60, 0 = never, otherwise at least 14). The count is the counter `dead_purged`. A deleted torrent
+leaves search at once; if it shows up again on the DHT it is fetched and indexed again as a new one.
+
+Deleting only marks the torrent: its disk space comes back with a **compaction**, which rewrites `meta.log`, `names.dat`,
+`state.bin`, `health.bin` and `health.strings` without the deleted torrents and rebuilds the search index after the start
+(searches are partial until it finishes). Admin → Overview → **Dead torrents and disk** shows the deleted torrents, how much a
+compaction would free and the last compaction; **Compact now** (only under systemd) restarts the service, compacts before serving
+and starts it again. By hand, with the service stopped:
+
+```bash
+systemctl stop torrent-search
+sudo -u torrentsearch /opt/torrentcrawler/.venv/bin/python /opt/torrentcrawler/tools.py compact --data /opt/torrentcrawler/data
+systemctl start torrent-search
+```
+
+The installer offers it when ≥ 10 % of the torrents are deleted (`TS_COMPACT=y` to accept it with `--yes`). Safety: it needs free
+disk for the live share of the files (+64 MB) or does nothing; the new files are written to `data/.compact/`, the old ones are
+moved to `data/.precompact/` (kept with `--keep`), the result is opened and counted, and any failure puts the old files back. The
+last report is `data/compact.last.json`. After a compaction the previous version (4.11) can no longer read the data.
+
 ## Multi-core: worker processes (4.8)
 
 ```
@@ -663,6 +698,8 @@ python tests/test_install_files.py     # installer: required files list = reposi
 python tests/test_settings.py          # 4.7 panel settings: validation, live apply, admin API, password, tools.py settings
 python tests/test_advisor.py           # suggestions, forecast, scaling, auto-tune, sizing parity with install.sh
 python tests/test_pyengine.py          # 4.9 own engine on 127.0.0.1: bencode, MSE, BEP 42, DHT lookups, peer wire, engine probes, sharded
+python tests/test_purge.py             # 4.12 signs of life, dead candidates, daily deletion, alive_at backfill, setting
+python tests/test_compact.py           # 4.12 compaction: every field kept, failures restore the data, admin request at the start
 python tests/test_shards.py            # 4.8 worker processes (3 real processes, fake engine): dispatch, kill/restart, telemetry, stop
 N=20000 python tests/test_migration_perf.py   # migration from the old format and performance
 ```

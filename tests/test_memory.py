@@ -131,7 +131,7 @@ print(f"bytes written per indexed torrent (20 files, metadata + index + health +
 # ---------------------------------------------------------------- RAM per torrent
 s4 = S.Store(d4)
 col_bytes = sum(np.dtype(dt).itemsize for _, dt in COLUMNS) + 20 + 8   # columns + infohash + hash-table slots
-assert col_bytes < 120, col_bytes                                # 4.5: +8 B for the confirmed figures
+assert col_bytes < 124, col_bytes                                # 4.5: +8 B confirmed figures; 4.12: +4 B alive_at
 assert s4.index.stats()["delta_postings"] == 0 and s4.load_info["how"].startswith("checkpoint")
 s4.close()
 print(f"RAM per torrent in columns: {col_bytes} B (+ names on disk, index on disk): OK")

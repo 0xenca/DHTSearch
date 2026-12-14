@@ -52,6 +52,14 @@ class MetaLog:
             self.size += len(rec)
             return off
 
+    def append_raw(self, data):
+        """Appends an already compressed record (the `data` of iterate(decode=False)); returns its offset (compact.py)."""
+        with self.lock:
+            off = self.size
+            self.f.write(_LEN.pack(len(data)) + data)
+            self.size += 4 + len(data)
+            return off
+
     def sync(self):
         with self.lock:
             self.f.flush()

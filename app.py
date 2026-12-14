@@ -158,7 +158,8 @@ def _flusher(store, stop):
             store.flush()
             if ticks % 40 == 0:                     # every ~10 min
                 res = store.maintenance()
-                if res["failed_purged"] or res.get("checkpoint") or res.get("peers_expired") or res.get("peers_capped"):
+                if (res["failed_purged"] or res.get("checkpoint") or res.get("peers_expired") or res.get("peers_capped")
+                        or res.get("dead_purged")):
                     trim_memory()
                     m = process_memory()
                     logging.info("maintenance: %s (RSS %s MB: program %s MB; cgroup %s MB of which page cache %s MB)", res,
@@ -203,6 +204,9 @@ def main():
     p.add_argument("--mem-budget", type=int, default=int(os.environ.get("TS_MEM_BUDGET") or 0), metavar="MB",
                    help="memory the program may use (MB); above 75 %% / 90 %% of it the memory guard slows the crawler and "
                         "releases memory. 0 = auto: 30 %% of the container/service limit, 256-1024 MB. Also TS_MEM_BUDGET")
+    p.add_argument("--purge-dead-days", type=int, default=int(os.environ.get("TS_PURGE_DEAD_DAYS") or 60), metavar="DAYS",
+                   help="delete torrents with no sign of life for this many days (once a day; 0 = never; at least 14). "
+                        "Also TS_PURGE_DEAD_DAYS")
     p.add_argument("--connections-limit", type=int, default=3000, help="libtorrent peer connections at once (each costs memory)")
     p.add_argument("--workers", type=int, default=int(os.environ.get("TS_WORKERS") or 0),
                    help="crawler worker processes, each with its own libtorrent session (one core each) and DHT port "
@@ -234,10 +238,13 @@ def main():
     over = SET.apply_to_args(args, panel)
     if over:
         logging.info("admin panel settings over the unit's: %s", ", ".join(f"{k}={panel[k]} (unit {v})" for k, v in over.items()))
+    import compact
+    compact.run_if_requested(data_dir)                 # "Compact" in the admin panel: done here, before anything opens the data
     t0 = time.time()
     store = Store(data_dir, {"enabled": not args.no_peers, "ttl_days": args.peer_ttl_days, "max_entries": args.peer_max,
                              "persist_dht": args.persist_dht_peers, "keep_dht": args.keep_dht_peers})
     store.queue_max = args.queue_max
+    store.purge_dead_days = args.purge_dead_days if args.purge_dead_days <= 0 else max(args.purge_dead_days, 14)
     STATE["store"] = store
     from aimod import AIModerator
     ai = STATE["ai"] = AIModerator(store, data_dir)

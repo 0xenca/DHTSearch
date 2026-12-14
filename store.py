@@ -80,6 +80,13 @@ STATE_CODES = {s: i for i, s in enumerate(STATES)}        # alive weak quiet dea
 ANNOUNCE_MIN_GAP = 3600         # an announce makes a non-alive torrent due again at most once an hour
 CHECK_BUCKETS = (("< 6 h", 6 * 3600), ("6-24 h", 86400), ("1-7 d", 7 * 86400), ("> 7 d", None), ("never", None))
 BACKFILL_CHUNK = 65_536          # documents per step of the confirmed-figures backfill (4.4 -> 4.5)
+# 4.12: dead torrents are deleted after `purge_dead_days` without ANY sign of life (alive_at), once scanned after it with
+# DEAD_MISS consecutive scans that reached nobody; one pass per PURGE_EVERY, the first PURGE_FIRST after the start.
+PURGE_DEAD_DAYS = 60
+DEAD_MISS = 3
+PURGE_EVERY = 24 * 3600
+PURGE_FIRST = 3600
+PURGE_BATCH = 5000
 SRC_IX = {s: i for i, s in enumerate(SRC_LIST)}            # none scrape swarm legacy
 CAT_IX = {c: i for i, c in enumerate(CATEGORY_LIST)}
 _SCRAPE, _NONE = SRC_IX["scrape"], SRC_IX["none"]
@@ -221,7 +228,7 @@ class RecView:
     columns and the slot files. For the code paths that handle ONE torrent (admin, tests, demo)."""
     __slots__ = ("_s", "d")
     _NUM = ("size", "file_count", "seeders", "peers", "health_at", "checked_at", "seed_ok_at", "last_seen", "indexed_at", "created",
-            "cseeds", "cpeers", "conf_at", "miss", "ann_at")
+            "cseeds", "cpeers", "conf_at", "miss", "ann_at", "alive_at")
 
     def __init__(self, store, d):
         self._s, self.d = store, d
@@ -378,6 +385,8 @@ class Store:
         self._union_cache = (None, -1, None)
         self._load_state()
         self.queue_max = QUEUE_MAX
+        self.purge_dead_days = PURGE_DEAD_DAYS                # setting purge_dead_days (0 = never)
+        self._last_dead_purge = time.time() - PURGE_EVERY + PURGE_FIRST
         self._analytics_cache = (0, None)
         self._due_cache, self._due_at, self._due_next = [], 0.0, 0.0
         self._light_cur, self._light_idle = 0, 0.0          # batch-scrape cursor over the catalogue (light_candidates)
@@ -392,7 +401,7 @@ class Store:
         self._ix_thread = threading.Thread(target=self._index_loop, name="indexer", daemon=True) if indexing else None
         if self._ix_thread:
             self._ix_thread.start()
-            if not self.conf_backfilled:                      # 4.4 data started without tools.py upgrade
+            if not self.conf_backfilled or not self.alive_backfilled:   # data started without tools.py upgrade
                 threading.Thread(target=self._backfill_loop, name="backfill", daemon=True).start()
         old = os.path.join(self.dir, "files.idx")              # 3.1 SQLite index: replaced by index/
         for ext in ("", "-wal", "-shm"):
@@ -476,6 +485,7 @@ class Store:
             self.names.truncate(hdr["names_size"])
             self.blocklist_seen = hdr.get("blocklist", "")
             self.conf_backfilled = bool(hdr.get("conf_backfill"))
+            self.alive_backfilled = bool(hdr.get("alive_backfill"))
             n0 = cols.n
             for off, rec in self.meta.iterate(start=hdr["meta_size"]):           # torrents added after the checkpoint
                 self._ingest(rec, off)
@@ -496,6 +506,7 @@ class Store:
                 self.meta.truncate(self.meta.bad_tail)
             self._restore_from_history()
             self.conf_backfilled = True
+            self.alive_backfilled = False
             replay = [p for g, p in wal_files]
             how = "rebuilt from meta.log"
             fresh = True
@@ -508,6 +519,7 @@ class Store:
             how = "empty"
             fresh = False
             self.conf_backfilled = True                    # nothing measured yet (3.x conversions carry no breakdown slots)
+            self.alive_backfilled = not (os.path.exists(v3) or os.path.exists(v2))
             if os.path.exists(v3) or os.path.exists(v2):
                 self._migrate_v3(v3 if os.path.exists(v3) else v2)
                 how = "converted from 3.x"
@@ -535,6 +547,8 @@ class Store:
                     C["ai_flags"][d] = (C["ai_flags"][d] & (AI_ALLOW | AI_HIDE)) | (ev.get("f", AI_DONE) & (AI_DONE | AI_ERR))
         self.live_count = int(len(self.cols.live()))
         self.n_ready = self.cols.n
+        if not self.alive_backfilled:
+            self._backfill_alive_columns()                 # columns only (fast); the slots part runs in backfill_alive
         self._load_ai_overrides()
         gen = (max(g for g, _ in wal_files) + 1) if wal_files else ((hdr or {}).get("wal_gen", 0) + 1)
         self.wal = _WAL(self.dir, gen)
@@ -598,10 +612,120 @@ class Store:
         try:
             t0 = time.time()
             n = self.backfill_confirmed(stop=lambda: self._ix_stop)
-            if self.conf_backfilled:
+            if self.conf_backfilled and n:
                 log.info("confirmed seeders/peers filled from health.bin for %d torrents in %.1fs", n, time.time() - t0)
+            t0 = time.time()
+            n = self.backfill_alive(stop=lambda: self._ix_stop)
+            if self.alive_backfilled:
+                log.info("last sign of life filled from health.bin for %d torrents in %.1fs", n, time.time() - t0)
         except Exception:
-            log.exception("confirmed figures backfill")
+            log.exception("backfill")
+
+    def _backfill_alive_columns(self):
+        """4.11 -> 4.12: last sign of life from what the columns know (whole-column passes, bounded memory): seeders or
+        leechers reached, an announce, a DHT sighting, the indexing, trackers claiming a swarm. backfill_alive adds the
+        DHT addresses of the latest probe (in health.bin)."""
+        C, n = self.cols.c, self.cols.n
+        for s0 in range(0, n, BACKFILL_CHUNK):
+            s1 = min(n, s0 + BACKFILL_CHUNK)
+            conf = np.where((C["cseeds"][s0:s1].astype(np.uint32) + C["cpeers"][s0:s1]) > 0, C["conf_at"][s0:s1], 0)
+            claim = np.where((C["seeders"][s0:s1].astype(np.uint64) + C["peers"][s0:s1]) > 0, C["health_at"][s0:s1], 0)
+            a = np.maximum.reduce([C[k][s0:s1] for k in ("seed_ok_at", "last_seen", "ann_at", "indexed_at", "alive_at")])
+            C["alive_at"][s0:s1] = np.maximum(np.maximum(a, conf.astype(np.uint32)), claim.astype(np.uint32))
+
+    def backfill_alive(self, progress=None, stop=None):
+        """4.11 -> 4.12, once: adds the date of the latest probe that reached anyone or found DHT addresses (only the
+        21-byte head of each breakdown in health.bin is read). Until it is done nothing is purged. Returns how many
+        torrents got a newer date."""
+        if self.alive_backfilled:
+            return 0
+        got_n = 0
+        n = self.cols.n
+        for s0 in range(0, n, BACKFILL_CHUNK):
+            if stop is not None and stop():
+                return got_n
+            C = self.cols.c
+            s1 = min(n, s0 + BACKFILL_CHUNK)
+            docs = np.flatnonzero((C["flags"][s0:s1] & F_DELETED) == 0) + s0
+            got = []
+            for d in docs.tolist():
+                at = self.hdf.life_at(d)
+                if at:
+                    got.append((d, at))
+            with self.lock:
+                C = self.cols.c
+                for d, at in got:
+                    if at > int(C["alive_at"][d]):
+                        C["alive_at"][d] = at
+                        got_n += 1
+            if progress:
+                progress(s1, n, got_n)
+        with self.lock:
+            self.alive_backfilled = True
+        drop_cache(self.health.fd)
+        return got_n
+
+    # ------------------------------------------------------------------ dead torrents (4.12)
+    def dead_candidates(self, days, now=None):
+        """Document ids of torrents without any sign of life for `days`: nothing reached, no DHT address or sighting, no
+        tracker claiming a swarm since alive_at, indexed before that too, scanned AFTER it and the last DEAD_MISS scans
+        reached nobody. Vectorized, chunked."""
+        now = int(now or time.time())
+        cut = now - int(days) * 86400
+        out = []
+        with self.lock:
+            C, n = self.cols.c, self.cols.n
+            for s0 in range(0, n, BACKFILL_CHUNK):
+                s1 = min(n, s0 + BACKFILL_CHUNK)
+                al = C["alive_at"][s0:s1]
+                m = (((C["flags"][s0:s1] & F_DELETED) == 0) & (al < cut) & (C["indexed_at"][s0:s1] < cut)
+                     & (C["checked_at"][s0:s1] > al) & (C["miss"][s0:s1] >= DEAD_MISS))
+                idx = np.flatnonzero(m)
+                if len(idx):
+                    out.append(idx + s0)
+        return np.concatenate(out) if out else np.zeros(0, np.int64)
+
+    def purge_dead(self, days=None, now=None, limit=None):
+        """Deletes the dead torrents (dead_candidates) like Store.delete: a "d" record in meta.log and the deleted flag.
+        The disk space comes back with a compaction (compact.py: tools.py compact or the admin panel). Returns how many."""
+        days = self.purge_dead_days if days is None else days
+        if not days or days <= 0 or not self.alive_backfilled:
+            return 0
+        docs = self.dead_candidates(days, now)
+        if limit is not None:
+            docs = docs[:limit]
+        done = 0
+        for s0 in range(0, len(docs), PURGE_BATCH):
+            with self.lock:                              # in batches: searches and probes go on in between
+                C, k = self.cols.c, 0
+                for d in docs[s0:s0 + PURGE_BATCH].tolist():
+                    if C["flags"][d] & F_DELETED:
+                        continue
+                    ih = self.cols.ih_hex(d)
+                    self.meta.append({"t": "d", "ih": ih})
+                    self._delete_doc(d)
+                    self.hidden.pop(ih, None)
+                    k += 1
+                self.live_count -= k
+                self.counters["dead_purged"] += k
+                self._invalidate()
+            done += k
+        if done:
+            self.meta.sync()
+            log.info("dead torrents: %d deleted (no sign of life for %d days); a compaction gives the disk space back", done, days)
+        self._last_dead_purge = time.time()
+        return done
+
+    def compact_estimate(self):
+        """Deleted documents still on disk and the disk a compaction would give back (estimate: their share of the
+        per-torrent files and of the index)."""
+        with self.lock:
+            n, live = self.cols.n, self.live_count
+        deleted = max(n - live, 0)
+        per_doc = sum(_disk_size(os.path.join(self.dir, f)) for f in ("meta.log", "names.dat", "health.bin"))
+        per_doc += _disk_size(os.path.join(self.dir, "index"))
+        return {"documents": n, "deleted": deleted, "live": live,
+                "reclaim_bytes": int(per_doc * deleted / n) if n else 0, "purge_dead_days": self.purge_dead_days}
 
     def _ingest(self, rec, off):
         """A metadata record ("n" new torrent / "d" deletion) -> columns. Returns the document id or -1."""
@@ -646,6 +770,7 @@ class Store:
         indexed = int(raw.get("indexed_at", raw.get("first_seen", 0)) or 0)
         C["indexed_at"][d] = indexed
         C["last_seen"][d] = int(raw.get("last_seen", indexed) or 0)
+        C["alive_at"][d] = max(indexed, int(C["last_seen"][d]))     # the metadata came from a peer: alive then
         C["created"][d] = max(min(int(raw.get("created", 0) or 0), 2 ** 62), -2 ** 62)
         C["seeders"][d] = max(int(raw.get("seeders", 0) or 0), 0)
         C["peers"][d] = max(int(raw.get("peers", 0) or 0), 0)
@@ -833,6 +958,7 @@ class Store:
                 return False
             if d >= 0:
                 self.cols.c["last_seen"][d] = now
+                self.cols.c["alive_at"][d] = now             # visible in the DHT: not dead (see purge_dead)
                 if src == "announce":
                     self.cols.c["ann_at"][d] = now           # someone is in this swarm right now (see scan_priority)
                 return False
@@ -982,6 +1108,8 @@ class Store:
                 C["cseeds"][d], C["cpeers"][d], C["conf_at"][d] = u
             C["miss"][d] = next_miss(int(C["miss"][d]), detail)
             self.hdf.put(d, detail)
+        if (seeders or peers or (detail and any(detail.get(k) for k in ("cs", "cp", "ci", "dht")))) and at > int(C["alive_at"][d]):
+            C["alive_at"][d] = at                        # a sign of life (see purge_dead)
         if keep:
             return
         C["seeders"][d], C["peers"][d], C["health_at"][d] = seeders, peers, at
@@ -1005,6 +1133,8 @@ class Store:
             return
         if (seeders or peers) and not (int(C["seeders"][d]) or int(C["peers"][d])):
             C["miss"][d] = 0
+        if (seeders or peers) and at > int(C["alive_at"][d]):
+            C["alive_at"][d] = at
         C["seeders"][d], C["peers"][d], C["health_at"][d] = min(seeders, 0xFFFFFFFF), min(peers, 0xFFFFFFFF), at
         C["src"][d] = _SCRAPE
 
@@ -1282,7 +1412,7 @@ class Store:
                "health_at": int(C["health_at"][d]), "health_src": SRC_LIST[int(C["src"][d])], "hh": self.hist.get(d),
                "first_seen": r.get("first_seen", int(C["indexed_at"][d])), "last_seen": int(C["last_seen"][d]),
                "indexed_at": int(C["indexed_at"][d]), "src": r.get("src", "?"), "category": CATEGORY_LIST[int(C["cat"][d])],
-               "miss": int(C["miss"][d]), "ann_at": int(C["ann_at"][d]),
+               "miss": int(C["miss"][d]), "ann_at": int(C["ann_at"][d]), "alive_at": int(C["alive_at"][d]),
                "exts": r["exts"] if isinstance(r.get("exts"), list) else mask_exts(int(C["exts"][d]))}
         if C["checked_at"][d]:
             out["checked_at"] = int(C["checked_at"][d])
@@ -2086,6 +2216,8 @@ class Store:
         if due:
             self.checkpoint()
             res["checkpoint"] = True
+        if self.purge_dead_days and now - self._last_dead_purge >= PURGE_EVERY:
+            res["dead_purged"] = self.purge_dead()
         res.update(self.peers.maintenance())
         return res
 
@@ -2108,7 +2240,8 @@ class Store:
             self.wal = _WAL(self.dir, old_gen + 1)
             extra = {"meta_size": self.meta.size, "names_size": self.names.size, "wal_gen": self.wal.gen,
                      "ext_counter": dict(self.ext_counter), "blocklist": self.blocklist_seen or "",
-                     "saved_at": int(time.time()), "conf_backfill": int(self.conf_backfilled)}
+                     "saved_at": int(time.time()), "conf_backfill": int(self.conf_backfilled),
+                     "alive_backfill": int(self.alive_backfilled)}
             cols, n = self.cols, self.cols.n
         size = cols.save(os.path.join(self.dir, "state.bin"), extra, n=n)
         if remap:
