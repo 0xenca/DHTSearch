@@ -18,8 +18,9 @@ from datetime import timedelta
 
 from flask import Blueprint, jsonify, request, session
 
-from hiderules import MODES, SCOPES, Matcher, check
+from hiderules import Matcher, check
 from peers import parse_ip_specs
+import settings as SET
 from records import health_state
 from textutil import magnet_of
 
@@ -31,9 +32,10 @@ _FAILS_LOCK = threading.Lock()
 MAX_FAILS, FAIL_WINDOW = 5, 300
 
 
-def init(app, get_store, password, data_dir, get_crawler=None, get_ai=None):
-    """Registers the blueprint. get_store / get_crawler / get_ai: callables returning the Store, the crawler and the
-    AI moderator."""
+def init(app, get_store, password, data_dir, get_crawler=None, get_ai=None, get_settings=None, get_advisor=None):
+    """Registers the blueprint. get_store / get_crawler / get_ai / get_settings: callables returning the Store, the
+    crawler, the AI moderator and the settings manager (settings.Manager). A password changed in the panel
+    (data/admin_password.hash) wins over `password` (--admin-password / TS_ADMIN_PASSWORD)."""
     key_path = os.path.join(data_dir, "admin_secret.key")
     try:
         with open(key_path, "rb") as f:
@@ -51,11 +53,31 @@ def init(app, get_store, password, data_dir, get_crawler=None, get_ai=None):
     _CFG["get_store"] = get_store
     _CFG["get_crawler"] = get_crawler or (lambda: None)
     _CFG["get_ai"] = get_ai or (lambda: None)
+    _CFG["get_settings"] = get_settings or (lambda: None)
+    _CFG["get_advisor"] = get_advisor or (lambda: None)
+    _CFG["dir"], _CFG["key"] = data_dir, key
     _CFG["pwd"] = password
-    # The tag rides in the (signed, not encrypted) session cookie, so derive it with a
-    # slow KDF salted by the server secret: it can't be brute-forced back to the password.
-    _CFG["pwd_tag"] = hashlib.pbkdf2_hmac("sha256", password.encode(), b"ts-admin:" + key, 200_000).hex()[:16]
+    _set_password_state(SET.read_password_hash(data_dir))
     app.register_blueprint(bp)
+
+
+def _set_password_state(phash):
+    """phash = hash saved from the panel (or None: the unit's password). The tag rides in the (signed, not encrypted)
+    session cookie, so it is derived with a slow KDF salted by the server secret: it can't be brute-forced back to the
+    password. A new password = a new tag = every other session ends."""
+    _CFG["phash"] = phash
+    secret = phash if phash else _CFG["pwd"]
+    _CFG["pwd_tag"] = hashlib.pbkdf2_hmac("sha256", secret.encode(), b"ts-admin:" + _CFG["key"], 200_000).hex()[:16]
+
+
+def default_password():
+    return _CFG.get("pwd") == "admin" and not _CFG.get("phash")
+
+
+def _password_ok(pwd):
+    if _CFG.get("phash"):
+        return SET.check_hash(_CFG["phash"], pwd)
+    return hmac.compare_digest(pwd.encode(), _CFG["pwd"].encode())
 
 
 def is_admin():
@@ -94,7 +116,7 @@ def login():
     if not request.is_json:
         return jsonify({"error": "JSON expected"}), 415
     pwd = str((request.get_json(silent=True) or {}).get("password", ""))
-    if not hmac.compare_digest(pwd.encode(), _CFG["pwd"].encode()):
+    if not _password_ok(pwd):
         with _FAILS_LOCK:
             _FAILS[ip].append(now)
         time.sleep(0.4)                                     # slows down brute force
@@ -133,7 +155,7 @@ def status():
     st = _store()
     return jsonify({"hidden": len(st.hidden), "torrents": len(st.torrents), "rules": len(st.rules.list()),
                     "recompute": st.hidden_info, "peers": st.peers.summary(), "forced_pending": st.forced_pending(),
-                    "default_password": _CFG["pwd"] == "admin", "trackers": _tracker_report()})
+                    "default_password": default_password(), "trackers": _tracker_report()})
 
 
 def _tracker_report():
@@ -143,6 +165,108 @@ def _tracker_report():
         return fn() if fn else []
     except Exception:
         return []
+
+
+# ------------------------------------------------------------ settings, suggestions, forecast (settings.py, advisor.py)
+def _mgr():
+    m = _CFG["get_settings"]()
+    if m is None:
+        raise _NoSettings()
+    return m
+
+
+class _NoSettings(Exception):
+    pass
+
+
+@bp.errorhandler(_NoSettings)
+def _no_settings(_e):
+    return jsonify({"error": "settings are not available (the service is still starting)"}), 503
+
+
+def _config_payload(mgr, with_report=True):
+    import getpass
+    from version import __version__
+    out = {"settings": mgr.describe(), "groups": list(SET.GROUPS), "pending_restart": mgr.pending_restart(),
+           "notes": list(mgr.notes), "systemd": bool(os.environ.get("INVOCATION_ID")), "panel_password": bool(_CFG.get("phash")),
+           "info": {"install_dir": os.path.dirname(os.path.abspath(__file__)), "data_dir": os.path.abspath(_CFG["dir"]),
+                    "service_user": getpass.getuser(), "version": __version__},
+           "autotune_log": SET.read_autotune(_CFG["dir"], 50)[::-1]}
+    adv = _CFG["get_advisor"]()
+    if with_report and adv is not None:
+        try:
+            out.update(adv.report())
+        except Exception:
+            log.exception("advisor report")
+            out["advisor_error"] = True
+    return out
+
+
+@bp.get("/config")
+def config_get():
+    return jsonify(_config_payload(_mgr()))
+
+
+@bp.post("/config")
+def config_set():
+    mgr = _mgr()
+    changes = (request.get_json(silent=True) or {}).get("changes")
+    if not isinstance(changes, dict) or not changes:
+        return jsonify({"error": "changes: {setting: value} expected"}), 400
+    err = mgr.problem(changes)                   # the validation message as a value (never an exception's text)
+    if err:
+        return jsonify({"error": err}), 400
+    try:
+        res = mgr.update(changes, who="admin panel")
+    except SET.SettingError:
+        return jsonify({"error": "invalid settings"}), 400
+    return jsonify({"ok": True, **res, **_config_payload(mgr)})
+
+
+@bp.post("/config/reset")
+def config_reset():
+    mgr = _mgr()
+    keys = (request.get_json(silent=True) or {}).get("keys")
+    if not isinstance(keys, list) or not all(isinstance(k, str) and k in SET.SPEC for k in keys):
+        return jsonify({"error": "keys: list of setting names expected"}), 400
+    return jsonify({"ok": True, "reset": mgr.reset(keys), **_config_payload(mgr)})
+
+
+@bp.post("/password")
+def password_change():
+    """New admin password (hash in data/admin_password.hash). Every OTHER session ends; this one stays signed in."""
+    b = request.get_json(silent=True) or {}
+    cur, new = str(b.get("current", "")), str(b.get("new", ""))
+    if not _password_ok(cur):
+        time.sleep(0.4)
+        return jsonify({"error": "The current password is wrong"}), 403
+    err = SET.password_problem(new)
+    if err:
+        return jsonify({"error": err}), 400
+    try:
+        ph = SET.set_password(_CFG["dir"], new)
+    except SET.SettingError:
+        return jsonify({"error": "invalid password"}), 400
+    _set_password_state(ph)
+    session["tag"] = _CFG["pwd_tag"]
+    log.warning("admin password changed from the panel (other sessions signed out)")
+    return jsonify({"ok": True})
+
+
+@bp.post("/restart")
+def restart():
+    """Restarts the service (settings that apply on restart): flushes everything and exits with a non-zero code,
+    which systemd's Restart=on-failure turns into a restart. Only under systemd: otherwise nobody would start it again."""
+    if not os.environ.get("INVOCATION_ID"):
+        return jsonify({"error": "not running under systemd: restart it yourself"}), 409
+    import signal
+
+    def later():
+        time.sleep(1.0)
+        os.kill(os.getpid(), signal.SIGUSR1)          # app.py: SIGUSR1 -> flush and exit(75)
+    threading.Thread(target=later, daemon=True).start()
+    log.warning("restart requested from the admin panel")
+    return jsonify({"ok": True})
 
 
 # ------------------------------------------------------------ live verification
@@ -261,8 +385,9 @@ def rules_delete(rid):
 
 # ------------------------------------------------------------ hidden content
 def _brief(st, r):
-    return {"ih": r["ih"], "name": r["name"], "size": r["size"], "file_count": r["file_count"], "seeders": r["seeders"],
-            "peers": r["peers"], "verified": r.get("health_src") == "scrape", "state": health_state(r),
+    return {"ih": r["ih"], "name": r["name"], "size": r["size"], "file_count": r["file_count"], "seeders": r.get("cseeds", 0),
+            "peers": r.get("cpeers", 0), "claimed_seeders": r["seeders"], "verified": r.get("health_src") == "scrape",
+            "state": health_state(r),
             "category": r["category"], "indexed_at": r.get("indexed_at", 0), "health_at": r.get("health_at", 0),
             "known_peers": st.peers.count(r["ih"]), "hidden_by": list(st.hidden.get(r["ih"], ()))}
 
@@ -286,9 +411,9 @@ def hidden_list():
         recs = [st.torrents[ih] for ih in _hidden_ihs(st, rule) if ih in st.torrents]
         if q:
             recs = [r for r in recs if q in r["name"].lower() or q == r["ih"][: len(q)]]
-        key = {"seeders": lambda r: (r["seeders"], r["peers"]), "date": lambda r: r.get("indexed_at", 0),
+        key = {"seeders": lambda r: (r.get("cseeds", 0), r.get("cpeers", 0)), "date": lambda r: r.get("indexed_at", 0),
                "size": lambda r: r["size"], "name": lambda r: r["name"].lower(),
-               "peers_known": lambda r: st.peers.count(r["ih"])}.get(sort, lambda r: r["seeders"])
+               "peers_known": lambda r: st.peers.count(r["ih"])}.get(sort, lambda r: r.get("cseeds", 0))
         recs.sort(key=key, reverse=sort != "name")
         total = len(recs)
         items = [_brief(st, r) for r in recs[(page - 1) * per: page * per]]
@@ -318,7 +443,8 @@ def refresh():
     if not ihs:
         ihs = _hidden_ihs(st, b.get("rule") or None)
         with st.lock:                                       # those most likely to answer first
-            ihs.sort(key=lambda ih: st.torrents[ih]["seeders"] if ih in st.torrents else -1, reverse=True)
+            ihs.sort(key=lambda ih: (st.torrents[ih].get("cseeds", 0), st.torrents[ih]["seeders"]) if ih in st.torrents
+                     else (-1, -1), reverse=True)
     n = st.request_refresh(ihs)
     return jsonify({"queued": n, "pending": st.forced_pending()})
 

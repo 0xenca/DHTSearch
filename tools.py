@@ -2,9 +2,16 @@
 Maintenance tools for the data directory (stop the service first for anything that writes).
 
   python tools.py info       [--data DIR]                 what is on disk and how big (read only)
+  python tools.py upgrade    [--data DIR]                 converts the data to the running version (install.sh runs it with
+                                                          the service stopped); idempotent: a second run changes nothing
   python tools.py export-v3  [--data DIR] [--apply]       ROLL BACK to 3.x: writes torrents.jsonl (3.x format) and moves the
                                                           4.x files to DIR/v4-moved-<date>/ (nothing is deleted)
   python tools.py export-v3 --legacy-categories --apply   the same for 2.x (Spanish category names)
+  python tools.py settings show [--shell] [--data DIR]    settings saved in the admin panel (data/settings.json);
+                                                          --shell: TS_*=value lines for install.sh (validated)
+  python tools.py settings set KEY=VALUE… [--data DIR]    writes settings (install.sh, with the final answers)
+  python tools.py settings reset KEY… [--data DIR]        forgets panel values (install.sh: the unit now carries them)
+  python tools.py settings clear-password [--data DIR]    forgets the admin password changed in the panel
 
 Starting 4.x again on the rolled-back directory converts torrents.jsonl again (whatever 3.x indexed meanwhile is kept).
 """
@@ -128,6 +135,42 @@ def export_v3(dst, apply, legacy_categories=False):
     return rep
 
 
+def upgrade(dst, quiet=False):
+    """Brings a data directory up to this version, offline (service stopped). Everything is idempotent:
+      · <= 3.x journal -> 4.x files (as on the first start)
+      · 4.5: confirmed seeders/peers of every torrent from its latest breakdown in health.bin (state.bin header gets
+        conf_backfill = 1); uptime runs of the last 30 days rebuilt from the 5-min history; history_h1.jsonl removed."""
+    rep = {"dir": dst, "format_before": info(dst)["format"] if os.path.isdir(dst) else "empty"}
+    if rep["format_before"] == "empty":
+        rep["result"] = "nothing to convert (no data yet)"
+        return rep
+    rep["h1_history_removed"] = os.path.exists(os.path.join(dst, "history_h1.jsonl"))
+    from store import Store
+    t0 = time.time()
+    st = Store(dst, index_background=False, indexing=False, session=False)
+    try:
+        rep["torrents"] = len(st.torrents)
+        rep["loaded"] = st.load_info.get("how")
+        rep["confirmed_already_filled"] = bool(st.conf_backfilled)
+        last = [0.0]
+
+        def progress(done, total, filled):
+            if not quiet and (time.time() - last[0] >= 2 or done >= total):
+                last[0] = time.time()
+                print(f"  confirmed figures: {done:,}/{total:,} torrents read, {filled:,} filled", file=sys.stderr, flush=True)
+        rep["confirmed_filled"] = st.backfill_confirmed(progress=progress)
+        up = st.stats.uptime_30d()
+        rep["uptime_runs"] = len(st.stats.life["runs"])
+        rep["availability_30d"] = up["availability_30d"]
+        rep["outages_30d"] = up["outages_30d"]
+    finally:
+        st.close()                                          # checkpoint (with conf_backfill) + stats.json (runs)
+    match_owner([os.path.join(dst, n) for n in os.listdir(dst)], dst)
+    rep["seconds"] = round(time.time() - t0, 1)
+    rep["result"] = "ok"
+    return rep
+
+
 def match_owner(paths, ref_dir):
     """Run as root, new files would belong to root and the service (its own user) could not rewrite them."""
     if not hasattr(os, "geteuid") or os.geteuid() != 0:
@@ -144,18 +187,74 @@ def match_owner(paths, ref_dir):
                     pass
 
 
+def settings_cmd(dst, args, shell=False):
+    import settings as SET
+    sub = args[0] if args else "show"
+    if sub == "show":
+        vals = SET.load(dst) if os.path.isdir(dst) else {}
+        has_pw = bool(SET.read_password_hash(dst)) if os.path.isdir(dst) else False
+        if shell:
+            for line in SET.shell_lines(vals):
+                print(line)
+            if has_pw:
+                print("TS_PANEL_PASSWORD=1")
+        else:
+            print(json.dumps({"values": vals, "panel_password": has_pw}, indent=2))
+        return vals
+    if sub == "set":
+        vals = SET.load(dst)
+        for kv in args[1:]:
+            k, sep, v = kv.partition("=")
+            if not sep:
+                raise SystemExit(f"settings set: KEY=VALUE expected, got {kv!r}")
+            try:
+                vals[k] = SET.validate(k, v)
+            except SET.SettingError as e:
+                raise SystemExit(f"settings set: {e}")
+        try:
+            SET.check_consistency(vals)
+        except SET.SettingError as e:
+            raise SystemExit(f"settings set: {e}")
+        SET.save(dst, vals)
+        match_owner([os.path.join(dst, SET.FILE)], dst)
+        print(json.dumps({"values": vals}, indent=2))
+        return vals
+    if sub == "reset":
+        vals = SET.load(dst)
+        for k in args[1:]:
+            if k not in SET.SPEC:
+                raise SystemExit(f"settings reset: unknown setting {k!r}")
+            vals.pop(k, None)
+        SET.save(dst, vals)
+        match_owner([os.path.join(dst, SET.FILE)], dst)
+        print(json.dumps({"values": vals}, indent=2))
+        return vals
+    if sub == "clear-password":
+        print("panel password removed" if SET.clear_password(dst) else "no panel password")
+        return {}
+    raise SystemExit(f"settings: unknown subcommand {sub!r} (show | set | reset | clear-password)")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="DHT Search data tools", formatter_class=argparse.RawDescriptionHelpFormatter,
                                  epilog=__doc__)
-    ap.add_argument("command", choices=["info", "export-v3"])
+    ap.add_argument("command", choices=["info", "export-v3", "upgrade", "settings"])
+    ap.add_argument("args", nargs="*", help="settings: show | set KEY=VALUE… | reset KEY… | clear-password")
+    ap.add_argument("--shell", action="store_true", help="settings show: TS_*=value lines")
     ap.add_argument("--data", default=os.path.join(ROOT, "data"))
     ap.add_argument("--apply", action="store_true", help="write (without it: dry run)")
     ap.add_argument("--legacy-categories", action="store_true", help="Spanish category names (for 2.x)")
     ap.add_argument("--force", action="store_true", help="skip the 'service is running' check")
     a = ap.parse_args(argv)
     dst = os.path.abspath(a.data)
+    if a.command == "settings":
+        return settings_cmd(dst, a.args, a.shell)
     if a.command == "info":
         rep = info(dst)
+    elif a.command == "upgrade":
+        if not a.force:
+            refuse_if_running(dst)
+        rep = upgrade(dst)
     else:
         if a.apply and not a.force:
             refuse_if_running(dst)

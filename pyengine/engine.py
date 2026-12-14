@@ -1,0 +1,892 @@
+"""OwnEngine: the crawler engine without libtorrent (asyncio, one event loop per worker process).
+
+Same contract as crawler.Crawler inside a shards worker (see shards.py): Engine(store, cfg), run(), stop(),
+_start_job(ih, kind), jobs, live, tracker_stats, brake, apply_setting(), set_memory_pressure(), snapshot(), and
+self._tick(now) once per loop iteration. The store is the worker's RemoteStore.
+
+A probe ("fetch": get the metadata; "refresh": re-measure the swarm) does what the libtorrent one does, with the same
+timeouts, the same per-source breakdown (trackers' scrapes, DHT addresses, peers reached by connecting: cs / cp / ci)
+and the same failure reasons, so the two engines can be compared:
+  1. scrape every tracker (batched per tick) and announce to the UDP ones (peers to connect to; "stopped" at the end);
+  2. iterative get_peers in our own DHT node (nothing announced);
+  3. connect (MSE first, plain if refused) to: who announced it to us, who the main process knows, DHT and tracker
+     peers; read have_all / bitfield (seeder or not) and fetch the info dictionary with ut_metadata (SHA-1 checked).
+Counted differently: cp / ci are distinct peers reached during the probe (libtorrent: most connected at once).
+"""
+import asyncio
+import heapq
+import logging
+import os
+import random
+import socket
+import threading
+import time
+from collections import Counter, deque
+
+from sysload import CpuMeter, LoopBrake
+from textutil import summarize_files
+from trackers import DEFAULT_TRACKERS
+
+from . import krpc, peerwire
+from . import trackers as trk
+from .bencode import decode, encode
+
+log = logging.getLogger("pyengine")
+
+ENGINE_NAME = "own"
+TICK = 0.05
+BOOTSTRAP = [("router.bittorrent.com", 6881), ("router.utorrent.com", 6881), ("dht.transmissionbt.com", 6881),
+             ("dht.libtorrent.org", 25401)]
+# the same rules as crawler.py (kept in step by hand: importing crawler would load libtorrent into this process)
+NODES_MAX = 30_000
+NODE_MAX_FAILS = 3
+DHT_CONNECT_MAX = 60
+META_T_BUCKETS = (10, 20, 30, 45, 60, 90)
+TIMEOUT_MIN, TIMEOUT_MARGIN, TIMEOUT_SAMPLES = 30, 1.5, 100
+MAX_FILES_KEPT = 5000
+# own engine
+JOB_CONNS = 12                   # connections one probe may have open or opening at once
+JOB_ATTEMPTS = 100               # connection attempts per probe
+META_FETCHERS = 2                # peers asked for the metadata at once (the others only report their bitfield)
+CONNECT_TIMEOUT = 7.0
+SESSION_MAX = 40.0
+RELOOKUP_S = 30                  # a fetch probe without candidates looks the DHT up again after this
+STATUS_WAIT = 4.0                # s a connected peer is kept to learn whether it is a seeder
+
+
+def _now():
+    return time.time()
+
+
+class Job:
+    """One probe, also the object peerwire sessions report to."""
+
+    def __init__(self, eng, ih, kind, timeout):
+        self.eng = eng
+        self.ih = ih
+        self.ih_bytes = bytes.fromhex(ih)
+        self.kind = kind
+        self.started = _now()
+        self.deadline = self.started + timeout
+        self.finish_at = None
+        self.finished = False
+        self.saved = self.md = False
+        self.seeds = self.peers = 0
+        self.scrape_asked = self.scrape_n = 0
+        self.scrape_ok = False
+        self.tr = {}
+        self.announced = []             # trackers that took our announce ("stopped" at the end)
+        self.dht_ips = set()
+        self.peer_ips = set()           # (ip, port) with the handshake done (any role)
+        self.seed_ips = set()           # (ip, port) seeders
+        self.cand = set()               # every candidate address (why a probe failed)
+        self.queue = deque()            # addresses to connect to
+        self.tried = set()
+        self.attempts = 0
+        self.dht_conn = 0
+        self.tasks = set()
+        self.open = 0                   # connections open or opening
+        self.sessions = {}              # (ip, port) -> peerwire.Session (handshaken)
+        self.fetchers = set()
+        self.info_bytes = None
+        self.num_pieces = 0
+        self.lookups = 0
+        self.lookup_task = None
+        self.t_conn = {}                # session -> when its handshake finished
+
+    # ------------------------------------------------------------- candidates
+    def add_peers(self, peers, front=False, counter=None):
+        n = 0
+        for ip, port in peers:
+            a = (ip, int(port))
+            if a in self.cand or not self.eng._peer_ok(ip) or not 0 < a[1] < 65536:
+                continue
+            self.cand.add(a)
+            if front:
+                self.queue.appendleft(a)
+            else:
+                self.queue.append(a)
+            n += 1
+        if n and counter:
+            self.eng.store.counters[counter] += n
+        return n
+
+    # ------------------------------------------------------------- peerwire callbacks
+    def on_tcp(self, s):
+        self.eng.live_c["tcp_ok"] += 1
+
+    def on_connected(self, s):
+        self.peer_ips.add((s.ip, s.port))
+        self.sessions[(s.ip, s.port)] = s
+        self.t_conn[s] = self.eng.loop.time()
+        self.eng.live_c["handshakes"] += 1
+        if s.encrypted:
+            self.eng.live_c["encrypted"] += 1
+
+    def want_metadata(self, s):
+        if self.info_bytes is not None or self.finished:
+            return False
+        if len(self.fetchers) >= META_FETCHERS and s not in self.fetchers:
+            return False
+        self.fetchers.add(s)
+        return True
+
+    def meta_released(self, s, bad=False):
+        self.fetchers.discard(s)
+        if bad:
+            self.eng.store.counters["own_meta_bad"] += 1
+        if self.info_bytes is None:                       # let a waiting peer try
+            for o in list(self.sessions.values()):
+                if o is not s and not o.fetching and not o.meta_bad and o.ut_id:
+                    o._maybe_fetch()
+                    if o.fetching:
+                        break
+
+    def on_metadata(self, s, blob):
+        self.fetchers.discard(s)
+        if self.info_bytes is not None or self.finished:
+            return
+        try:
+            info = decode(blob)
+            if not isinstance(info, dict):
+                raise ValueError("not a dict")
+        except ValueError:
+            self.eng.store.counters["own_meta_bad"] += 1
+            return
+        self.info_bytes = blob
+        self.num_pieces = _num_pieces(info)
+        self.eng._on_metadata(self, info)
+
+    def release(self, s, now):
+        """May this session close? Once its role is known (or it had time to tell) and it is not fetching."""
+        if s.fetching:
+            return False
+        age = now - self.t_conn.get(s, now)
+        told = s.have_all or s.have_none or s.bits is not None
+        if self.info_bytes is not None:
+            return told or age > STATUS_WAIT
+        if s.meta_bad or (not s.ut_id and age > STATUS_WAIT):
+            return told or age > STATUS_WAIT
+        return False                                       # may still give us the metadata
+
+    def on_closed(self, s, connected):
+        self.fetchers.discard(s)
+        eng = self.eng
+        if not connected and s.error.startswith("connect: Timeout"):
+            eng.live_c["connect_timeouts"] += 1
+        eng.traffic_rx += s.stream.rx if s.stream is not None else 0
+        eng.traffic_tx += s.stream.tx if s.stream is not None else 0
+
+    # ------------------------------------------------------------- result
+    def roles(self):
+        """(ip, port) -> 1 seeder / 0 leecher / -1 unknown, for every peer reached."""
+        out = {}
+        for a, s in self.sessions.items():
+            r = s.seeder(self.num_pieces)
+            out[a] = 1 if r else (0 if r is False else -1)
+        return out
+
+    def detail(self, now):
+        return {"at": int(now),
+                "tr": [{"u": u, **v} for u, v in self.tr.items()],
+                "cs": len(self.seed_ips), "cp": len(self.peer_ips - self.seed_ips), "ci": len(self.peer_ips),
+                "dht": len(self.dht_ips), "md": int(self.md)}
+
+
+def _num_pieces(info):
+    p = info.get(b"pieces")
+    if isinstance(p, bytes) and p:
+        return len(p) // 20
+    pl = info.get(b"piece length")
+    total = sum(sz for _p, sz in _files(info))
+    return (total + pl - 1) // pl if isinstance(pl, int) and pl > 0 else 0
+
+
+def _s(v):
+    return v.decode("utf-8", "replace") if isinstance(v, bytes) else ""
+
+
+def _files(info):
+    """(path, size) of the real files (padding files left out), multi-file paths under the torrent's name."""
+    name = _s(info.get(b"name.utf-8") or info.get(b"name"))
+    fl = info.get(b"files")
+    if isinstance(fl, list):
+        for f in fl:
+            if not isinstance(f, dict):
+                continue
+            ln = f.get(b"length")
+            if not isinstance(ln, int) or ln < 0:
+                continue
+            attr = f.get(b"attr")
+            if isinstance(attr, bytes) and b"p" in attr:
+                continue
+            parts = f.get(b"path.utf-8") or f.get(b"path")
+            if not isinstance(parts, list):
+                continue
+            path = "/".join(_s(x) for x in parts if isinstance(x, bytes))
+            yield (name + "/" + path if name else path), ln
+        return
+    ln = info.get(b"length")
+    if isinstance(ln, int) and ln >= 0:
+        yield name, ln
+        return
+    tree = info.get(b"file tree")                          # BitTorrent v2 only (hybrid torrents have "files" too)
+    if isinstance(tree, dict):
+        stack = [((name,) if name else (), tree)]
+        n = 0
+        while stack and n < 1_000_000:
+            pre, node = stack.pop()
+            for k, v in node.items():
+                if not isinstance(v, dict):
+                    continue
+                if k == b"" and isinstance(v.get(b"length"), int):
+                    n += 1
+                    yield "/".join(pre), v[b"length"]
+                else:
+                    stack.append((pre + (_s(k),), v))
+
+
+def extract(info):
+    """The torrent's searchable fields from its info dictionary (same shape as crawler.Crawler._extract)."""
+    name = _s(info.get(b"name.utf-8") or info.get(b"name")) or "?"
+    total = [0]
+
+    def gen():
+        for p, sz in _files(info):
+            total[0] += sz
+            yield p, sz
+    files, n_files, category, exts = summarize_files(gen(), name, MAX_FILES_KEPT)
+    pl = info.get(b"piece length")
+    return {"name": name, "size": total[0], "files": files, "file_count": n_files, "category": category, "exts": exts,
+            "piece_length": pl if isinstance(pl, int) else 0, "created": 0, "comment": "", "created_by": "",
+            "private": info.get(b"private") == 1, "trackers": []}
+
+
+class OwnEngine(threading.Thread):
+    worker_index, worker_count = 0, 1
+
+    def __init__(self, store, cfg=None):
+        super().__init__(daemon=True, name="pyengine")
+        c = {"port": 6881, "max_probes": 60, "probe_timeout": 90, "adaptive_timeout": True, "health_window": 18,
+             "refresh_window": 20, "sample_qps": 10, "connection_speed": 30, "connections_limit": 3000,
+             "nopeer_giveup": 30, "bep51_buffer": 2000, "use_trackers": True, "refresh": True, "encryption": "prefer",
+             "bootstrap": None, "allow_private": False, "state_file": os.path.join(store.dir, "dht_state.bin")}
+        c.update(cfg or {})
+        c["trackers"] = list(c.get("trackers") or DEFAULT_TRACKERS)
+        self.cfg, self.store = c, store
+        base, fname = os.path.split(c["state_file"])
+        self.state_file = os.path.join(base, fname.replace("dht_state", "dht_own", 1))   # not libtorrent's format
+        self.stop_evt = threading.Event()
+        self.jobs = {}
+        self.by_bytes = {}
+        self.known_nodes = {}
+        self.node_heap = []
+        self.live = {"engine": ENGINE_NAME}
+        self.live_c = Counter()           # running totals: tcp_ok, handshakes, encrypted, connect_timeouts, incoming_*
+        self.tracker_stats = {}
+        self.error = None
+        self.ext_ips = set()
+        self.mem_level, self.mem_factor = 0, 1.0
+        self.cpu = CpuMeter()
+        self.brake = LoopBrake()
+        self._meta_dt = deque(maxlen=400)
+        self.probe_timeout_now = int(c["probe_timeout"])
+        self._tokens = 0.0
+        self._tok_t = time.time()
+        self._ctokens = 0.0
+        self._ctok_t = time.time()
+        self.peer_id = peerwire.make_peer_id()
+        self.node = self.trk = None
+        self.loop = None
+        self.conns = 0                    # connections open or opening (all probes)
+        self.traffic_rx = self.traffic_tx = 0
+        self._prev = None
+        self._scrape_q = []               # ih_bytes waiting for this tick's batched scrape
+        self._bg = set()                  # background tasks (kept referenced)
+        self.sample_supported = True
+
+    # ------------------------------------------------------------------ contract
+    def stop(self):
+        self.stop_evt.set()
+
+    def _tick(self, now):
+        """Replaced by shards.Link.tick in a worker."""
+
+    def run(self):
+        try:
+            asyncio.run(self._main())
+        except Exception as e:
+            self.error = f"own engine stopped: {type(e).__name__}: {e}"
+            log.exception(self.error)
+
+    def max_probes_now(self):
+        return int(self.cfg["max_probes"] * self.mem_factor * self.brake.factor)
+
+    def set_memory_pressure(self, level):
+        level = max(0, min(int(level), 2))
+        self.mem_level, self.mem_factor = level, (1.0, 0.5, 0.0)[level]
+        self.live["memory_level"] = level
+
+    def apply_setting(self, key, value):
+        self.cfg[key] = value
+        if key == "probe_timeout":
+            self._update_timeout()
+
+    def _conn_limit(self):
+        return max(int((self.cfg.get("connections_limit") or 3000) * (1.0, 0.5, 0.25)[self.mem_level]), 20)
+
+    def _peer_ok(self, ip):
+        return bool(ip) and ip not in self.ext_ips and krpc.is_global(ip, self.cfg["allow_private"])
+
+    # ------------------------------------------------------------------ main loop
+    async def _main(self):
+        loop = self.loop = asyncio.get_running_loop()
+        port = int(self.cfg["port"])
+        state = self._load_state()
+        self.node = krpc.Node(self, state.get("id"), allow_private=self.cfg["allow_private"],
+                              stored_torrents=int(self.cfg.get("dht_max_torrents") or krpc.STORED_TORRENTS))
+        try:
+            await loop.create_datagram_endpoint(lambda: self.node, local_addr=("0.0.0.0", port))
+        except OSError as e:
+            self.error = f"DHT port {port}/udp: {e}"
+            log.error(self.error)
+            return
+        self.trk = trk.Client(self.peer_id, port, self.cfg["allow_private"])
+        await loop.create_datagram_endpoint(lambda: self.trk, local_addr=("0.0.0.0", 0))
+        server = None
+        try:
+            server = await asyncio.start_server(self._on_incoming, "0.0.0.0", port, backlog=128)
+        except OSError as e:
+            log.warning("peer port %s/tcp not available (%s): no incoming peer connections", port, e)
+        log.info("own engine: DHT node %s on port %s (%d nodes from the last run)", self.node.id.hex()[:12], port,
+                 len(state.get("nodes", [])))
+        for addr in list(self.store.nodes)[:20000]:
+            try:
+                ip, _, p = addr.rpartition(":")
+                self._add_node((ip, int(p)))
+            except ValueError:
+                pass
+        self._spawn(self._dht_bootstrap(state.get("nodes", [])))
+        t_stats = t_pt = t_maint = t_state = t_sum = 0.0
+        try:
+            while not self.stop_evt.is_set():
+                t0 = loop.time()
+                await asyncio.sleep(TICK)
+                lag = max(loop.time() - t0 - TICK, 0.0)
+                t_work = time.monotonic()
+                now = time.time()
+                try:
+                    self._service_jobs(now)
+                    self._connect_round()
+                    self._flush_scrapes()
+                    self._sample_nodes(now)
+                    self._tick(now)
+                    if now - t_stats >= 2:
+                        t_stats = now
+                        self._stats(now)
+                    if now - t_pt >= 10:
+                        t_pt = now
+                        self._record_point(now)
+                    if now - t_maint >= 30:
+                        t_maint = now
+                        self._spawn(self._maintain())
+                    if now - t_state >= 300:
+                        t_state = now
+                        self._save_state()
+                    if now - t_sum >= 60:
+                        t_sum = now
+                        self._log_summary()
+                except Exception:
+                    log.exception("error in the own engine loop")
+                self._note_loop((time.monotonic() - t_work) * 1000.0 + lag * 1000.0)
+        finally:
+            self._save_state()
+            for job in list(self.jobs.values()):
+                self._close_job(job)
+            for t in list(self._bg):
+                t.cancel()
+            if server is not None:
+                server.close()
+            self.trk.close()
+            if self.node.transport is not None:
+                self.node.transport.close()
+            await asyncio.sleep(0)
+
+    def _spawn(self, coro):
+        t = self.loop.create_task(coro)
+        self._bg.add(t)
+        t.add_done_callback(self._bg_done)
+        return t
+
+    def _bg_done(self, t):
+        self._bg.discard(t)
+        if not t.cancelled() and t.exception() is not None:
+            log.debug("background task: %r", t.exception())
+
+    # ------------------------------------------------------------------ DHT events (krpc.Node -> engine)
+    def dht_get_peers(self, ih, addr):
+        self.store.add_hash(ih, "get_peers", prio=False)
+
+    def dht_announce(self, ih, ip, port, addr):
+        peer = (ip, port) if port and self._peer_ok(ip) else None
+        self.store.add_hash(ih, "announce", prio=True, peer=peer)
+        job = self.jobs.get(ih)
+        if peer and job is not None and not job.finished:
+            job.add_peers([peer], front=True, counter="direct_connects")
+        self.store.note_peer(ip)
+        if peer is not None:
+            self.store.peers.note(ih, ip, port, -1, "", "a")
+
+    def dht_node(self, addr, nid):
+        self._add_node(addr)
+
+    def dht_query_in(self, addr, unsolicited):
+        if unsolicited:
+            self.live_c["incoming_dht"] += 1
+
+    def dht_external_ip(self, ip):
+        if ip not in self.ext_ips:
+            self.ext_ips.add(ip)
+            log.info("external IP detected: %s (excluded from queries and connections)", ip)
+
+    # ------------------------------------------------------------------ DHT upkeep and BEP 51
+    async def _dht_bootstrap(self, saved):
+        loop = self.loop
+        seeds = [tuple(a) for a in saved][:300]
+        boot = self.cfg["bootstrap"] if self.cfg["bootstrap"] is not None else BOOTSTRAP
+        for host, port in boot:
+            try:
+                infos = await asyncio.wait_for(loop.getaddrinfo(host, port, family=socket.AF_INET, type=socket.SOCK_DGRAM), 5)
+                seeds.extend(i[4][:2] for i in infos[:2])
+            except (OSError, asyncio.TimeoutError):
+                pass
+        seeds += [a for a in list(self.known_nodes)[:200] if a not in seeds]
+        if not seeds:
+            return
+        futs = [self.node.query(a, "find_node", {b"target": self.node.id}) for a in seeds[:400]]
+        await asyncio.gather(*futs, return_exceptions=True)
+        await self.node.lookup(self.node.id, "find_node", seeds=seeds[:50], max_queries=150)
+        log.info("own engine: DHT bootstrap done, %d nodes in the routing table", len(self.node.table))
+
+    async def _maintain(self):
+        node = self.node
+        if len(node.table) < 20:
+            await self._dht_bootstrap([])
+            return
+        stale = node.table.stale(time.time(), 16)
+        if stale:
+            await asyncio.gather(*[node.query(a, "ping") for a in stale], return_exceptions=True)
+        if len(self.known_nodes) < self._nodes_max():
+            await node.lookup(os.urandom(20), "find_node", max_queries=60)        # new nodes for BEP 51
+
+    def _nodes_max(self):
+        return int(self.cfg.get("nodes_max") or NODES_MAX)
+
+    def _add_node(self, addr):
+        t = (addr[0], int(addr[1]))
+        if t in self.known_nodes or t[0] in self.ext_ips or not krpc.is_global(t[0], self.cfg["allow_private"]):
+            return
+        if not 0 < t[1] < 65536 or len(self.known_nodes) >= self._nodes_max():
+            return
+        if self.worker_count > 1:
+            from shards import node_shard
+            if node_shard(f"{t[0]}:{t[1]}", self.worker_count) != self.worker_index:
+                return
+        self.known_nodes[t] = [0.0, 0]
+        heapq.heappush(self.node_heap, (0.0, t))
+        self.store.note_node(f"{t[0]}:{t[1]}")
+
+    def _sample_nodes(self, now):
+        if not self.node_heap or self.node is None:
+            return
+        qps = float(self.cfg["sample_qps"])
+        buf = int(self.cfg.get("bep51_buffer") or 0)
+        q = getattr(self.store, "queues", {}).get("other")
+        paused = bool(buf and q is not None and len(q) >= buf)
+        self.live["bep51_paused"] = paused
+        if paused:
+            self._tokens, self._tok_t = 0.0, now
+            self.store.counters["bep51_paused_ticks"] += 1
+            return
+        self._tokens = min(self._tokens + (now - self._tok_t) * qps, qps * 2)
+        self._tok_t = now
+        hp, known = self.node_heap, self.known_nodes
+        while self._tokens >= 1 and hp and hp[0][0] <= now:
+            due, t = heapq.heappop(hp)
+            e = known.get(t)
+            if e is None or e[0] != due:
+                continue
+            if e[1] >= NODE_MAX_FAILS:
+                del known[t]
+                self.store.counters["bep51_nodes_evicted"] += 1
+                continue
+            e[1] += 1
+            e[0] = now + 120 * (2 ** (e[1] - 1)) * random.uniform(1.0, 1.3)
+            heapq.heappush(hp, (e[0], t))
+            self._tokens -= 1
+            self.store.counters["bep51_queries"] += 1
+            fut = self.node.query(t, "sample_infohashes", {b"target": os.urandom(20)})
+            fut.add_done_callback(lambda f, t=t: self._on_samples(t, f))
+
+    def _on_samples(self, t, fut):
+        if fut.cancelled() or fut.exception() is not None:
+            return
+        r = fut.result()
+        st = self.store
+        st.counters["bep51_replies"] += 1
+        samples = r.get(b"samples")
+        if isinstance(samples, bytes):
+            for i in range(0, min(len(samples), 20 * 200) - 19, 20):
+                st.counters["bep51_hashes"] += 1
+                st.add_hash(samples[i:i + 20].hex(), "bep51")
+        for _nid, a in krpc.unpack_nodes(r.get(b"nodes"))[:16]:
+            self._add_node(a)
+        interval = r.get(b"interval")
+        interval = interval if isinstance(interval, int) and interval > 0 else 60
+        if t in self.known_nodes:
+            nxt = time.time() + min(max(interval, 60), 21600) * random.uniform(1.0, 1.3)
+            self.known_nodes[t] = [nxt, 0]
+            heapq.heappush(self.node_heap, (nxt, t))
+
+    # ------------------------------------------------------------------ probes
+    def _start_job(self, ih, kind):
+        ih = ih.lower()
+        if ih in self.jobs:
+            return
+        if self.node is None or self.loop is None or len(ih) != 40:
+            (self.store.mark_failed if kind == "fetch" else self.store.defer_refresh)(ih)
+            return
+        timeout = self.probe_timeout_now if kind == "fetch" else self.cfg["refresh_window"]
+        job = Job(self, ih, kind, timeout)
+        self.jobs[ih] = job
+        self.by_bytes[job.ih_bytes] = job
+        if kind == "refresh":
+            job.finish_at = job.started + self.cfg["refresh_window"]
+            job.add_peers([(r["ip"], r["port"]) for r in self.store.peers.peers_of(ih, 8)], front=True,
+                          counter="known_connects")
+        else:
+            job.add_peers([tuple(p) for p in self.store.hash_peers(ih)], front=True, counter="direct_connects")
+        if self.cfg["use_trackers"]:
+            job.tr = {u: {} for u in self.cfg["trackers"]}
+            job.scrape_asked = len(self.cfg["trackers"])
+            self._scrape_q.append(job.ih_bytes)
+            for u in self.cfg["trackers"]:
+                if u.startswith("udp://") and not self.trk.resting(u):
+                    self._spawn(self._announce(job, u))
+        self._lookup(job)
+
+    def _lookup(self, job):
+        job.lookups += 1
+        self.store.counters["dht_lookups"] += 1
+
+        def values(ps):
+            if job.finished:
+                return
+            fresh = [p for p in ps if self._peer_ok(p[0])]
+            for ip, _p in fresh:
+                if len(job.dht_ips) < 500:
+                    job.dht_ips.add(ip)
+                if getattr(self.store.peers, "enabled", False):
+                    self.store.peers.note(job.ih, ip, _p, -1, "", "d")
+            room = DHT_CONNECT_MAX - job.dht_conn
+            if room > 0:
+                job.dht_conn += job.add_peers(fresh[:room], counter="dht_connects")
+        job.lookup_task = self._spawn(self.node.lookup(job.ih_bytes, "get_peers", on_values=values,
+                                                       time_limit=min(25.0, max(job.deadline - time.time(), 5.0))))
+
+    async def _announce(self, job, url):
+        try:
+            seeds, leech, peers = await self.trk.announce(url, job.ih_bytes)
+        except trk.TrackerError as e:
+            self._tr_stat(url, "announce_fail", str(e))
+            d = job.tr.setdefault(url, {})
+            if "r" not in d:
+                d["ae"] = str(e)[:160]
+            return
+        self._tr_stat(url, "announce_ok")
+        if job.finished:
+            self.trk.stopped(url, job.ih_bytes)
+            return
+        job.announced.append(url)
+        d = job.tr.setdefault(url, {})
+        d["r"] = max(d.get("r", 0), len(peers))
+        d.pop("ae", None)
+        job.add_peers(peers)
+
+    def _flush_scrapes(self):
+        if not self._scrape_q:
+            return
+        batch, self._scrape_q = self._scrape_q, []
+        for i in range(0, len(batch), trk.BATCH):
+            part = batch[i:i + trk.BATCH]
+            for u in self.cfg["trackers"]:
+                self._spawn(self._scrape(u, part))
+
+    async def _scrape(self, url, ihs):
+        try:
+            res = await self.trk.scrape(url, ihs)
+        except trk.TrackerError as e:
+            self._tr_stat(url, "scrape_fail", str(e))
+            for ihb in ihs:
+                job = self.by_bytes.get(ihb)
+                if job is not None and "s" not in job.tr.get(url, {}):
+                    job.tr.setdefault(url, {})["e"] = str(e)[:160]
+            return
+        self._tr_stat(url, "scrape_ok")
+        now = time.time()
+        for ihb, (s, l) in res.items():
+            job = self.by_bytes.get(ihb)
+            if job is None or job.finished:
+                continue
+            job.scrape_ok = True
+            job.scrape_n += 1
+            job.tr.setdefault(url, {}).update(s=s, l=l)
+            job.tr[url].pop("e", None)
+            job.seeds, job.peers = max(job.seeds, s), max(job.peers, l)
+            if job.finish_at:
+                allin = job.scrape_asked and job.scrape_n >= job.scrape_asked
+                job.finish_at = min(job.finish_at, now + (1 if allin else 4))
+
+    def _tr_stat(self, url, key, err=""):
+        s = self.tracker_stats.get(url)
+        if s is None:
+            if len(self.tracker_stats) > 200:
+                return
+            s = self.tracker_stats[url] = {"scrape_ok": 0, "scrape_fail": 0, "announce_ok": 0, "announce_fail": 0,
+                                           "last_ok": 0, "last_fail": 0, "last_error": ""}
+        s[key] += 1
+        if key.endswith("_ok"):
+            s["last_ok"] = int(time.time())
+        else:
+            s["last_fail"], s["last_error"] = int(time.time()), str(err)[:160]
+
+    def _connect_round(self):
+        """Hands out this tick's connection attempts (connection_speed per second) round-robin over the probes."""
+        now = time.time()
+        rate = float(self.cfg["connection_speed"])
+        self._ctokens = min(self._ctokens + (now - self._ctok_t) * rate, max(rate, 1.0))
+        self._ctok_t = now
+        limit = self._conn_limit()
+        jobs = [j for j in self.jobs.values() if j.queue and not j.finished and j.open < JOB_CONNS and j.attempts < JOB_ATTEMPTS]
+        random.shuffle(jobs)
+        while self._ctokens >= 1 and jobs and self.conns < limit:
+            nxt = []
+            for job in jobs:
+                if self._ctokens < 1 or self.conns >= limit:
+                    break
+                a = job.queue.popleft()
+                if a in job.tried:
+                    continue
+                job.tried.add(a)
+                job.attempts += 1
+                job.open += 1
+                self.conns += 1
+                self._ctokens -= 1
+                self.live_c["connection_attempts"] += 1
+                t = self.loop.create_task(peerwire.connect(job, a[0], a[1], self.peer_id, self.cfg["encryption"],
+                                                           CONNECT_TIMEOUT, SESSION_MAX))
+                job.tasks.add(t)
+                t.add_done_callback(lambda t, job=job: self._conn_done(job, t))
+                if job.queue and job.open < JOB_CONNS and job.attempts < JOB_ATTEMPTS:
+                    nxt.append(job)
+            jobs = nxt
+
+    def _conn_done(self, job, t):
+        job.tasks.discard(t)
+        job.open -= 1
+        self.conns -= 1
+        if not t.cancelled() and t.exception() is not None:
+            log.debug("peer session: %r", t.exception())
+
+    async def _on_incoming(self, reader, writer):
+        self.live_c["incoming_tcp"] += 1
+        if self.conns >= self._conn_limit() or not self.jobs:
+            writer.close()
+            return
+        self.conns += 1
+        try:
+            await peerwire.accept(reader, writer, self.by_bytes.get, lambda: list(self.by_bytes), self.peer_id)
+        finally:
+            self.conns -= 1
+
+    def _on_metadata(self, job, info):
+        if job.saved:
+            return
+        job.saved = job.md = True
+        now = time.time()
+        if job.kind == "fetch":
+            dt = now - job.started
+            self._meta_dt.append(dt)
+            b = next((x for x in META_T_BUCKETS if dt < x), None)
+            self.store.counters[f"meta_t_lt{b}" if b else f"meta_t_ge{META_T_BUCKETS[-1]}"] += 1
+            try:
+                self.store.save_torrent(job.ih, extract(info))
+                self.store.counters["metadata_ok"] += 1
+            except Exception:
+                log.exception("could not read the metadata of %s", job.ih)
+        allin = job.scrape_asked and job.scrape_n >= job.scrape_asked
+        fin = now + (1 if allin else 4 if job.scrape_ok else self.cfg["health_window"])
+        job.finish_at = min(job.finish_at, fin) if job.finish_at else fin
+
+    def _service_jobs(self, now):
+        for ih, job in list(self.jobs.items()):
+            done = False
+            if job.finish_at and now >= job.finish_at:
+                done = True
+                self._report(job, now)
+            elif not job.saved and now >= job.deadline:
+                done = True
+                if job.kind == "fetch":
+                    self.store.counters[self._fail_reason(job)] += 1
+                    self.store.mark_failed(ih)
+            elif (job.kind == "fetch" and not job.saved and self.cfg["nopeer_giveup"]
+                  and now - job.started >= self.cfg["nopeer_giveup"] and not job.cand and not job.peer_ips
+                  and not job.open):
+                done = True
+                self.store.counters["probe_nopeers"] += 1
+                self.store.counters["fail_nopeers"] += 1
+                self.store.mark_failed(ih)
+            elif (job.kind == "fetch" and not job.saved and not job.queue and not job.open and job.lookups < 2
+                  and now - job.started >= RELOOKUP_S and job.lookup_task is not None and job.lookup_task.done()):
+                self._lookup(job)                        # nothing left to try: look the DHT up once more
+            if done:
+                self._close_job(job)
+
+    def _report(self, job, now):
+        roles = job.roles()
+        job.seed_ips = {a for a, r in roles.items() if r == 1}
+        ps = self.store.peers
+        if getattr(ps, "enabled", False):
+            for a, s in job.sessions.items():
+                ps.note(job.ih, s.ip, s.port if not s.incoming else 0, roles.get(a, -1), s.client, "c")
+        d = job.detail(now)
+        seeds, peers = max(job.seeds, d["cs"]), max(job.peers, d["cp"])
+        self.store.update_health(job.ih, seeds, peers, "scrape" if job.scrape_ok else "swarm", job.scrape_n, detail=d)
+
+    @staticmethod
+    def _fail_reason(job):
+        if not job.cand and not job.dht_ips and not job.peer_ips:
+            return "fail_nopeers"
+        if not job.peer_ips:
+            return "fail_noconnect"
+        return "fail_nometa"
+
+    def _close_job(self, job):
+        job.finished = True
+        for t in list(job.tasks):
+            t.cancel()
+        if job.lookup_task is not None and not job.lookup_task.done():
+            job.lookup_task.cancel()
+        for u in job.announced:
+            self.trk.stopped(u, job.ih_bytes)
+        self.jobs.pop(job.ih, None)
+        self.by_bytes.pop(job.ih_bytes, None)
+
+    # ------------------------------------------------------------------ telemetry
+    def _update_timeout(self):
+        mx = int(self.cfg["probe_timeout"])
+        if not self.cfg.get("adaptive_timeout", True) or len(self._meta_dt) < TIMEOUT_SAMPLES:
+            self.probe_timeout_now = mx
+        else:
+            xs = sorted(self._meta_dt)
+            p95 = xs[min(int(len(xs) * 0.95), len(xs) - 1)]
+            self.probe_timeout_now = int(min(mx, max(TIMEOUT_MIN, p95 * TIMEOUT_MARGIN)))
+        self.live["probe_timeout_now"] = self.probe_timeout_now
+        return self.probe_timeout_now
+
+    def _note_loop(self, ms):
+        before = self.brake.factor
+        f = self.brake.note(ms)
+        if f != before:
+            log.warning("CPU brake (own engine): %.0f ms per iteration: probes at %d %%", ms, f * 100)
+            self.live["cpu_brake"] = f
+
+    def _stats(self, now):
+        node, tc = self.node, self.trk
+        rx = node.stats["bytes_in"] + tc.rx + self.traffic_rx
+        tx = node.stats["bytes_out"] + tc.tx + self.traffic_tx
+        rx_all, tx_all = rx, tx                          # peer traffic is counted when each connection closes
+        rx_bps = tx_bps = 0.0
+        if self._prev:
+            dt = max(now - self._prev[0], 0.001)
+            drx, dtx = max(rx - self._prev[1], 0), max(tx - self._prev[2], 0)
+            rx_bps, tx_bps = max(rx_all - self._prev[3], 0) / dt, max(tx_all - self._prev[4], 0) / dt
+            self.store.stats.add_traffic(drx, dtx)
+        self._prev = (now, rx, tx, rx_all, tx_all)
+        lc = self.live_c
+        connected = sum(1 for j in self.jobs.values() for s in j.sessions.values() if not s.closed)
+        self.live.update({
+            "rx_total": rx_all, "tx_total": tx_all, "rx_bps": rx_bps, "tx_bps": tx_bps,
+            "dht_rx_total": node.stats["bytes_in"], "dht_tx_total": node.stats["bytes_out"],
+            "dht_nodes": len(node.table), "dht_nodes_metric": len(node.table),
+            "peers_connected": connected,
+            "peers_half_open": max(self.conns - connected, 0),
+            # the port is reachable if strangers reach it: TCP peers, or DHT queries from nodes we never wrote to
+            "incoming_connections": lc["incoming_tcp"] + lc["incoming_dht"],
+            "incoming_tcp": lc["incoming_tcp"], "incoming_dht": lc["incoming_dht"],
+            "connection_attempts": lc["connection_attempts"], "connect_timeouts": lc["connect_timeouts"],
+            "handshakes": lc["handshakes"], "encrypted": lc["encrypted"],
+            "dht_queries_in": sum(v for k, v in node.stats.items() if k.startswith("q_in_")),
+            "dht_timeouts": node.stats["timeouts"], "external_ip_known": bool(node.ext_ip),
+        })
+
+    def _record_point(self, now):
+        cpu = self.cpu.sample()
+        loop_avg, loop_max = self.brake.window()
+        self._update_timeout()
+        lv = self.live
+        if cpu is not None:
+            lv["cpu"], lv["cpu_pct"] = cpu
+        lv["cpu_cores"], lv["loop_ms"], lv["loop_ms_max"] = self.cpu.cores, loop_avg, loop_max
+        lv["cpu_brake"], lv["max_probes_now"] = self.brake.factor, self.max_probes_now()
+
+    def _log_summary(self):
+        c = self.store.counters
+        log.info("60s summary (own engine) | table %d nodes | known nodes %d | BEP51 %d queries %d replies | probes %d | "
+                 "connections %d | DHT in %s", len(self.node.table), len(self.known_nodes), c.get("bep51_queries", 0),
+                 c.get("bep51_replies", 0), len(self.jobs), self.conns,
+                 {k[5:]: v for k, v in self.node.stats.items() if k.startswith("q_in_")})
+
+    def mem_diag(self):
+        """Sizes of the own engine's structures that live longer than a probe (see shards.mem_diag)."""
+        nd, tk = self.node, self.trk
+        return {"by_bytes": len(self.by_bytes), "bg": len(self._bg), "conns": self.conns,
+                "dht_store": len(nd.peers) if nd else 0, "dht_table": len(nd.table) if nd else 0,
+                "dht_pending": len(nd.pending) if nd else 0, "contacted": len(nd.contacted) if nd else 0,
+                "trk_pending": len(tk.pending) if tk else 0, "trk_urls": len(tk.t) if tk else 0,
+                "sessions": sum(len(j.sessions) for j in self.jobs.values())}
+
+    def snapshot(self):
+        lv = dict(self.live)
+        lv["active_probes"] = len(self.jobs)
+        lv["refresh_probes"] = sum(1 for j in self.jobs.values() if j.kind == "refresh")
+        lv["nodes_known_to_crawl"] = len(self.known_nodes)
+        lv["bep51_nodes_due"] = sum(1 for e in self.known_nodes.values() if e[0] <= time.time())
+        q = getattr(self.store, "queues", {}).get("other")
+        lv["bep51_buffer"] = [len(q) if q is not None else 0, int(self.cfg.get("bep51_buffer") or 0)]
+        lv["sampling"] = True
+        lv["error"] = self.error
+        lv["engine"] = ENGINE_NAME
+        return lv
+
+    # ------------------------------------------------------------------ state
+    def _load_state(self):
+        try:
+            with open(self.state_file, "rb") as f:
+                d = decode(f.read())
+            nid = d.get(b"id")
+            nodes = [a for _n, a in krpc.unpack_nodes(d.get(b"nodes", b""))]
+            return {"id": nid if isinstance(nid, bytes) and len(nid) == 20 else None, "nodes": nodes}
+        except (OSError, ValueError, AttributeError):
+            return {}
+
+    def _save_state(self):
+        if self.node is None:
+            return
+        try:
+            tmp = self.state_file + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(encode({"id": self.node.id, "nodes": krpc.pack_nodes(self.node.table.nodes()[:2000])}))
+            os.replace(tmp, self.state_file)
+        except OSError as e:
+            log.debug("could not save the DHT state: %s", e)

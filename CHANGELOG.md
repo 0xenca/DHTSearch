@@ -1,0 +1,209 @@
+# Changelog
+
+Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
+
+## 4.10.2 — 2026-12-14
+
+Code-scanning and CI fixes. The own engine's DHT write tokens are now an HMAC-SHA256 of the asking IP with a rotating 16-byte
+secret (was a plain SHA-1; tokens are opaque, other nodes are not affected; checked in constant time). Settings validation
+returns its messages as values (`settings.check`, `Manager.problem`, `password_problem`): the admin API answers with them
+without passing exception text to the client. The settings test no longer depends on running outside systemd (CI runners are
+systemd services). No data conversion.
+
+## 4.10.1 — 2026-12-14
+
+Memory growth made visible, and less of it. With 4.10.0 the workers no longer blow up but still grow a few MB per minute
+under heavy load (~7–8 KB per finished probe, 6× less than 4.9), until the recycling net catches them. Now every worker runs
+garbage collection + malloc trim every minute (not only under memory pressure) and reports what it gave back; its
+diagnostics also count libtorrent's own structures (DHT node cache, stored peers and items, DHT observers, peers, torrents
+by state, disk and rate-limiter queues). Analytics → Crawler processes shows each worker's growth over the last hour (MB/h)
+and its diagnostics (hover the memory cell; counts only); "Program memory" adds the workers' growth and the KB kept per
+finished probe (`/api/stats` → `memory.workers_mb_h`, `kb_per_probe`, `trim_freed_mb`). Admin → Overview reports a leak
+when the workers keep growing for an hour after warming up (2 h), before any recycle. Code clean-up: unused functions and
+imports removed. No data conversion.
+
+## 4.10.0 — 2026-12-13
+
+Memory that stays flat with worker processes. With 7 workers the service grew ~40 MB/min until the kernel killed it: each
+worker kept full copies of structures sized for a single process (30,000 BEP 51 nodes, a 200,000-hash memory, libtorrent's
+DHT store and alert queue) and re-ran the whole web program (Flask, the Store, numpy) because spawn re-executes the main script.
+Now those caps are totals split among the workers, the hash memory uses 20-byte keys, peer lists are dropped once a probe
+starts, workers do not load the web/Store/numpy (~10 MB at rest), and they give memory back when the guard asks. The memory
+guard counts the whole service (main + workers, or the service cgroup if higher) against an effective budget of at most 85 %
+of the hard limit; the budget is at most 60 % of the machine/container (installer and panel). Safety net: a worker above its
+share of the budget is recycled in order (DHT state saved, probes requeued, restarted at once, at most one per minute) and
+reported as a leak. Admin → Overview tells a leak (bug: send the `memory:` lines of the journal) from a real shortage of RAM
+(how much to add, or one worker fewer). Analytics: "Program memory" is the whole service with its parts; "Crawler
+processes" shows memory / cap and recycles per worker. No data conversion.
+
+## 4.9.1 — 2026-12-13
+
+Installer fixes after an update from an incomplete copy (without `pyengine/`) stopped at the self-test and left the service down.
+`install.sh` now checks, before asking anything or changing the system, that every file the service needs is there (list
+`REQUIRED_FILES`) and stops listing the missing ones. A step that fails after the service was stopped no longer leaves it down:
+before the data conversion the previous code is restored from `<dir>.prev` and started again; after it, the new version is started;
+a failed conversion still leaves it stopped with the backup. No data conversion.
+
+## 4.9.0 — 2026-12-13
+
+An own crawler engine, without libtorrent (`pyengine/`, pure Python with asyncio, standard library only), selectable with the new
+setting Crawler engine (`--engine`, `TS_ENGINE`, panel and installer): `libtorrent` (default), `own`, or `mixed` (alternating worker
+by worker, at least 2) to compare them. It is a DHT node of its own (answers ping, find_node, get_peers, announce_peer and
+sample_infohashes so other nodes keep sending traffic; iterative lookups; BEP 42 node id from the external IP voted by 10 different
+nodes; BEP 51 sampling), connects to peers with encryption (MSE/PE, plain again if refused) or plain, reads have_all / bitfield to
+tell seeders and fetches the metadata with ut_metadata, checking its SHA-1. Trackers: batched UDP scrapes, UDP announces (peers to
+connect to, "stopped" afterwards), batched HTTP scrapes. Same probe rules, timeouts, health breakdown and failure reasons as the
+libtorrent engine; its DHT state goes to `dht_own-<i>.bin`. Not done: uTP, PEX, IPv6 DHT. Analytics → System: "Engines compared"
+card (metadata success, time, failure reasons, peers and seeders reached, CPU per probe) from new per-engine counters
+`eng_<lt|own>_*`; the Crawler processes card shows each worker's engine. The advisor says which engine finds more metadata after
+500 probes each. `app.py --selftest` (run by install.sh) also checks the own engine on 127.0.0.1. No data conversion.
+
+## 4.8.0 — 2026-12-13
+
+The crawler uses every core. It runs as several worker processes (`--workers`, `TS_WORKERS`, default 0 = cores − 1, at most 8 and one
+per ~150 MB of memory budget), each with its own libtorrent session and DHT node on its own port (DHT port + i: forward the whole range).
+The main process keeps the single data store and a coordinator that hands out the probes with the same rules as before and applies
+what the workers find, in batches. Known DHT nodes are split between workers; live settings, the memory guard level and BEP 51
+back-pressure reach every worker; their memory and CPU count in the budget and the charts. A worker that dies is restarted and its
+probes go back to the queue; each one saves its DHT routing table on stop (`dht_state-<i>.bin`, worker 0 keeps `dht_state.bin`).
+`install.sh` asks the number of workers, checks and opens the port range and sizes probes, attempts and connections per worker.
+Analytics → System: "Crawler processes" card, store dispatch time in the loop chart, new history gauges `workers`, `dispatch_ms`.
+Admin: workers in the scaling table, more/fewer workers suggestions, per-worker incoming-connection warnings. One process
+(`--workers 1`, and machines with 1–2 cores) works as in 4.7. No data conversion.
+
+## 4.7.0 — 2026-12-13
+
+A compact admin panel that suggests and changes the configuration. Sub-tabs (Overview · Settings · Trackers · Hide rules · Hidden ·
+Peers · AI moderation) with short help folded under "How it works". Overview: suggestions from the measured load (more or fewer
+probes, connection attempts and connections for the cores and memory, larger re-scan share, batch scrape, give-up without peers,
+memory budget; plus warnings: default password, no incoming connections, trackers that never answer, disk or memory running out),
+each with an "Apply" button; a forecast (scans needed vs done and time to catch up, indexing pace, days of disk, memory trend, CPU)
+and a scaling table of what 2 / 4 / 8 cores would do. Settings: every installer option and the crawler knobs in one dense form,
+saved in `data/settings.json`, most applied at once (ports and address on restart, with a "Restart service" button under systemd;
+the AI server's port and threads by `install.sh`); each value shows whether it comes from the panel, the unit or the default.
+Optional auto-tune (off by default): one safe step at most every 30 min, undone if the CPU brake or the memory guard trips.
+The admin password can be changed in the panel (hash in `data/admin_password.hash`, other sessions end). `install.sh` reads the
+panel's settings as defaults (TS_* > panel > unit > suggested), lists them in the summary and keeps the panel's password unless a
+new one is given. New history gauges `mem_mb`, `rprobes`. `tools.py settings show|set|reset|clear-password`. No data conversion.
+
+## 4.6.0 — 2026-12-13
+
+Health scans that keep up with the catalogue. Unconfirmed and quiet torrents that nobody answers are spaced out (12 h → 24 h →
+2 d → 3 d, new column `miss`); overdue torrents are taken by relative lateness, and one announced in the DHT after its last scan
+goes first (column `ann_at`); a re-scan connects straight to whoever announced or seeded it in the last 24 h. The share of probe
+slots for re-scans adapts to the backlog (15 % → `--refresh-share-max` 40 %). New batch scrape (`scraper.py`, 70 hashes per UDP
+packet, `--batch-scrape-pps`): pre-selects pending hashes some tracker knows and refreshes tracker figures of dead, quiet and
+unanswered torrents. Probes: give up after 30 s without any candidate peer (`--nopeer-giveup` default), adaptive metadata timeout,
+reasons for failure counted. CPU is measured (KPI, charts) and a CPU brake cuts probes when the crawler loop is saturated.
+Analytics show scans needed vs done per hour, the adaptive share, success by queue, time until metadata and why probes fail.
+`install.sh` suggests probes, connection attempts and connections from the cores and memory budget. The new columns load as
+zeros from older data: no conversion needed.
+
+## 4.5.1 — 2026-12-13
+
+Installer: an update could stop at "useradd: invalid user name ''" when the service user came out empty. The user name is now
+validated before anything changes (empty = torrentsearch, an old unit running as root moves to a service user, invalid
+names are asked again or rejected with --yes), and every value read from the installed unit (user, directories, flags) is
+cleaned of Windows line endings and blanks. Compiled Python files (`__pycache__`) are no longer in the repository.
+
+## 4.5.0 — 2026-12-13
+
+Real figures and a compact web. Seeders/peers shown, sorted and filtered are those CONFIRMED by connecting (what trackers
+claim stays as a secondary figure); new health state "claimed" (trackers report a swarm nobody could reach). Periodic health
+scans are visible: last/next scan per torrent, `checked:` filter and facet, coverage bar and state x freshness matrix in
+Analytics, scans per hour. Torrent and site analytics cover the last 30 days at most (the 1 h · 2 years history tier is
+retired). Availability is measured over the last 30 days with the list of downtimes. Compact redesign with dense result
+rows and an optional global auto-refresh (off by default). The version history is no longer published (only the number).
+`install.sh` converts the data (`tools.py upgrade`): confirmed figures from health.bin, 30-day uptime from the 5-min history.
+
+## 4.4.0 — 2026-12-09
+
+Low memory for a year of uninterrupted running in a small container: the torrent columns are a private mapping of the checkpoint instead of a copy in RAM (program memory no longer grows with the catalogue), a memory guard keeps the program under a budget (--mem-budget; slows the crawler and releases memory at 75 % / 90 %), malloc gives memory back, chunked whole-catalogue passes, smaller index delta, queues and caps, packed history, libtorrent tuned for probing, DHT-only peers not kept, MemoryHigh/MemoryMax in the systemd unit. The checkpoint format changes (converted on the first start).
+
+## 4.3.0 — 2026-10-04
+
+AI moderation speaks Ollama's native API (/api/generate, raw prompt, logprobs): real confidence percentages with Ollama (0.12+) instead of 0/50/100 %, and no double prompt template. Auto-detected (GET /api/version) or chosen in "Server API".
+
+## 4.2.4 — 2026-10-04
+
+AI moderation: the wait for each answer is editable in the panel ("Timeout per request", 600 s by default; it was a hidden 60 s), a timeout says so clearly and is retried after 30 s instead of the long network backoff.
+
+## 4.2.3 — 2026-10-04
+
+AI moderation: requests (and "Try it") went to the SAVED endpoint instead of the one in the form, and an old error stayed on screen after changing it. Clear errors (HTTP code, wrong API key, missing /v1/completions -> use the 'chat' type), saving the settings wakes the worker at once, and an endpoint ending in /v1 is accepted.
+
+## 4.2.2 — 2026-10-04
+
+install.sh: says WHY llama.cpp could not be downloaded (HTTP code / error from GitHub) and accepts a package downloaded by hand: TS_AI_LLAMA=/path/llama-bNNNN-bin-ubuntu-x64.tar.gz.
+
+## 4.2.1 — 2026-10-04
+
+install.sh: llama.cpp is now published as .tar.gz (it was .zip), so the local AI model server was not installed; both formats are accepted, with a fallback when the GitHub API is rate-limited.
+
+## 4.2.0 — 2026-10-04
+
+AI moderation (Admin): a safety model (Qwen3Guard-Gen-0.6B or Llama Guard 3 through llama.cpp, or any OpenAI-compatible endpoint) rates torrent names and first file names as NSFW/harmful and hides those above a confidence threshold. Admin list with filters (state, category, confidence, name), show again / hide / re-analyse, threshold applied instantly, switch off = nothing hidden by it. install.sh can set up the local model server (optional, ~0.7 GB RAM in its own process).
+
+## 4.1.0 — 2026-10-04
+
+install.sh: one-command installer/updater. Asks the settings with defaults (install and data directories, listen address — every interface by default —, web port, DHT UDP port, simultaneous downloads, admin password), installs packages, virtualenv and libtorrent, writes the systemd unit, opens the firewall, runs the self-test and starts the service. --yes for unattended, --uninstall.
+
+## 4.0.0 — 2026-10-03
+
+New storage engine for millions of torrents on small servers (data format change: converted once on the first start; `tools.py export-v3` rolls back). Immutable compressed metadata log, hot fields as columns (~100 B per torrent in RAM), fixed slots for health history, a daily checkpoint + health WAL instead of a journal that is re-read and compacted, and a log-structured on-disk index (sequential segments, tiered merges) replacing the SQLite file index, which wrote ~2 MB per indexed torrent. Startup in seconds, vectorized search, filters, facets, analytics and refresh scheduling.
+
+## 3.1.2 — 2026-10-03
+
+Fix: a full pass over an uncompacted journal (hide rules with substring/regex at startup, compaction, big phrase searches) held the parsed record of almost every torrent in RAM until it reached its latest breakdown line: GBs of peak memory that stayed allocated. Now memory stays flat.
+
+## 3.1.1 — 2026-10-03
+
+Memory shown in Analytics and /api/stats, split into program memory and reclaimable file cache; the page cache of whole-file passes (startup, compaction, index build, big scans) is released afterwards, so systemd/Proxmox no longer report the journal as used RAM.
+
+## 3.1.0 — 2026-10-03
+
+Low memory: ~1.5 KB per torrent instead of ~6.5 KB (624 -> 195 MB with 70,000 torrents). File lists, per-tracker breakdown and older history are read from the journal on demand; the file-name index lives on disk (files.idx) and now covers ALL files; packed peers and hash states. Indexing is as fast or faster; searches are 1.3-2.5x slower.
+
+## 3.0.0 — 2026-10-03
+
+Data files in English too: category names are written in English, and a journal from <= 2.9 is rewritten once at startup. New migrate_es.py imports Spanish-format data from data/migrate_esp. Rolling back to 2.x requires converting the data back (migrate_es.py --to-legacy).
+
+## 2.9.0 — 2026-10-03
+
+Web, API, logs, CLI help, code and docs in English. Data files unchanged (byte-identical journal; the historical on-disk category names are kept and translated on load/save).
+
+## 2.8.0 — 2026-10-03
+
+On-demand BEP 51: stops asking for samples while 2,000 are waiting (--bep51-buffer); nodes that never answer are dropped after 3 attempts; randomized rescheduling (no more long silences followed by floods).
+
+## 2.7.0 — 2026-10-01
+
+Version shown in the web and in /api/stats. hashes.json saved every 5 min without pending hashes (full on shutdown).
+
+## 2.6.0 — 2026-10-01
+
+Adaptive split of probes across queues by measured success; probes no longer announce us in the DHT (end of the ghost incoming connections); time-to-metadata histogram.
+
+## 2.5.0 — 2026-10-01
+
+Load-neutral libtorrent tuning: peer_connect_timeout 7 s and max_metadata_size 32 MB.
+
+## 2.4.0 — 2026-10-01
+
+Per-source queues and direct connection to whoever announces the torrent (announce_peer).
+
+## 2.3.0 — 2026-09-30
+
+Less RAM (~2 GB → ~0.65 GB with 70,000 torrents) with the same files on disk.
+
+## 2.2.0 — 2026-09-29
+
+20 default trackers (trackers.py) and data/trackers.txt.
+
+## 2.1.0 — 2026-09-29
+
+Per-tracker breakdown, seeders confirmed by connecting, magnet links with trackers, and verify.py.
+
+## 2.0.0 — 2026-09-28
+
+Starting point: search engine, analytics, admin panel, peers and multi-tracker health.

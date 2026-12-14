@@ -11,7 +11,19 @@ const main = $("#tmain");
   document.title = t.name + " · DHT Search";
   render(t);
   api(`/api/torrent/${IH}/related`).then(r => renderRelated(r)).catch(() => renderRelated([]));
+  autoRefresh.touch();
+  autoRefresh.set(refreshHealth);                // header ↻ / auto-refresh: only the health figures are repainted
 })();
+
+// re-reads the torrent and repaints the "Health" and "Who reports what" cards (the file tree keeps its state)
+async function refreshHealth() {
+  const t = await api("/api/torrent/" + IH);
+  const isAdmin = Array.isArray(t.peers_known);
+  const hc = $("#card-health"), sc = $("#card-sources");
+  if (hc) hc.replaceChildren(h("h2", null, "Health"), healthBlock(t));
+  if (sc && !sc.querySelector(".vbox .vlog, .vbox .verdict")) sc.replaceChildren(h("h2", null, "Who reports what"), sourcesBlock(t, isAdmin));
+  const ch = $("#scan-chip"); if (ch) ch.replaceWith(scanChip(t));
+}
 
 function renderMissing(notFound) {
   main.replaceChildren(
@@ -34,14 +46,17 @@ function backLink() {
 /* ---------- local helpers ---------- */
 const extOf = p => { const b = p.slice(p.lastIndexOf("/") + 1), i = b.lastIndexOf("."); return i > 0 ? b.slice(i + 1).toLowerCase().slice(0, 8) : ""; };
 const plain = s => s.toLowerCase().normalize("NFD").replace(/\p{M}/gu, "");
-function card(title, body, cls) { return h("section", { class: "tcard " + (cls || "") }, title ? h("h2", null, title) : null, body); }
+function card(title, body, cls, id) { return h("section", { class: "tcard " + (cls || ""), id: id || null }, title ? h("h2", null, title) : null, body); }
+function scanChip(t) {
+  const sc = scanText(t);
+  return h("span", { id: "scan-chip", class: "chip" + (sc.cls ? " warn" : ""), title: sc.title }, sc.cls === "never" ? "never scanned" : "scanned " + sc.text + (sc.cls === "over" ? " · overdue" : ""));
+}
 function dl(rows) {
   return h("dl", { class: "tdl" }, rows.filter(Boolean).map(([k, v]) => [h("dt", null, k), h("dd", null, v)]));
 }
 
 function render(t) {
   const files = t.files;
-  const verified = t.health_src === "scrape";
   const copyMagnet = h("button", { class: "btn-s", type: "button" }, "Copy magnet"); copyMagnet.onclick = () => copyText(t.magnet, copyMagnet);
   const copyHash = h("button", { class: "btn-s", type: "button" }, "Copy infohash"); copyHash.onclick = () => copyText(t.ih, copyHash);
   const simQ = t.name.replace(/[^\p{L}\p{N}]+/gu, " ").trim().split(/\s+/).filter(w => w.length > 2).slice(0, 4).join(" ");
@@ -57,15 +72,15 @@ function render(t) {
     h("div", { class: "tchips" },
       h("span", { class: "chip" }, t.category), h("span", { class: "chip" }, fmtBytes(t.size)), h("span", { class: "chip" }, fmtNum(t.file_count) + " files"),
       t.private ? h("span", { class: "chip warn", title: "Private torrent: DHT/PEX are not used" }, "private") : null,
-      verified ? h("span", { class: "chip ok", title: "Health verified with a tracker " + fmtRel(t.health_at) }, "health verified ✓")
-               : h("span", { class: "chip warn", title: "No tracker answer yet" }, "health estimated")),
+      h("span", { class: "chip st-" + t.state, title: STATE_HELP[t.state] || "" }, STATE_LABEL[t.state] || t.state),
+      scanChip(t)),
     h("div", { class: "tactions" },
       h("a", { class: "btn-s primary", href: t.magnet }, "🧲 Open magnet"), copyMagnet, copyHash,
       simQ ? h("a", { class: "btn-s", href: "/?q=" + encodeURIComponent(simQ) }, "Find similar") : null),
     h("div", { class: "tgrid" },
-      card("Health", healthBlock(t)),
+      card("Health", healthBlock(t), "", "card-health"),
       card("Information", infoBlock(t)),
-      card("Who reports what", sourcesBlock(t, isAdmin), "wide"),
+      card("Who reports what", sourcesBlock(t, isAdmin), "wide", "card-sources"),
       card("File types", compositionBlock(t)),
       h("div", { id: "related-slot", class: "tcard" }, h("h2", null, "Similar torrents"), h("div", { class: "muted" }, "Searching…")),
       card("Files", filesBlock(files, t), "wide"),
@@ -79,25 +94,35 @@ function render(t) {
 }
 
 /* ---------- health ---------- */
+const HISTORY_DAYS = 30;                          // the API only sends the last 30 days of measurements
 function healthBlock(t) {
-  const verified = t.health_src === "scrape";
-  const big = (label, val, sub) => h("div", { class: "big" }, h("div", { class: "l" }, label), h("div", { class: "v" }, val), sub ? h("div", { class: "s" }, sub) : null);
-  const none = t.health_src === "none";
-  const seedsVal = none ? "?" : (verified ? "" : "≥ ") + fmtNum(t.seeders);
-  const why = verified ? "Tracker answer (scrape), " + fmtRel(t.health_at)
-    : none ? "Not measured yet" : t.health_src === "legacy" ? "Old unverified measurement" : "Only peers seen when connecting (lower bound); no tracker answered";
-  const hh = t.hh || [];
-  const nxt = t.next_check_at ? (t.next_check_at * 1000 <= Date.now() ? "as soon as there is a free slot" : "around " + fmtDateTime(t.next_check_at)) : "—";
+  const big = (label, val, sub, cls) => h("div", { class: "big" + (cls ? " " + cls : "") }, h("div", { class: "l" }, label), h("div", { class: "v" }, val), sub ? h("div", { class: "s" }, sub) : null);
+  const never = !t.checked_at && t.health_src === "none";
+  const conf = !!t.conf_at;
+  const claimS = t.claimed_seeders || 0, claimP = t.claimed_peers || 0;
+  const hh = (t.hh || []).filter(p => p[0] >= Date.now() / 1000 - HISTORY_DAYS * 86400);
+  const sc = scanText(t);
+  const nxt = !t.next_check_at ? "—" : t.next_check_at * 1000 <= Date.now() ? "overdue: as soon as a probe slot is free" : "around " + fmtDateTime(t.next_check_at) + ` (${fmtRel(t.next_check_at)})`;
+  const suspicious = claimS + claimP > 0 && !(t.seeders + t.peers);
   return h("div", null,
     h("div", { class: "statebox st-" + t.state }, h("b", null, STATE_LABEL[t.state] || t.state), h("span", null, STATE_HELP[t.state] || "")),
-    h("div", { class: "bigrow" }, big("Seeders", seedsVal, verified ? "highest tracker figure" : "estimated"),
-      big("Confirmed seeders", t.hd ? fmtNum(t.hd.cs) : "?", t.seed_ok_at ? "last connected " + fmtRel(t.seed_ok_at) : "never connected to one"),
-      big("Peers", none ? "?" : fmtNum(t.peers), "leechers"), big("Figures measured", fmtRel(t.health_at), fmtDateTime(t.health_at))),
-    t.checked_at && t.checked_at - t.health_at > 3600 ? h("p", { class: "warn" }, `Note: these figures are from ${fmtRel(t.health_at)}. The last check (${fmtRel(t.checked_at)}) got no answer from any tracker, so they were kept.`) : null,
-    h("p", { class: "muted small" }, why + ". Next check: " + nxt + " (alive every 6 h, weak 12 h, dead every 3 days)."),
-    hh.length >= 2 ? healthChart(hh) : h("div", { class: "muted small" }, hh.length ? "Only one measurement; the trend will appear after the next refresh." : "No measurement history yet."),
-    hh.length >= 2 ? h("div", { class: "legend" }, h("span", null, h("i", { style: "background:var(--s1)" }), "Seeders"), h("span", null, h("i", { style: "background:var(--s2)" }), "Peers"),
-      h("span", { class: "muted" }, "● verified with a tracker · ○ estimated")) : null);
+    h("div", { class: "bigrow" },
+      big("Seeders ✓", never ? "?" : fmtNum(t.seeders), conf ? "reached by connecting" : "nobody reached yet", t.seeders ? "good" : ""),
+      big("Peers ✓", never ? "?" : fmtNum(t.peers), conf ? "leechers reached" : "—"),
+      big("Trackers claim", t.health_src === "none" ? "—" : `${fmtNum(claimS)} / ${fmtNum(claimP)}`, "seeders / leechers (unverified)", suspicious ? "dim warnv" : "dim"),
+      big("Last scan", sc.cls === "never" ? "never" : sc.text, t.checked_at ? fmtDateTime(t.checked_at) : "only the metadata was fetched", sc.cls === "over" ? "warnv" : "")),
+    suspicious ? h("p", { class: "warn small" }, "Trackers claim peers, but the crawler could not connect to any of them: the figures may be inflated, stale or behind NAT. They are not counted as seeders.") : null,
+    h("p", { class: "muted small" }, (conf ? `Confirmed figures from ${fmtRel(t.conf_at)}. ` : "") +
+      `Next scan: ${nxt}. Each torrent is re-scanned by state: alive every 6 h, weak or unconfirmed 12 h, dead every 3 days.` +
+      ((t.miss || 0) > 1 && (t.state === "claimed" || t.state === "quiet")
+        ? ` Nobody answered the last ${fmtNum(t.miss)} scans, so this one is spaced out (the interval doubles up to 3 days); ` +
+          "the trackers' figures are still refreshed in between by a light batch scrape." : "")),
+    hh.length >= 2 ? healthChart(hh) : h("div", { class: "muted small" }, hh.length ? "Only one measurement in the last 30 days; the trend appears after the next scan." : "No measurement in the last 30 days."),
+    hh.length >= 2 ? h("div", { class: "legend" },
+      h("span", null, h("i", { style: "background:var(--good)" }), "Seeders ✓ (reached)"),
+      h("span", { class: "dash" }, h("i", { style: "background:var(--s1)" }), "Trackers: seeders"),
+      h("span", { class: "dash" }, h("i", { style: "background:var(--s2)" }), "Trackers: peers"),
+      h("span", { class: "muted" }, "last 30 days at most")) : null);
 }
 
 /* ---------- who reports what ---------- */
@@ -122,7 +147,7 @@ function sourcesBlock(t, isAdmin) {
         h("thead", null, h("tr", null, ["Source", "Seeders", "Leechers", "Addresses", "Status"].map(x => h("th", null, x)))), h("tbody", null, rows))),
       h("p", { class: "muted small" }, `Probe ${fmtRel(d.at)}. Trackers report what THEY believe (peers that announced to them in the last ~hour, reachable or not). `,
         h("b", null, "Only “Direct connection” is verified"), ": peers that accepted the connection and showed the complete torrent. Many seeders according to trackers and 0 connected usually means ",
-        "seeders behind NAT, uTP/encryption only, expired, or inflated figures. The “Seeders” figure above is the maximum across trackers."));
+        "seeders behind NAT, uTP/encryption only, expired, or inflated figures. The “Seeders ✓” figure above counts only the direct connection; “Trackers claim” is the maximum across trackers."));
   }
   if (isAdmin) out.append(verifyBox(t));
   return out;
@@ -174,25 +199,27 @@ function verifyReport(r) {
 }
 
 function healthChart(hh) {
-  const W = 560, H = 180, m = { l: 40, r: 10, t: 10, b: 22 }, iw = W - m.l - m.r, ih = H - m.t - m.b;
+  const W = 560, H = 160, m = { l: 40, r: 10, t: 10, b: 22 }, iw = W - m.l - m.r, ih = H - m.t - m.b;
   const t0 = hh[0][0], t1 = hh[hh.length - 1][0], span = Math.max(t1 - t0, 1);
-  const mx = Math.max(4, ...hh.map(p => Math.max(p[1], p[2])));      // minimum 4: avoids rounded fractional ticks (1,1,1,0)
+  const cs = p => p.length > 5 ? p[5] : null;           // seeders confirmed by connecting (older measurements did not store it)
+  const mx = Math.max(4, ...hh.map(p => Math.max(p[1], p[2], cs(p) || 0)));   // minimum 4: avoids fractional ticks
   const e = Math.pow(10, Math.floor(Math.log10(mx))), f = mx / e, top = (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * e;
   const X = t => m.l + (t - t0) / span * iw, Y = v => m.t + ih - v / top * ih;
-  const el = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Seeders and peers over time", class: "hchart" });
+  const el = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Seeders reached and tracker figures over the last 30 days", class: "hchart" });
   for (let i = 0; i <= 4; i++) {
     const v = top * i / 4;
     el.append(svg("line", { class: "tick-line", x1: m.l, x2: W - m.r, y1: Y(v), y2: Y(v) }), svg("text", { x: m.l - 6, y: Y(v) + 3.5, "text-anchor": "end" }, fmtNum(v)));
   }
   for (let i = 0; i <= 3; i++) { const t = t0 + span * i / 3; el.append(svg("text", { x: X(t), y: H - 5, "text-anchor": i === 0 ? "start" : i === 3 ? "end" : "middle" }, fmtAxis(t, span))); }
-  [[1, "var(--s1)"], [2, "var(--s2)"]].forEach(([k, c]) => {
-    el.append(svg("path", { class: "line", stroke: c, d: hh.map((p, i) => (i ? "L" : "M") + X(p[0]).toFixed(1) + " " + Y(p[k]).toFixed(1)).join("") }));
-    for (const p of hh) {
-      const ok = p[3] === "s";
-      el.append(svg("circle", { cx: X(p[0]), cy: Y(p[k]), r: 3.6, fill: ok ? c : "var(--surface)", stroke: c, "stroke-width": 2 },
-        svg("title", null, `${fmtDateTime(p[0])} · ${k === 1 ? "seeders" : "peers"}: ${fmtNum(p[k])} · ${ok ? "verified with a tracker" : "estimated"}`)));
-    }
-  });
+  const path = (pts, k) => pts.map((p, i) => (i ? "L" : "M") + X(p[0]).toFixed(1) + " " + Y(k(p)).toFixed(1)).join("");
+  [[p => p[1], "var(--s1)"], [p => p[2], "var(--s2)"]].forEach(([k, c]) =>
+    el.append(svg("path", { class: "line dashed", stroke: c, d: path(hh, k) })));
+  const conf = hh.filter(p => cs(p) != null);
+  if (conf.length) {
+    el.append(svg("path", { class: "line", stroke: "var(--good)", d: path(conf, cs) }));
+    for (const p of conf) el.append(svg("circle", { cx: X(p[0]), cy: Y(cs(p)), r: 3.4, fill: "var(--good)" },
+      svg("title", null, `${fmtDateTime(p[0])} · seeders reached: ${fmtNum(cs(p))} · trackers said ${fmtNum(p[1])} / ${fmtNum(p[2])}`)));
+  }
   return el;
 }
 
@@ -332,6 +359,6 @@ function renderRelated(items) {
   slot.replaceChildren(h("h2", null, "Similar torrents"),
     items.length ? h("ul", { class: "rel" }, items.map(r => h("li", null,
       h("a", { class: "tlink", href: "/torrent/" + r.ih + (FROM_Q ? "?q=" + encodeURIComponent(FROM_Q) : "") }, r.name),
-      h("span", { class: "muted small" }, `${fmtBytes(r.size)} · ${fmtNum(r.seeders)} seeders${r.verified ? " ✓" : ""} · ${r.category}`))))
+      h("span", { class: "muted small" }, `${fmtBytes(r.size)} · ${fmtNum(r.seeders)} seeders ✓ · ${r.category}`))))
       : h("div", { class: "muted" }, "No torrents with similar names in the index."));
 }

@@ -10,6 +10,8 @@ import random
 import threading
 import time
 
+from memstat import process_memory
+
 
 BASES = [
     ("Debian {v} amd64 netinst", ["debian-{v}-amd64-netinst.iso"], 650),
@@ -108,13 +110,22 @@ class DemoCrawler(threading.Thread):
         self.rx_total = self.tx_total = 0
         self.error = None
         self.t0 = time.time()
+        self.cfg = {"max_probes": 150, "connection_speed": 30, "connections_limit": 3000, "probe_timeout": 90,
+                    "nopeer_giveup": 30, "refresh_share": 0.15, "refresh_share_max": 0.40, "sample_qps": 5,
+                    "bep51_buffer": 2000, "trackers": list(self.DEMO_TRACKERS)}
+        self.cfg.update(cfg or {})
+        from sysload import CpuMeter
+        self.cpu = CpuMeter()                   # the real CPU of this process (the demo is cheap: low figures)
 
     def stop(self):
         self.stop_evt.set()
 
+    def apply_setting(self, key, value):              # the admin panel works in the demo too (nothing to tune)
+        self.cfg[key] = value
+
     from trackers import DEFAULT_TRACKERS as DEMO_TRACKERS
 
-    def _detail(self, seeds, peers, src, now):
+    def _detail(self, seeds, peers, src, now, fake=False):
         """Synthetic per-tracker breakdown: one usually sees almost everything, others a part, some fail; few are connected."""
         rng, tr = self.rng, []
         for i, u in enumerate(self.DEMO_TRACKERS):
@@ -126,7 +137,10 @@ class DemoCrawler(threading.Thread):
         if src == "scrape" and not any("s" in t and t["s"] == seeds for t in tr):
             tr[0] = {"u": tr[0]["u"], "s": seeds, "l": peers, "r": min(seeds + peers, 200)}
         cs = 0 if not seeds else min(seeds, int(rng.choice([0, 0, 1, 2, 3, 5]) * (1 + seeds / 200)))
-        return {"at": int(now), "tr": tr, "cs": cs, "cp": min(peers, rng.randint(0, 6)), "ci": cs + rng.randint(0, 6),
+        cp = min(peers, rng.randint(0, 6))
+        if fake:                                 # a swarm only the trackers believe in: nobody answers
+            cs = cp = 0
+        return {"at": int(now), "tr": tr, "cs": cs, "cp": cp, "ci": 0 if fake else cs + cp + rng.randint(0, 2),
                 "dht": rng.randint(0, 80) if seeds + peers else rng.randint(0, 3), "md": int(rng.random() < 0.9)}
 
     def tracker_report(self):
@@ -143,6 +157,9 @@ class DemoCrawler(threading.Thread):
         dead = rng.random() < 0.08                              # some of the torrents have had no activity for days
         if dead:
             seeds = peers = 0
+        fake = not dead and rng.random() < 0.12                 # inflated figures: trackers claim it, nobody is reachable
+        if fake:
+            seeds, peers = seeds * 20 + rng.randint(50, 900), peers * 10 + rng.randint(20, 400)
         st.save_torrent(ih, {
             "name": name, "size": sum(s for _, s in files), "files": files,
             "piece_length": 262144 * rng.choice([1, 2, 4, 8]),
@@ -156,12 +173,15 @@ class DemoCrawler(threading.Thread):
             for k in range(n):
                 ts = int(now - (n - k) * 21600 - rng.randint(0, 900))
                 s_k = 0 if dead else max(0, int(seeds * rng.uniform(0.5, 1.5)))
-                st.update_health(ih, s_k, int(s_k * 0.6), "scrape", nrep, at=ts)
-            src = "scrape" if (dead or rng.random() < 0.8) else "swarm"
-            d = self._detail(seeds, peers, src, now)
+                st.update_health(ih, s_k, int(s_k * 0.6), "scrape", nrep, at=ts,
+                                 detail=self._detail(s_k, int(s_k * 0.6), "scrape", ts, fake))
+            src = "scrape" if (dead or fake or rng.random() < 0.8) else "swarm"
+            # when it was last scanned: most just now, some hours or days ago (the scan coverage in Analytics)
+            last = int(now - rng.choice([0, 0, 0, 0, rng.uniform(6, 20) * 3600, rng.uniform(1, 9) * 86400]))
+            d = self._detail(seeds, peers, src, last, fake)
             if src != "scrape":                  # without a tracker, all there is is what was connected
                 seeds, peers = d["cs"], d["cp"]
-            st.update_health(ih, max(seeds, d["cs"]), peers, src, nrep if src == "scrape" else 0, detail=d)
+            st.update_health(ih, max(seeds, d["cs"]), peers, src, nrep if src == "scrape" else 0, detail=d, at=last)
             if not dead:
                 self._add_peers(ih, now, seeds, peers)
         st.counters["metadata_ok"] += 1
@@ -200,9 +220,36 @@ class DemoCrawler(threading.Thread):
             due = [p for p in self.pending if p[0] <= now]
             self.pending = [p for p in self.pending if p[0] > now]
             for _, ih in due:
-                if self.rng.random() < 0.25:
+                hs = self.store.hashes.get(ih)
+                if hs is not None:                                  # which queue it came from (Success by queue card)
+                    qk = self.rng.choice(["peer", "prio", "prio", "getpeers", "getpeers", "getpeers", "other"])
+                    hs["qk"] = qk
+                    self.store.counters["probes_" + qk] += 1
+                    if qk == "prio" and self.rng.random() < 0.3:     # promoted by the tracker pre-scrape
+                        hs["ps"] = 2
+                        self.store.counters["probes_prescraped"] += 1
+                ek = None
+                if self.cfg.get("engine") == "mixed" and int(self.cfg.get("workers") or 0) > 1:   # Engines card
+                    ek = "eng_" + self.rng.choice(["lt", "own"]) + "_"
+                    self.store.counters[ek + "probes_fetch"] += 1
+                    sc = self.rng.randint(1, 3)
+                    self.store.counters[ek + "scans"] += sc
+                    self.store.counters[ek + "scans_reached"] += self.rng.randint(0, sc)
+                    seeded = self.rng.randint(0, 1)
+                    self.store.counters[ek + "scans_seeded"] += seeded
+                    self.store.counters[ek + "seeds_reached"] += seeded * self.rng.randint(1, 6)
+                if self.rng.random() < (0.32 if ek == "eng_own_" else 0.25):
+                    why = self.rng.choice(["fail_nopeers"] * 5 + ["fail_noconnect"] * 3 + ["fail_nometa"] * 2)
+                    self.store.counters[why] += 1
+                    if ek:
+                        self.store.counters[ek + why] += 1
                     self.store.mark_failed(ih)
                     continue
+                b = self.rng.choice(["lt10", "lt10", "lt10", "lt20", "lt20", "lt30", "lt45", "lt60", "lt90"])
+                self.store.counters["meta_t_" + b] += 1
+                if ek:
+                    self.store.counters[ek + "metadata_ok"] += 1
+                    self.store.counters[ek + "meta_t_" + b] += 1
                 self._add_torrent(ih, now)
             for _ in range(self.rng.randint(0, 6)):
                 self.store.note_node(f"10.{self.rng.randint(0, 255)}.{self.rng.randint(0, 255)}.{self.rng.randint(1, 254)}:{self.rng.randint(1025, 65000)}")
@@ -224,6 +271,19 @@ class DemoCrawler(threading.Thread):
             })
             if now - last_pt >= 10 or not last_pt:
                 last_pt = now
+                light = self.store.light_candidates(20, now, min_age=600)     # the batch scrape's light scan (scraper.py)
+                if light:
+                    self.store.update_light({ih: (self.rng.choice([0, 0, 0, 2, 9]), self.rng.choice([0, 1, 4]), 3) for ih in light}, now)
+                    self.store.counters["batch_scrapes"] += 1
+                    self.store.counters["prescrape_asked"] += 35
+                    self.store.counters["prescrape_hits"] += self.rng.randint(0, 6)
+                from records import adaptive_share
+                cpu = self.cpu.sample() or (0.0, 0.0)
+                share = adaptive_share(0.15, 0.40, getattr(self.store, "overdue_n", 0), getattr(self.store, "live_count", 0))
+                self.live.update({"cpu": cpu[0], "cpu_pct": cpu[1], "cpu_cores": self.cpu.cores,
+                                  "loop_ms": round(self.rng.uniform(5, 60), 1), "cpu_brake": 1.0,
+                                  "refresh_share_now": round(share, 3), "refresh_target": int(round(150 * share)),
+                                  "max_probes_now": 150, "probe_timeout_now": 60})
                 a = self.store.analytics()
                 lv = self.live
                 self.store.record_point({
@@ -236,8 +296,31 @@ class DemoCrawler(threading.Thread):
                     "drop": a["counters"].get("stale_dropped", 0),
                     "bq": a["counters"].get("bep51_queries", 0), "br": a["counters"].get("bep51_replies", 0),
                     "verified": a["health_verified"],
+                    "chk": a["counters"].get("health_checks", 0), "overdue": a["checks"]["coverage"]["overdue"],
+                    "cpu": lv["cpu"], "cpu_cores": lv["cpu_cores"], "loop_ms": lv["loop_ms"],
+                    "mem_mb": (process_memory().get("rss_anon_mb") or 0), "rprobes": self.rng.randint(15, 30),
                 })
             time.sleep(1)
 
     def snapshot(self):
-        return dict(self.live)
+        lv = dict(self.live)
+        n = int(self.cfg.get("workers") or 0)
+        if n > 1:                                   # --demo --workers N: what the Workers card shows with processes
+            now = time.time()
+            mixed = self.cfg.get("engine") == "mixed"
+            lv["workers"] = [{"i": i, "port": 6881 + i, "engine": "own" if mixed and i % 2 else "libtorrent", "alive": True, "restarts": int(i == 1),
+                              "uptime": int(now - self.t0), "dht_nodes": 180 + 37 * i, "probes": int(lv.get("active_probes", 40) / n),
+                              "loop_ms": round(8 + 6 * i + self.rng.random() * 4, 1), "cpu": round(25 + 20 * i + self.rng.random() * 10, 1),
+                              "cpu_brake": 1.0, "rx_bps": 120000 + 9000 * i, "tx_bps": 60000 + 4000 * i, "mem_mb": 95 + 7 * i,
+                              "incoming": 0 if i == n - 1 else 40 + i, "peers": 300 + 20 * i, "error": None} for i in range(n)]
+            lv.update(workers_alive=n, workers_total=n, dispatch_ms=round(4 + self.rng.random() * 3, 1))
+            engs = {}
+            for w in lv["workers"]:
+                e = engs.setdefault("own" if w["engine"] == "own" else "lt", {"workers": 0, "cpu": 0.0, "probes": 0, "dht_nodes": 0,
+                                                                           "rx_bps": 0.0, "tx_bps": 0.0, "mem_mb": 0, "incoming": 0})
+                for k, src in (("cpu", "cpu"), ("probes", "probes"), ("dht_nodes", "dht_nodes"), ("rx_bps", "rx_bps"),
+                               ("tx_bps", "tx_bps"), ("mem_mb", "mem_mb"), ("incoming", "incoming")):
+                    e[k] += w[src]
+                e["workers"] += 1
+            lv["engines"] = engs
+        return lv

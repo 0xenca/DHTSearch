@@ -12,6 +12,8 @@ def mk(st, i, name, files, seeds=None, src="scrape", size=None, category=None):
                                 "piece_length": 262144, "created": 1_600_000_000 + i, "trackers": ["udp://t/announce"]},
                          seeders=seeds or 0, peers=(seeds or 0) // 2, src=src if seeds is not None else "none")
     assert ok, name
+    if seeds is not None:                     # what the crawler REACHED (4.5: the figure that is shown and filtered)
+        r = st.torrents[H(i)]; r["cseeds"], r["cpeers"], r["conf_at"] = seeds, seeds // 2, int(time.time())
 
 d = tempfile.mkdtemp(); st = Store(d)
 mk(st, 1, "Ubuntu 24.04 Desktop amd64", [("ubuntu-24.04-desktop-amd64.iso", 6 * GB)], seeds=500)
@@ -97,8 +99,9 @@ r = q("", per_page=5, page=2); assert len(r["results"]) == 5 and r["pages"] == 3
 print("search: operators, phrases, OR, filters, sorting, highlighting, suggestions, facets: OK")
 
 # --- health: a worse non-scrape measurement does NOT overwrite a recent verified one
-st.update_health(H(1), 0, 0, "swarm"); assert st.get(H(1))["seeders"] == 500 and st.get(H(1))["health_src"] == "scrape"
-time.sleep(1.1); st.update_health(H(1), 900, 400, "scrape"); g = st.get(H(1)); assert g["seeders"] == 900 and len(g["hh"]) == 2 and g["hh"][-1][3] == "s", g["hh"]
+st.update_health(H(1), 0, 0, "swarm"); assert st.get(H(1))["claimed_seeders"] == 500 and st.get(H(1))["health_src"] == "scrape"
+time.sleep(1.1); st.update_health(H(1), 900, 400, "scrape"); g = st.get(H(1)); assert g["claimed_seeders"] == 900 and len(g["hh"]) == 2 and g["hh"][-1][3] == "s", g["hh"]
+assert g["seeders"] == 500 and g["peers"] == 250, "without a breakdown the confirmed figures do not change"
 st.update_health(H(10), 7, 2, "swarm"); assert st.get(H(10))["health_src"] == "swarm" and q("health:verified")["total"] >= 10 - 1
 print("verified health / history: OK")
 
@@ -114,18 +117,50 @@ assert health_state(rec) == "quiet", "the streak with 1 tracker does not count: 
 meas(nowt - 1 * 3600, 0, 0, "scrape", 2)
 assert health_state(rec) == "dead" and refresh_due_at(rec) == rec["health_at"] + REFRESH_INTERVAL["dead"]
 assert H(11) in ids(q("health:dead"))
-meas(nowt, 0, 3, "scrape", 2); assert health_state(rec) == "weak"                         # aparecen peers: resucita
-meas(nowt + 1, 4, 3, "scrape", 2); assert health_state(rec) == "alive"
+meas(nowt, 0, 3, "scrape", 2); assert health_state(rec) == "claimed"                      # trackers claim peers, nobody reached
+DT = lambda cs, cp, ci: {"at": nowt, "tr": [], "cs": cs, "cp": cp, "ci": ci, "dht": 0, "md": 0}
+apply_health(rec, 0, 3, nowt + 1, "scrape", 2, DT(0, 3, 3)); assert health_state(rec) == "weak"   # leechers reached: resucita
+apply_health(rec, 4, 3, nowt + 2, "scrape", 2, DT(2, 3, 5)); assert health_state(rec) == "alive"
+apply_health(rec, 4, 3, nowt + 3, "scrape", 2, DT(0, 0, 0))                                       # reached nobody at all…
+assert health_state(rec) == "alive" and rec["cseeds"] == 2, "…figures confirmed < 24 h ago are kept"
+apply_health(rec, 4, 3, nowt + 90000, "scrape", 2, DT(0, 0, 0))
+assert health_state(rec) == "claimed" and rec["cseeds"] == 0, "after 24 h an empty probe does count"
 rec2 = st.torrents[H(9)]; rec2["hh"] = []; rec2["health_src"] = "scrape"; rec2["seeders"] = rec2["peers"] = 0
+rec2["cseeds"] = rec2["cpeers"] = 0
 for k in range(3): apply_health(rec2, 0, 0, nowt - k * 3600, "scrape", 4)               # 3 measurements but only within 2 h
 assert health_state(rec2) == "quiet", "needs ≥ 12 h of spacing"
 rec3 = st.torrents[H(8)]; rec3["hh"] = []; rec3["seeders"] = rec3["peers"] = 0; rec3["health_src"] = "swarm"
+rec3["cseeds"] = rec3["cpeers"] = rec3["conf_at"] = 0
 assert health_state(rec3) == "unknown", "a zero without a tracker response is not evidence"
 # exponential backoff for what cannot be measured
 rec3["health_at"] = nowt; ivs = []
 for k in range(12): apply_health(rec3, 0, 0, nowt + k, "swarm", 0); rec3["health_at"] = rec3["checked_at"] = nowt; ivs.append(refresh_due_at(rec3) - nowt)
 assert ivs[0] == 1800 * 2 and ivs[-1] == 3 * 86400 and all(b >= a for a, b in zip(ivs, ivs[1:])), ivs
-print("states alive/weak/quiet/dead/unknown and exponential backoff: OK")
+print("states alive/weak/claimed/quiet/dead/unknown, confirmed figures kept after an empty probe, backoff: OK")
+
+# --- 4.5: confirmed figures through the store, "claimed", periodic scans (checked:)
+DS = lambda cs, cp, ci: {"at": int(time.time()), "tr": [{"u": "udp://t/announce", "s": 999, "l": 999}], "cs": cs, "cp": cp, "ci": ci, "dht": 0, "md": 1}
+st.update_health(H(4), 999, 999, "scrape", 2, detail=DS(0, 0, 0))     # was confirmed seconds ago: kept
+assert st.get(H(4))["seeders"] == 40, st.get(H(4))["seeders"]
+st.torrents[H(4)]["conf_at"] = int(time.time()) - 2 * 86400
+st.update_health(H(4), 999, 999, "scrape", 2, detail=DS(0, 0, 0))     # old confirmation + nobody reached: the fake swarm
+g4 = st.get(H(4)); assert g4["seeders"] == 0 and g4["claimed_seeders"] == 999 and g4["state"] == "claimed", g4
+assert H(4) in ids(q("health:claimed")) and H(4) not in ids(q("seeders>=1")) and H(4) not in ids(q("health:alive"))
+assert ids(q("bunny", sort="seeders"))[0] == H(4) and q("bunny")["results"][0]["claimed_seeders"] == 999
+assert names(q("", sort="seeders"))[0] == "Ubuntu 24.04 Desktop amd64", "sorted by CONFIRMED seeders, not by 999 claimed"
+assert st.analytics()["top_seeded"][0]["ih"] == H(1) and H(4) not in {x["ih"] for x in st.analytics()["top_seeded"]}
+res = q("bunny")["results"][0]; assert res["checked_at"] and res["next_check_at"] > time.time(), res
+st.torrents[H(10)]["checked_at"] = 0                                  # as if only its metadata had been fetched
+assert H(10) in ids(q("checked:never")) and H(4) in ids(q("checked:24h")) and H(4) not in ids(q("checked:never"))
+st.torrents[H(9)]["checked_at"] = int(time.time()) - 3 * 86400
+st.torrents[H(8)]["checked_at"] = int(time.time()) - 30 * 86400; st.torrents[H(8)]["health_at"] = int(time.time()) - 30 * 86400
+assert H(9) in ids(q("checked:week")) and H(8) in ids(q("checked:old")) and H(8) in ids(q("checked:overdue"))
+assert set(ids(q("", checked="never"))) == set(ids(q("checked:never"))) and q("checked:bogus")["warnings"]
+fc = {x["name"]: x["count"] for x in q("")["facets"]["checked"]}; assert fc["never"] >= 1 and fc["old"] >= 1 and fc["overdue"] >= 1, fc
+st._invalidate(); ch = st.analytics()["checks"]
+assert sum(map(sum, ch["matrix"])) == len(st.torrents) and sum(ch["coverage"].values()) == len(st.torrents), ch
+assert ch["coverage"]["never"] >= 1 and ch["coverage"]["overdue"] >= 1 and ch["done"] >= 3 and len(ch["matrix"]) == 6, ch
+print("confirmed seeders/peers, claimed state, checked: filter/facet, scan coverage + matrix: OK")
 
 # --- persistence (v4): metadata log + checkpoint + health WAL
 st.close()
@@ -133,7 +168,8 @@ files = sorted(os.listdir(d))
 assert {"meta.log", "state.bin", "names.dat", "health.bin", "health.strings", "index"} <= set(files) and "torrents.jsonl" not in files, files
 st2 = Store(d)
 assert st2.load_info["how"].startswith("checkpoint") and st2.load_info["events"] == 0, st2.load_info
-assert len(st2.torrents) == 11 and st2.get(H(1))["seeders"] == 900 and len(st2.get(H(1))["hh"]) == 2
+assert len(st2.torrents) == 11 and st2.get(H(1))["claimed_seeders"] == 900 and len(st2.get(H(1))["hh"]) == 2
+assert st2.get(H(1))["seeders"] == 500 and st2.get(H(4))["state"] == "claimed", "confirmed columns survive the checkpoint"
 assert st2.search({"q": "ubuntu desktop"})["results"][0]["ih"] == H(1)
 assert st2.stats.life["sessions"] == 2
 print("checkpoint + reopen: OK")
@@ -142,7 +178,7 @@ for i in range(300): st2.update_health(H(3), i, 1, "scrape", at=int(time.time())
 st2.update_health(H(3), 4242, 1, "scrape", at=int(time.time()) + 400)
 st2.flush()
 st3 = Store(d)
-assert st3.load_info["events"] >= 301 and st3.get(H(3))["seeders"] == 4242 and len(st3.get(H(3))["hh"]) == 40, st3.load_info
+assert st3.load_info["events"] >= 301 and st3.get(H(3))["claimed_seeders"] == 4242 and len(st3.get(H(3))["hh"]) == 40, st3.load_info
 print("crash: checkpoint + health WAL replayed: OK")
 # a record cut by a power failure at the end of meta.log is detected and cut
 st3.close()
@@ -154,14 +190,14 @@ print("meta.log truncated by a power cut: OK")
 for x in ("state.bin", "state.bin.prev"):
     os.remove(os.path.join(d, x))
 st5 = Store(d)
-assert st5.load_info["how"] == "rebuilt from meta.log" and len(st5.torrents) == 11 and st5.get(H(3))["seeders"] == 4242
+assert st5.load_info["how"] == "rebuilt from meta.log" and len(st5.torrents) == 11 and st5.get(H(3))["claimed_seeders"] == 4242
 assert st5.search({"q": "ubuntu desktop"})["results"][0]["ih"] == H(1)
 # export to the 3.x format and back (rollback / migration path)
 st5.export_v3(os.path.join(d, "export.jsonl"))
 st5.close()
 dx = tempfile.mkdtemp(); os.replace(os.path.join(d, "export.jsonl"), os.path.join(dx, "torrents.jsonl"))
 stx = Store(dx)
-assert stx.load_info["how"] == "converted from 3.x" and len(stx.torrents) == 11 and stx.get(H(3))["seeders"] == 4242
+assert stx.load_info["how"] == "converted from 3.x" and len(stx.torrents) == 11 and stx.get(H(3))["claimed_seeders"] == 4242
 assert len(stx.get(H(3))["hh"]) == 40
 assert os.path.exists(os.path.join(dx, "torrents.jsonl.v3")) and stx.search({"q": "ubuntu desktop"})["total"] >= 1
 stx.close()
@@ -178,11 +214,11 @@ with open(dc + "/torrents.jsonl", "w", encoding="utf-8") as f:
 import store as _store
 open(dc + "/blocklist.txt", "w", encoding="utf-8").write(_store.LEGACY_BLOCKLIST_HEADER + "badword\n")
 stc2 = Store(dc)
-assert stc2.legacy_converted == 2 and stc2.torrents["c0" * 20]["category"] == "Video" and stc2.get("c0" * 20)["seeders"] == 7
+assert stc2.legacy_converted == 2 and stc2.torrents["c0" * 20]["category"] == "Video" and stc2.get("c0" * 20)["claimed_seeders"] == 7
 assert stc2.get("c1" * 20)["category"] == "Images"
 assert stc2.search({"q": "cat:video"})["total"] == 1 and stc2.search({"q": "", "cat": "Vídeo"})["total"] == 1   # old links still work
 stc2.close()
 assert open(dc + "/blocklist.txt", encoding="utf-8").read() == _store.BLOCKLIST_HEADER + "badword\n"
-stc3 = Store(dc); assert stc3.get("c0" * 20)["seeders"] == 7 and stc3.load_info["how"].startswith("checkpoint"); stc3.close()
+stc3 = Store(dc); assert stc3.get("c0" * 20)["claimed_seeders"] == 7 and stc3.load_info["how"].startswith("checkpoint"); stc3.close()
 print("3.x journal with Spanish categories converted once: OK")
 print("ALL OK (search/store)")

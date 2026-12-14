@@ -94,7 +94,7 @@ extra = {k: v for k, v in hdr.items() if k not in ("version", "n", "cap", "cols"
 save_v2(v4, sp, extra)
 st = S.Store(d2)
 assert st.load_info["how"].startswith("checkpoint (200 torrents)") and st.cols.mapped, "read, then mapped by a checkpoint"
-assert len(st.torrents) == 200 and st.get(H(7))["seeders"] == 7 and st.search({"q": "torrent"})["total"] == 200
+assert len(st.torrents) == 200 and st.get(H(7))["claimed_seeders"] == 7 and st.search({"q": "torrent"})["total"] == 200
 assert Columns.load(sp)[1]["version"] == 3
 print("4.0-4.3 checkpoint (version 2) read and converted: OK")
 
@@ -104,11 +104,11 @@ for i in range(200, 260):
 st.update_health(H(3), 333, 2, "scrape")
 old_cols = st.cols
 st.checkpoint()
-assert st.cols is not old_cols and st.cols.mapped and len(st.torrents) == 260 and st.get(H(3))["seeders"] == 333
+assert st.cols is not old_cols and st.cols.mapped and len(st.torrents) == 260 and st.get(H(3))["claimed_seeders"] == 333
 assert st.get(H(250))["name"] == "new torrent 250" and st.search({"q": "torrent"})["total"] == 260
 st.close()
 st = S.Store(d2)
-assert len(st.torrents) == 260 and st.get(H(3))["seeders"] == 333 and st.cols.mapped
+assert len(st.torrents) == 260 and st.get(H(3))["claimed_seeders"] == 333 and st.cols.mapped
 st.close()
 print("store: columns mapped at start and after every checkpoint, nothing lost: OK")
 
@@ -166,6 +166,24 @@ assert st.search({"q": "guard"})["total"] == 50, "nothing indexed was lost"
 st.close()
 from memguard import auto_budget_mb, memory_limit_mb
 assert 256 <= auto_budget_mb() <= 1024 and (memory_limit_mb() or 1) > 0
+assert (memory_limit_mb(skip_own=True) or 1) >= (memory_limit_mb() or 1), "the container is never smaller than the service"
+# effective budget: never next to the service's hard limit (which also counts the file cache); the workers get it
+g2 = MemGuard(None, lambda: cr, budget_mb=1536)
+assert g2.effective_mb(1740) == int(1740 * 0.85) and g2.effective_mb(4000) == 1536 and g2.effective_mb(None) == 1536
+class FakeSharded(FakeCrawler):
+    budget = None
+    def set_memory_budget(self, mb): self.budget = mb
+cr2 = FakeSharded()
+class NoStore:
+    def release_memory(self, lvl): return {}
+    def checkpoint(self): pass
+g3 = MemGuard(NoStore(), lambda: cr2, budget_mb=1000)
+g3.last["limit_mb"] = 1000
+assert g3.check(500) == 0 and cr2.budget == 850, cr2.budget
+assert g3.check(700) == 1, "levels are measured against the effective budget (700 > 75 % of 850)"
+assert g3.info()["effective_mb"] == 850 and g3.info()["checks_24h"] == 2 and g3.info()["high_share_24h"] == 0.5
+from settings import max_budget
+assert max_budget(2048) == 1228 and max_budget(2048, ai=True) == 768 and max_budget(100) == 128
 print("memory guard: levels with hysteresis, queues cut, index delta flushed, crawler slowed and restored: OK")
 
 # ---------------------------------------------------------------- packed history tiers

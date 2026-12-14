@@ -57,7 +57,7 @@ last = st.get(H(1))
 st.flush()                                                    # WAL written, but NO close: simulated crash
 st2 = S.Store(d)
 assert len(st2.torrents) == 2 + len(born), (len(st2.torrents), len(born))
-assert st2.get(H(1))["seeders"] == last["seeders"] and st2.get(H(1))["hh"] == last["hh"]
+assert st2.get(H(1))["claimed_seeders"] == last["claimed_seeders"] and st2.get(H(1))["hh"] == last["hh"]
 assert st2.get(H(1))["hd"] == last["hd"] and st2.get(H(1))["hd"]["tr"][0]["u"] == "udp://t:1/announce", "tracker ids persisted"
 assert st2.get(H(f"w{born[-1]}"))["name"] == f"born during checkpoint {born[-1]}"
 print(f"checkpoint concurrent with {len(born)} writes + crash: nothing lost: OK")
@@ -131,7 +131,7 @@ print(f"bytes written per indexed torrent (20 files, metadata + index + health +
 # ---------------------------------------------------------------- RAM per torrent
 s4 = S.Store(d4)
 col_bytes = sum(np.dtype(dt).itemsize for _, dt in COLUMNS) + 20 + 8   # columns + infohash + hash-table slots
-assert col_bytes < 110, col_bytes
+assert col_bytes < 120, col_bytes                                # 4.5: +8 B for the confirmed figures
 assert s4.index.stats()["delta_postings"] == 0 and s4.load_info["how"].startswith("checkpoint")
 s4.close()
 print(f"RAM per torrent in columns: {col_bytes} B (+ names on disk, index on disk): OK")

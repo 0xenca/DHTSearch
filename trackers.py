@@ -4,7 +4,6 @@ Replace them with --tracker URL (repeatable) or with data/trackers.txt (one URL 
 More trackers give a more reliable verdict, but each probe sends a scrape to EVERY one: with a high --max-probes some
 public trackers rate-limit or block IPs that query a lot (see the "Trackers" table in the admin panel).
 """
-import os
 
 DEFAULT_TRACKERS = [
     "udp://tracker.opentrackr.org:1337/announce",

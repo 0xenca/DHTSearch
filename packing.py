@@ -170,10 +170,12 @@ def unpack_hh(b):
 
 
 def hh_len(b):
+    """Entries in a history blob (used by tests)."""
     return len(b) // HH_SIZE if isinstance(b, (bytes, bytearray)) else len(b or ())
 
 
 def hh_last(b):
+    """Last entry of a history blob (used by tests)."""
     if not b:
         return None
     if isinstance(b, list):

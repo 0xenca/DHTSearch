@@ -160,43 +160,293 @@
     E.sres = h("div", { class: "adm-list" });
     E.searchCard = h("section", { class: "tcard wide", id: "adm-search" },
       h("h2", null, "Peer search in other torrents"),
-      h("p", { class: "muted small" }, "Are these peers or seeders in torrents NOT covered by any rule? Already hidden content is excluded by default. Click any IP in the tables to search it here."),
+      help("Are these peers or seeders in torrents NOT covered by any rule? Already hidden content is excluded by default. Click any IP in the tables to search it here."),
       sForm, E.ssum, E.sres);
 
+    const panes = {
+      overview: buildOverview(),
+      settings: buildSettings(),
+      trackers: [h("section", { class: "tcard wide", id: "adm-trackers" },
+        h("h2", null, "Trackers: do they really answer?"),
+        help("Answers the crawler has received since it started. If a tracker never answers, the \"verified\" figures depend on the others; ",
+          "if NONE answers, check that the server can get out over UDP (firewall/router). To check a specific torrent, open its page and click \"Verify live now\"."),
+        E.trBox = h("div", { class: "muted small" }, "Loading…"))],
+      rules: [h("section", { class: "tcard wide" },
+        h("h2", null, "Hide from search"),
+        help("Torrents whose name or files match disappear from search, autocomplete, \"similar\" and their public page. ",
+          h("b", null, "They are not deleted"), ": they stay indexed, keep being measured, and you can show them again by pausing or deleting the rule. Case and accents do not matter. ",
+          h("b", null, "Whole word"), ": \"foo\" hides \"Foo.Bar.mkv\" but not \"foobar\"; several words = that sequence. ",
+          h("b", null, "Contains"), ": also inside other words. ", h("b", null, "Regex"), ": Python regular expression."),
+        E.ruleForm, E.preview, E.rulesBox)],
+      hidden: [h("section", { class: "tcard wide", id: "adm-hidden" },
+        h("h2", null, "Hidden content and why"),
+        h("div", { class: "adm-row" }, E.ruleSel1, E.hq, hsort, h("span", { class: "grow" }), E.refreshBtn),
+        E.hsum, E.hlist, E.hpager)],
+      peers: [h("section", { class: "tcard wide", id: "adm-peers" },
+        h("h2", null, "Peers and seeders of hidden content"),
+        help("IPs seen in the swarm of hidden torrents. \"Elsewhere\" = in how many NON-hidden torrents the same IP appears. ",
+          "An IP is not a person: CGNAT, VPNs, seedboxes and fake DHT peers share or invent addresses."),
+        h("div", { class: "adm-row" }, E.ruleSel2,
+          check("Seeders only", A.pSeeds, v => { A.pSeeds = v; loadPeers(); }),
+          check("Only those in other torrents", A.pElse, v => { A.pElse = v; loadPeers(); }),
+          h("span", { class: "grow" }), allBtn),
+        E.psum, E.pbox), E.searchCard],
+      ai: [buildAI()],
+    };
+    E.subBtns = {};
+    E.panes = {};
+    const nav = h("nav", { class: "adm-tabs", role: "tablist", "aria-label": "Admin sections" }, SUBTABS.map(([id, label]) => {
+      const b = h("button", { type: "button", role: "tab", "aria-selected": "false", onclick: () => showSub(id) }, label);
+      E.subBtns[id] = b; return b;
+    }));
+    for (const [id] of SUBTABS) E.panes[id] = h("div", { class: "adm-pane adm-grid", role: "tabpanel", hidden: true }, panes[id]);
     $("#view-admin").replaceChildren(
       h("div", { class: "adm-head" }, h("div", null, h("h2", { class: "stats-title" }, "Admin panel"), E.status), h("span", { class: "grow" }), logout),
-      E.pwdWarn,
-      h("div", { class: "adm-grid" },
-        h("section", { class: "tcard wide", id: "adm-trackers" },
-          h("h2", null, "Trackers: do they really answer?"),
-          h("p", { class: "muted small" }, "Answers the crawler has received since it started. If a tracker never answers, the \"verified\" figures depend on the others; ",
-            "if NONE answers, check that the server can get out over UDP (firewall/router). To check a specific torrent, open its page and click \"Verify live now\"."),
-          E.trBox = h("div", { class: "muted small" }, "Loading…")),
-        h("section", { class: "tcard wide" },
-          h("h2", null, "Hide from search"),
-          h("p", { class: "muted small" }, "Torrents whose name or files match disappear from search, autocomplete, \"similar\" and their public page. ",
-            h("b", null, "They are not deleted"), ": they stay indexed, keep being measured, and you can show them again by pausing or deleting the rule. Case and accents do not matter."),
-          E.ruleForm,
-          h("p", { class: "muted small adm-modes" },
-            h("b", null, "Whole word"), ": \"foo\" hides \"Foo.Bar.mkv\" but not \"foobar\"; several words = that sequence. ",
-            h("b", null, "Contains"), ": also inside other words. ",
-            h("b", null, "Regex"), ": Python regular expression."),
-          E.preview, E.rulesBox),
-        buildAI(),
-        h("section", { class: "tcard wide", id: "adm-hidden" },
-          h("h2", null, "Hidden content and why"),
-          h("div", { class: "adm-row" }, E.ruleSel1, E.hq, hsort, h("span", { class: "grow" }), E.refreshBtn),
-          E.hsum, E.hlist, E.hpager),
-        h("section", { class: "tcard wide", id: "adm-peers" },
-          h("h2", null, "Peers and seeders of hidden content"),
-          h("p", { class: "muted small" }, "IPs seen in the swarm of hidden torrents. \"Elsewhere\" = in how many NON-hidden torrents the same IP appears. ",
-            "An IP is not a person: CGNAT, VPNs, seedboxes and fake DHT peers share or invent addresses."),
-          h("div", { class: "adm-row" }, E.ruleSel2,
-            check("Seeders only", A.pSeeds, v => { A.pSeeds = v; loadPeers(); }),
-            check("Only those in other torrents", A.pElse, v => { A.pElse = v; loadPeers(); }),
-            h("span", { class: "grow" }), allBtn),
-          E.psum, E.pbox),
-        E.searchCard));
+      E.pwdWarn, nav, ...SUBTABS.map(([id]) => E.panes[id]));
+  }
+
+  /* ---------------------------------------------------------------- sub-tabs */
+  const SUBTABS = [["overview", "Overview"], ["settings", "Settings"], ["trackers", "Trackers"], ["rules", "Hide rules"],
+                   ["hidden", "Hidden"], ["peers", "Peers"], ["ai", "AI moderation"]];
+  function help(...kids) {
+    return h("details", { class: "adm-help" }, h("summary", null, "How it works"), h("p", { class: "muted small" }, ...kids));
+  }
+  function curSub() {
+    let v = null; try { v = localStorage.getItem("admSub"); } catch {}
+    return SUBTABS.some(([id]) => id === v) ? v : "overview";
+  }
+  function showSub(id, noLoad) {
+    try { localStorage.setItem("admSub", id); } catch {}
+    for (const [k] of SUBTABS) { E.panes[k].hidden = k !== id; E.subBtns[k].setAttribute("aria-selected", String(k === id)); E.subBtns[k].classList.toggle("on", k === id); }
+    if (!noLoad) loadSub(id);
+  }
+  function loadSub(id) {
+    if (id === "overview" || id === "settings") loadConfig();
+    else if (id === "trackers") loadStatus();
+    else if (id === "rules") loadRules();
+    else if (id === "hidden") loadHidden();
+    else if (id === "peers") loadPeers();
+    else if (id === "ai") { loadAI(true); loadAIList(); }
+  }
+
+  /* ---------------------------------------------------------------- overview: suggestions, forecast, scaling */
+  const CFG = { data: null, dirty: false, inputs: {} };
+  const SEV = { bad: "bad", warn: "warn", info: "info" };
+  const APPLY_LABEL = { live: ["live", "applies at once"], restart: ["restart", "applies when the service restarts"],
+                        installer: ["installer", "applied by install.sh (run it again)"] };
+  const fmtH = x => x == null ? "—" : x < 1 ? "< 1 h" : x < 48 ? fmtDec(x) + " h" : fmtDec(x / 24) + " d";
+  const fmtVal = v => typeof v === "boolean" ? (v ? "on" : "off") : typeof v === "number" ? (Number.isInteger(v) ? fmtNum(v) : fmtDec(v)) : String(v);
+
+  function buildOverview() {
+    E.ovNotes = h("div");
+    E.ovAuto = h("span", { class: "muted small" });
+    E.ovApplyAll = h("button", { type: "button", class: "btn-s", title: "Applies every suggestion marked safe" }, "Apply all safe");
+    E.ovApplyAll.onclick = () => {
+      const ch = {}; (CFG.data.suggestions || []).filter(x => x.safe && x.key).forEach(x => ch[x.key] = x.value);
+      if (Object.keys(ch).length) saveChanges(ch, E.ovApplyAll);
+    };
+    E.ovSugg = h("div", { class: "adm-sugg" }, "Loading…");
+    E.ovFc = h("div", { class: "adm-fc" });
+    E.ovScale = h("div");
+    return [
+      h("section", { class: "tcard wide" },
+        h("div", { class: "adm-row tight" }, h("h2", null, "Suggestions"), h("span", { class: "grow" }), E.ovAuto, E.ovApplyAll),
+        E.ovNotes, E.ovSugg),
+      h("section", { class: "tcard wide" }, h("h2", null, "Forecast"), E.ovFc),
+      h("section", { class: "tcard wide" },
+        h("h2", null, "Scaling: what more cores would give"),
+        help("Suggested sizing for each number of cores (same formulas as install.sh: probes 125 × cores, attempts 40 × cores, ",
+          "connections 3 × memory budget) and the re-scan capacity it would give, from the scans per re-scan slot and hour measured on this machine. ",
+          "The crawler is limited by the network, not the CPU: more cores mostly allow more probes and connection attempts without the CPU brake."),
+        E.ovScale)];
+  }
+
+  function renderOverview(d) {
+    const notes = (d.notes || []).map(n => h("div", { class: "adm-warn" }, n));
+    if ((d.pending_restart || []).length) notes.push(restartBanner(d));
+    E.ovNotes.replaceChildren(...notes);
+    const auto = (d.settings || []).find(r => r.key === "autotune");
+    const last = (d.autotune_log || [])[0];
+    E.ovAuto.replaceChildren(h("span", { class: "chip " + (auto && auto.value ? "ok" : "") }, "auto-tune " + (auto && auto.value ? "on" : "off")),
+      last ? ` · last: ${last.key} ${fmtVal(last.from)} → ${fmtVal(last.to)}${last.undo ? " (undone)" : ""} ${fmtRel(last.at)}` : "");
+    const sug = d.suggestions || [];
+    E.ovApplyAll.hidden = !sug.some(x => x.safe && x.key);
+    E.ovSugg.replaceChildren(...(sug.length ? sug.map(x => {
+      const cls = SEV[x.severity] || "info";
+      const btn = x.key ? h("button", { type: "button", class: "btn-s primary" }, "Apply") : null;
+      if (btn) btn.onclick = () => saveChanges({ [x.key]: x.value }, btn);
+      return h("div", { class: "adm-sg" },
+        h("span", { class: "sev " + cls, title: x.severity }),
+        h("div", { class: "grow" }, h("b", null, x.title),
+          x.key ? h("span", { class: "mono small" }, `  ${x.key}: ${fmtVal(x.current)} → ${fmtVal(x.value)}`) : null,
+          x.safe ? h("span", { class: "chip ok", title: "auto-tune may apply it" }, "safe") : null,
+          h("div", { class: "muted small" }, x.reason)), btn);
+    }) : [h("div", { class: "muted small" }, "Nothing to suggest: the configuration fits this machine and the load.")]));
+    const f = d.forecast;
+    if (!f) { E.ovFc.replaceChildren(h("div", { class: "muted small" }, d.advisor_error ? "The forecast could not be computed (see the log)." : "No data yet.")); return; }
+    const sc = f.scans, ix = f.indexing, dk = f.disk, mm = f.memory, cpu = f.cpu;
+    const card = (label, value, sub, cls) => h("div", { class: "kpi" }, h("div", { class: "l" }, label), h("div", { class: "v " + (cls || "") }, value), h("div", { class: "s" }, sub));
+    E.ovFc.replaceChildren(
+      card("Health scans", `${fmtNum(sc.done_h)}/h`, `${fmtNum(sc.needed_h)}/h needed · ${fmtNum(sc.overdue)} overdue (${fmtDec(sc.overdue_pct)} %) · ` +
+        (sc.catch_up_h != null ? `up to date in ≈ ${fmtH(sc.catch_up_h)}` : `backlog grows ≈ ${fmtNum(sc.growing_h)}/h`), sc.catch_up_h == null && sc.overdue ? "warnv" : ""),
+      card("Indexing", ix.per_h != null ? `${fmtNum(ix.per_h)}/h` : "—", `≈ ${fmtNum(ix.per_day)} per day · ≈ ${fmtNum(ix.in_30d)} torrents in 30 days`),
+      card("Disk", dk.free != null ? fmtBytes(dk.free) + " free" : "—", `data ${fmtBytes(dk.data || 0)} (${fmtBytes(dk.bytes_per_torrent || 0)}/torrent)` +
+        (dk.days_left != null ? ` · full in ≈ ${fmtDec(dk.days_left)} d` : ""), dk.days_left != null && dk.days_left < 30 ? "bad" : ""),
+      card("Memory", mm.anon_mb != null ? `${fmtNum(mm.anon_mb)} MB` : "—", `budget ${fmtNum(mm.budget_mb)} MB` +
+        (mm.slope_mb_day != null ? ` · trend ${mm.slope_mb_day >= 0 ? "+" : ""}${fmtDec(mm.slope_mb_day)} MB/day` : "") +
+        (mm.days_to_budget != null ? ` · 75 % of the budget in ≈ ${fmtDec(mm.days_to_budget)} d` : "")),
+      card("CPU", cpu.pct != null ? fmtDec(cpu.pct) + " %" : "—", `of ${fmtDec(cpu.cores)} core(s) · crawler loop ${cpu.loop_ms != null ? fmtDec(cpu.loop_ms) : "—"} ms`));
+    const sca = d.scaling;
+    if (!sca) return;
+    E.ovScale.replaceChildren(h("div", { class: "tscroll" }, h("table", { class: "data adm-scale" },
+      h("thead", null, h("tr", null, ["", "Workers", "Probes", "Attempts/s", "Connections", "Re-scan slots", ["Scan capacity/h", "Slots × measured scans per slot and hour"], ["Up to date in", "Backlog ÷ (capacity − needed)"]].map(x => Array.isArray(x) ? h("th", { title: x[1] }, x[0]) : h("th", null, x)))),
+      h("tbody", null, sca.rows.map(r => h("tr", { class: r.label === "now" ? "cur" : "" },
+        h("th", null, r.label === "now" ? "Current settings" : r.label), h("td", null, fmtNum(r.workers || 1)), h("td", null, fmtNum(r.max_probes)), h("td", null, fmtNum(r.connection_speed)),
+        h("td", null, fmtNum(r.connections_limit)), h("td", null, fmtNum(r.rescan_slots)), h("td", null, fmtNum(r.scans_h)),
+        h("td", { class: r.catch_up_h == null && sc.overdue ? "bad" : "" }, r.catch_up_h == null ? (sc.overdue ? "never (grows)" : "—") : fmtH(r.catch_up_h))))))),
+      h("p", { class: "muted small" }, `Re-scan share now ${fmtDec(sca.share * 100)} % · ≈ ${fmtDec(sca.per_slot_h)} scans per slot and hour (measured) · ` +
+        `memory budget ${fmtNum(sca.budget_mb)} MB · needed ${fmtNum(sc.needed_h)} scans/h.`));
+  }
+
+  function restartBanner(d) {
+    const b = h("button", { type: "button", class: "btn-s primary", disabled: !d.systemd,
+      title: d.systemd ? "Flushes everything and restarts (≈ 10-60 s without the web)" : "Not running under systemd: restart it yourself" }, "Restart service");
+    b.onclick = async () => {
+      if (!confirm("Restart the service now? The web is unavailable for a few seconds.")) return;
+      busy(b, true, "Restarting…");
+      try { await req("POST", "/api/admin/restart"); toast("Restarting… the page reloads in 20 s."); setTimeout(() => location.reload(), 20000); }
+      catch (e) { toast(e.message, true); busy(b, false); }
+    };
+    return h("div", { class: "adm-banner" }, `Saved, applies after a restart: ${(d.pending_restart || []).join(", ")}.`,
+      " Ports also need install.sh to open the firewall.", h("span", { class: "grow" }), b);
+  }
+
+  /* ---------------------------------------------------------------- settings */
+  function buildSettings() {
+    E.setNotes = h("div");
+    E.setBox = h("div", null, "Loading…");
+    E.setSave = h("button", { type: "submit", class: "btn-s primary", disabled: true }, "Save changes");
+    E.setUndo = h("button", { type: "button", class: "btn-s", disabled: true }, "Discard");
+    E.setUndo.onclick = () => { CFG.dirty = false; renderSettings(CFG.data); };
+    const form = h("form", { class: "adm-setform" }, E.setBox, h("div", { class: "adm-row adm-sticky" }, h("span", { class: "muted small", id: "adm-dirty" }), h("span", { class: "grow" }), E.setUndo, E.setSave));
+    form.onsubmit = e => {
+      e.preventDefault();
+      const ch = {};
+      for (const [k, el] of Object.entries(CFG.inputs)) {
+        const r = CFG.data.settings.find(x => x.key === k);
+        const v = el.type === "checkbox" ? el.checked : el.type === "number" ? (el.value === "" ? null : Number(el.value)) : el.value.trim();
+        if (v !== null && v !== r.value) ch[k] = v;
+      }
+      if (Object.keys(ch).length) saveChanges(ch, E.setSave);
+    };
+    E.autoLog = h("div");
+    E.pw = { cur: h("input", { type: "password", autocomplete: "current-password", placeholder: "Current password", "aria-label": "Current password" }),
+             nw: h("input", { type: "password", autocomplete: "new-password", placeholder: "New password (10+ characters)", "aria-label": "New password", minlength: "10" }),
+             rep: h("input", { type: "password", autocomplete: "new-password", placeholder: "Repeat it", "aria-label": "Repeat the new password" }) };
+    const pwBtn = h("button", { type: "submit", class: "btn-s" }, "Change password");
+    const pwForm = h("form", { class: "adm-form" }, E.pw.cur, E.pw.nw, E.pw.rep, pwBtn);
+    pwForm.onsubmit = async e => {
+      e.preventDefault();
+      if (E.pw.nw.value !== E.pw.rep.value) { toast("The new passwords do not match", true); return; }
+      busy(pwBtn, true, "…");
+      try { await req("POST", "/api/admin/password", { current: E.pw.cur.value, new: E.pw.nw.value }); toast("Password changed: other sessions were signed out."); pwForm.reset(); loadConfig(); loadStatus(); }
+      catch (err) { toast(err.message, true); } finally { busy(pwBtn, false); }
+    };
+    E.pwNote = h("span", { class: "muted small" });
+    return [
+      h("section", { class: "tcard wide" },
+        h("h2", null, "Settings"),
+        help("Every install.sh option is here. Saved values go to data/settings.json and win over the options of the systemd unit: ",
+          "the service applies them when it starts and install.sh uses them as its defaults (and writes its final answers back). ",
+          h("b", null, "live"), " = applied at once · ", h("b", null, "restart"), " = after restarting the service · ",
+          h("b", null, "installer"), " = the next time install.sh runs. \"reset\" goes back to the unit's value."),
+        E.setNotes, form),
+      h("section", { class: "tcard wide" }, h("h2", null, "Auto-tune log"), E.autoLog),
+      h("section", { class: "tcard wide" }, h("div", { class: "adm-row tight" }, h("h2", null, "Admin password"), E.pwNote), pwForm)];
+  }
+
+  function renderSettings(d) {
+    E.setNotes.replaceChildren(...(d.pending_restart || []).length ? [restartBanner(d)] : []);
+    const sugg = {}; (d.suggestions || []).forEach(x => { if (x.key) sugg[x.key] = x; });
+    CFG.inputs = {};
+    const mark = () => {
+      const n = Object.entries(CFG.inputs).filter(([k, el]) => {
+        const r = d.settings.find(x => x.key === k);
+        const v = el.type === "checkbox" ? el.checked : el.type === "number" ? Number(el.value) : el.value.trim();
+        return v !== r.value;
+      }).length;
+      CFG.dirty = n > 0; E.setSave.disabled = E.setUndo.disabled = !n;
+      $("#adm-dirty").textContent = n ? `${n} unsaved change${n > 1 ? "s" : ""}` : "";
+    };
+    const input = r => {
+      let el;
+      if (r.type === "bool") { el = h("input", { type: "checkbox", "aria-label": r.label }); el.checked = !!r.value; }
+      else if (r.choices) {
+        el = h("select", { "aria-label": r.label }, ...r.choices.map(c => h("option", { value: c }, c)));
+        el.value = r.value == null ? r.choices[0] : String(r.value);
+      }
+      else if (r.type === "str") el = h("input", { type: "text", value: r.value == null ? "" : String(r.value), "aria-label": r.label, size: "14" });
+      else el = h("input", { type: "number", value: r.value == null ? "" : String(r.value), min: String(r.min), max: String(r.max),
+                             step: r.type === "float" ? (r.max > 1 ? "0.5" : "0.01") : "1", "aria-label": r.label });
+      el.oninput = el.onchange = mark;
+      CFG.inputs[r.key] = el;
+      return el;
+    };
+    const groups = d.groups.map(g => {
+      const rows = d.settings.filter(r => r.group === g);
+      return h("tbody", null, h("tr", { class: "grp" }, h("th", { colspan: "5" }, g)), rows.map(r => {
+        const [cls, tip] = APPLY_LABEL[r.apply] || ["", ""];
+        const sg = sugg[r.key];
+        const use = sg ? h("button", { type: "button", class: "linklike", title: sg.reason }, "suggested " + fmtVal(sg.value)) : null;
+        if (use) use.onclick = () => { const el = CFG.inputs[r.key]; if (el.type === "checkbox") el.checked = !!sg.value; else el.value = String(sg.value); mark(); };
+        const reset = r.source === "panel" ? h("button", { type: "button", class: "linklike", title: "Forget the panel value: back to the unit's" }, "reset") : null;
+        if (reset) reset.onclick = async () => { try { renderConfig(await req("POST", "/api/admin/config/reset", { keys: [r.key] })); toast(`${r.label}: back to the unit's value`); } catch (e) { toast(e.message, true); } };
+        return h("tr", null,
+          h("td", { title: r.help }, r.label, h("div", { class: "muted small" }, r.key + (r.env ? " · " + r.env : ""))),
+          h("td", null, input(r)),
+          h("td", null, h("span", { class: "chip " + cls, title: tip }, r.apply), r.pending ? h("span", { class: "chip warn", title: "saved; the service still runs with " + fmtVal(r.running) }, "pending") : null),
+          h("td", { class: "small" }, h("span", { class: "src-" + r.source }, r.source), r.source === "panel" && r.unit_value != null ? h("span", { class: "muted" }, ` (unit ${fmtVal(r.unit_value)})`) : null, " ", reset),
+          h("td", { class: "small" }, use));
+      }));
+    });
+    const info = d.info || {};
+    const infoBody = h("tbody", null, h("tr", { class: "grp" }, h("th", { colspan: "5" }, "Installer only (run install.sh to change)")),
+      [["Install directory", info.install_dir], ["Data directory", info.data_dir], ["Service user", info.service_user], ["Version", info.version],
+       ["Firewall · backup", "asked by install.sh"]].map(([l, v]) => h("tr", null, h("td", null, l), h("td", { class: "mono small", colspan: "4" }, v || "—"))));
+    E.setBox.replaceChildren(h("div", { class: "tscroll" }, h("table", { class: "data adm-set" },
+      h("thead", null, h("tr", null, ["Setting", "Value", "Applies", "Source", "Suggestion"].map(x => h("th", null, x)))), ...groups, infoBody)));
+    mark();
+    const log = d.autotune_log || [];
+    E.autoLog.replaceChildren(log.length ? h("div", { class: "tscroll" }, h("table", { class: "data" },
+      h("thead", null, h("tr", null, ["When", "Setting", "From", "To", "Why"].map(x => h("th", null, x)))),
+      h("tbody", null, log.map(e => h("tr", { class: e.undo ? "muted" : "" }, h("td", null, fmtRel(e.at)), h("td", { class: "mono" }, e.key),
+        h("td", null, fmtVal(e.from)), h("td", null, fmtVal(e.to)), h("td", null, (e.undo ? "undone: " : "") + e.reason))))))
+      : h("div", { class: "muted small" }, "Auto-tune has not changed anything yet (it is off by default: \"Auto-tune\" in Automation)."));
+    E.pwNote.textContent = d.panel_password ? "set from this panel" : "from the service options (TS_ADMIN_PASSWORD)";
+  }
+
+  function renderConfig(d) {
+    CFG.data = d;
+    renderOverview(d);
+    if (!CFG.dirty) renderSettings(d);
+  }
+  async function loadConfig() {
+    try { renderConfig(await req("GET", "/api/admin/config")); }
+    catch (e) { if (e.status !== 401) E.ovSugg.replaceChildren(h("div", { class: "bad small" }, e.message)); }
+  }
+  async function saveChanges(ch, btn) {
+    if (btn) busy(btn, true, "Saving…");
+    try {
+      const r = await req("POST", "/api/admin/config", { changes: ch });
+      CFG.dirty = false;
+      renderConfig(r);
+      const parts = [];
+      if (r.applied.length) parts.push("applied now: " + r.applied.join(", "));
+      if (r.restart.length) parts.push("after a restart: " + r.restart.join(", "));
+      if (r.installer.length) parts.push("by install.sh: " + r.installer.join(", "));
+      toast("Saved · " + parts.join(" · "));
+    } catch (e) { toast(e.message, true); }
+    finally { if (btn) busy(btn, false); }
   }
 
   /* ---------------------------------------------------------------- AI moderation */
@@ -287,7 +537,7 @@
 
     return h("section", { class: "tcard wide", id: "adm-ai" },
       h("h2", null, "AI moderation (NSFW / harmful)"),
-      h("p", { class: "muted small" }, "A safety model reads the name and first file names of each torrent and gives a confidence that it is NSFW or harmful. ",
+      help("A safety model reads the name and first file names of each torrent and gives a confidence that it is NSFW or harmful. ",
         "Above the threshold the torrent is ", h("b", null, "hidden"), " like with a rule: not deleted, you can show it again at any time. ",
         "The model runs in its own server (llama.cpp), so this service uses no extra RAM."),
       f.warn, f.status, form,
@@ -402,7 +652,7 @@
         h("span", { class: "chip " + chip[0] }, chip[1]),
         ...t.cats.map(c => h("span", { class: "chip" }, catLabel(c))),
         t.error ? h("span", { class: "chip warn", title: "The model gave an unexpected answer for this one" }, "model error") : null,
-        h("span", { class: "seeds " + (t.verified ? "ver" : "est") }, "Seeders ", h("b", null, (t.verified ? "" : "≥ ") + fmtNum(t.seeders))),
+        seedsBrief(t),
         h("span", null, "Size ", h("b", null, fmtBytes(t.size))), h("span", { class: "chip" }, t.category),
         h("span", { title: fmtDateTime(t.indexed_at) }, "Indexed ", fmtRel(t.indexed_at))),
       h("div", { class: "actions" },
@@ -566,7 +816,7 @@
     return h("article", { class: "card adm-card" },
       h("h3", null, h("a", { class: "tlink", href: "/torrent/" + t.ih, target: "_blank", rel: "noopener", title: "Torrent page (visible only to you)" }, spanNodes(t.name, nameSpans))),
       h("div", { class: "row" },
-        h("span", { class: "seeds " + (t.verified ? "ver" : "est") }, "Seeders ", h("b", null, (t.verified ? "" : "≥ ") + fmtNum(t.seeders))),
+        seedsBrief(t),
         h("span", null, "Peers ", h("b", null, fmtNum(t.peers))),
         h("span", null, "Peers with known IP ", h("b", null, fmtNum(t.known_peers))),
         h("span", null, "Size ", h("b", null, fmtBytes(t.size))),
@@ -610,7 +860,7 @@
   }
 
   /* ---------------------------------------------------------------- peer search */
-  function searchIp(ip) { E.ips.value = ip; searchPeers({ ips: ip }, null); }
+  function searchIp(ip) { if (curSub() !== "peers") showSub("peers", true); E.ips.value = ip; searchPeers({ ips: ip }, null); }
   let sSeq = 0;
   async function searchPeers(body, label) {
     const my = ++sSeq;
@@ -632,7 +882,7 @@
       h("div", { class: "row" },
         h("span", null, h("b", null, fmtNum(t.match_count)), ` matching peer${t.match_count === 1 ? "" : "s"}`, t.match_seeds ? ` (${fmtNum(t.match_seeds)} as seeder)` : ""),
         t.hidden_by.length ? h("span", { class: "chip warn", title: "Already hidden by: " + t.hidden_by.map(ruleName).join(", ") }, "hidden") : h("span", { class: "chip ok" }, "visible in search"),
-        h("span", null, "Seeders ", h("b", null, (t.verified ? "" : "≥ ") + fmtNum(t.seeders))), h("span", null, "Peers ", h("b", null, fmtNum(t.peers))),
+        seedsBrief(t), h("span", null, "Peers ✓ ", h("b", null, fmtNum(t.peers))),
         h("span", null, "Size ", h("b", null, fmtBytes(t.size))), h("span", { class: "chip" }, t.category)),
       h("div", { class: "adm-ips" }, t.matched.map(m => h("button", { type: "button", class: "chip ipchip r" + m.role, title: `${ROLE_LABEL[m.role]} · seen ${fmtRel(m.last)} · click: search this IP`, onclick: () => searchIp(m.ip) }, m.ip, m.role === 1 ? " ⬆" : "")),
         t.match_count > t.matched.length ? h("span", { class: "muted small" }, ` … and ${t.match_count - t.matched.length} more`) : null),
@@ -664,16 +914,26 @@
   }
 
   async function refreshAll() {
-    try { await loadRules(); } catch (e) { return; }
-    loadStatus(); loadHidden(); loadPeers(); loadAI(true); loadAIList();
+    try { await loadRules(); } catch (e) { return; }          // rule names are needed by every list
+    loadStatus();
+    const sub = curSub();
+    showSub(sub, true);
+    if (sub !== "rules") loadSub(sub);
   }
 
   window.onAdminTab = () => {
     build(); refreshAll();
     let ip = null;
     try { ip = sessionStorage.getItem("admSearchIp"); sessionStorage.removeItem("admSearchIp"); } catch {}
-    if (ip) setTimeout(() => searchIp(ip), 300);
-    clearInterval(A.statusTimer);
-    A.statusTimer = setInterval(() => { if (!document.hidden && currentTab === "admin") { loadStatus(); loadAI(); } else if (currentTab !== "admin") clearInterval(A.statusTimer); }, 10000);
+    if (ip) setTimeout(() => { showSub("peers", true); searchIp(ip); }, 300);
+  };
+  // refreshed by the global auto-refresh selector in the header (off by default), not by a fixed timer: only the
+  // visible sub-tab (and never a settings form being edited)
+  window.onAdminRefresh = () => {
+    loadStatus();
+    const sub = curSub();
+    if (sub === "settings" && CFG.dirty) return;
+    if (sub === "overview" || sub === "settings" || sub === "trackers") loadSub(sub);
+    else if (sub === "ai") loadAI();
   };
 })();

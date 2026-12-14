@@ -1,0 +1,228 @@
+"""Admin panel settings (settings.py, admin API, tools.py settings, app port fallback). Run: python tests/test_settings.py"""
+import argparse, json, os, socket, subprocess, sys, tempfile, types
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+sys.path.insert(0, ROOT)
+# the checks below run "outside systemd" (no restart from the panel); CI runners are systemd services themselves
+os.environ.pop("INVOCATION_ID", None)
+import settings as SET
+
+# ---------------------------------------------------------------- SPEC and validation
+assert all(s["apply"] in ("live", "restart", "installer") for s in SET.SPEC.values())
+assert set(SET.LIVE) == {k for k, s in SET.SPEC.items() if s["apply"] == "live"}
+for k, s in SET.SPEC.items():
+    assert s["label"] and s["help"] and s["group"] in SET.GROUPS, k
+    if s["type"] in (int, float):
+        assert s["min"] <= s["max"], k
+        assert SET.validate(k, s["min"]) == s["min"] or k == "mem_budget", k
+        assert SET.validate(k, str(s["max"])) == s["max"], k
+        for bad in (s["min"] - 1, s["max"] + 1, "x", "", None, True, float("nan")):
+            try:
+                SET.validate(k, bad); raise AssertionError((k, bad))
+            except SET.SettingError:
+                pass
+# every installer option (TS_*) is a panel setting
+for env in ("TS_HOST", "TS_WEB_PORT", "TS_DHT_PORT", "TS_MAX_PROBES", "TS_CONNECTION_SPEED", "TS_CONNECTIONS_LIMIT",
+            "TS_MEM_BUDGET", "TS_AI_PORT", "TS_AI_THREADS"):
+    assert any(s["env"] == env for s in SET.SPEC.values()), env
+assert SET.validate("max_probes", "250") == 250 and SET.validate("refresh_share", "0.25") == 0.25
+for bad in (2.5, "2.5"):
+    try:
+        SET.validate("max_probes", bad); raise AssertionError(bad)
+    except SET.SettingError:
+        pass
+assert SET.validate("autotune", "on") is True and SET.validate("autotune", "0") is False
+assert SET.validate("host", " :: ") == "::" and SET.validate("host", "127.0.0.1") == "127.0.0.1"
+for bad in ("localhost", "0.0.0.0; rm -rf /", "$(id)", ""):
+    try:
+        SET.validate("host", bad); raise AssertionError(bad)
+    except SET.SettingError:
+        pass
+assert SET.validate("mem_budget", 0) == 0 and SET.validate("mem_budget", 128) == 128
+for bad in (64, 127):
+    try:
+        SET.validate("mem_budget", bad); raise AssertionError(bad)
+    except SET.SettingError:
+        pass
+try:
+    SET.validate("mem_budget", 2048, {"mem_budget": 1024}); raise AssertionError("limit")
+except SET.SettingError as e:
+    assert "1024" in str(e)
+try:
+    SET.validate("nope", 1); raise AssertionError("unknown")
+except SET.SettingError:
+    pass
+for vals in ({"web_port": 8080, "dht_port": 8080}, {"web_port": 8080, "ai_port": 8080}, {"refresh_share": 0.3, "refresh_share_max": 0.2}):
+    try:
+        SET.check_consistency(vals); raise AssertionError(vals)
+    except SET.SettingError:
+        pass
+SET.check_consistency({"web_port": 8080, "dht_port": 6881, "ai_port": 8091, "refresh_share": 0.1, "refresh_share_max": 0.4})
+print("SPEC validation (types, ranges, host, memory limit, consistency): OK")
+
+# ---------------------------------------------------------------- load/save, precedence over the command line
+d = tempfile.mkdtemp()
+assert SET.load(d) == {}
+SET.save(d, {"max_probes": 300, "web_port": 8085})
+raw = json.load(open(os.path.join(d, SET.FILE)))
+assert raw["values"] == {"max_probes": 300, "web_port": 8085} and raw["saved_at"] > 0
+json.dump({"values": {"max_probes": 300, "web_port": 99999, "bogus": 1}}, open(os.path.join(d, SET.FILE), "w"))
+assert SET.load(d) == {"max_probes": 300}, "invalid or unknown entries are ignored"
+open(os.path.join(d, SET.FILE), "w").write("{not json")
+assert SET.load(d) == {}
+args = argparse.Namespace(max_probes=150, port=8080, dht_port=6881, host="0.0.0.0", connection_speed=30, connections_limit=3000,
+                          mem_budget=0, probe_timeout=90, nopeer_giveup=30, refresh_share=0.15, refresh_share_max=0.4,
+                          batch_scrape_pps=2.0, sample_qps=10, bep51_buffer=2000, queue_max=5000)
+unit = SET.unit_values(args)
+assert unit["web_port"] == 8080 and unit["max_probes"] == 150 and "autotune" not in unit and "ai_port" not in unit
+over = SET.apply_to_args(args, {"max_probes": 300, "web_port": 8080, "autotune": True})
+assert args.max_probes == 300 and args.port == 8080 and over == {"max_probes": 150}, over
+assert SET.shell_lines({"max_probes": 300, "host": "::", "probe_timeout": 60, "autotune": True}) == ["TS_HOST=::", "TS_MAX_PROBES=300"]
+print("settings.json load/save, panel over the command line, shell lines: OK")
+
+# ---------------------------------------------------------------- Manager: live apply on fakes
+class FakeCr:
+    def __init__(self): self.got = {}
+    def apply_setting(self, k, v): self.got[k] = v
+class FakeGuard:
+    budget, auto = 512, False
+cr, guard, store, pps = FakeCr(), FakeGuard(), types.SimpleNamespace(queue_max=5000), []
+d = tempfile.mkdtemp()
+unit = dict(SET.unit_values(argparse.Namespace(**{**vars(args), "max_probes": 150})), web_port=8080)
+mgr = SET.Manager(d, unit, {"host": "0.0.0.0", "web_port": 8080, "dht_port": 6881},
+                  {"crawler": lambda: cr, "store": lambda: store, "guard": lambda: guard, "scraper_pps": pps.append},
+                  ai_unit={"ai_port": 8091})
+assert mgr.effective("max_probes") == 150 and mgr.effective("autotune") is False and mgr.effective("ai_threads") == 1
+res = mgr.update({"max_probes": "220", "queue_max": 8000, "batch_scrape_pps": 4, "mem_budget": 768, "web_port": 8090, "ai_port": 8092,
+                  "autotune": True})
+assert sorted(res["applied"]) == ["autotune", "batch_scrape_pps", "max_probes", "mem_budget", "queue_max"], res
+assert res["restart"] == ["web_port"] and res["installer"] == ["ai_port"]
+assert cr.got == {"max_probes": 220} and store.queue_max == 8000 and pps == [4.0] and guard.budget == 768 and not guard.auto
+assert mgr.pending_restart() == ["web_port"]
+assert SET.load(d) == {"max_probes": 220, "queue_max": 8000, "batch_scrape_pps": 4.0, "mem_budget": 768, "web_port": 8090,
+                       "ai_port": 8092, "autotune": True}
+rows = {r["key"]: r for r in mgr.describe()}
+assert rows["max_probes"]["source"] == "panel" and rows["max_probes"]["unit_value"] == 150
+assert rows["web_port"]["pending"] and rows["web_port"]["running"] == 8080
+assert rows["probe_timeout"]["source"] == "unit" and rows["ai_threads"]["source"] == "default"
+# nothing is saved when one value is wrong
+before = SET.load(d)
+for bad in ({"max_probes": 300, "dht_port": 8090}, {"max_probes": 300, "sample_qps": "lots"}, {"refresh_share": 0.6}):
+    try:
+        mgr.update(bad); raise AssertionError(bad)
+    except SET.SettingError:
+        pass
+assert SET.load(d) == before and cr.got["max_probes"] == 220
+# reset: back to the unit's value, applied live
+assert mgr.reset(["max_probes", "mem_budget", "nope"]) == ["max_probes", "mem_budget"]
+assert mgr.effective("max_probes") == 150 and cr.got["max_probes"] == 150 and guard.auto, "mem_budget 0 in the unit = automatic"
+assert "max_probes" not in SET.load(d)
+# a new Manager (restart) reads the saved values
+mgr2 = SET.Manager(d, unit, {"web_port": 8090}, ai_unit={})
+assert mgr2.effective("web_port") == 8090 and mgr2.pending_restart() == [] and mgr2.effective("autotune") is True
+print("Manager: live apply, restart/installer keys, all-or-nothing validation, reset, reload: OK")
+
+# ---------------------------------------------------------------- password hash, auto-tune log
+assert SET.read_password_hash(d) is None and not SET.clear_password(d)
+try:
+    SET.set_password(d, "short"); raise AssertionError("short")
+except SET.SettingError:
+    pass
+ph = SET.set_password(d, "correct horse battery")
+assert ph.startswith("pbkdf2_sha256$") and SET.check_hash(ph, "correct horse battery") and not SET.check_hash(ph, "nope")
+assert oct(os.stat(os.path.join(d, SET.PWD_FILE)).st_mode & 0o777) == "0o600"
+assert not SET.check_hash("garbage", "x")
+for i in range(5):
+    SET.log_autotune(d, {"at": i, "key": "max_probes"}, keep=3)
+assert [e["at"] for e in SET.read_autotune(d)] == [2, 3, 4]
+aiu = os.path.join(d, "ai.service")
+open(aiu, "w").write("[Service]\nExecStart=/opt/llama/llama-server -m m.gguf --host 127.0.0.1 --port 8093 -t 3 -c 2048\n")
+assert SET.ai_unit_values(aiu) == {"ai_port": 8093, "ai_threads": 3} and SET.ai_unit_values(aiu + ".x") == {}
+print("panel password hash (0600), auto-tune log, AI unit values: OK")
+
+# ---------------------------------------------------------------- tools.py settings
+d3 = tempfile.mkdtemp()
+def tools(*a, ok=True):
+    r = subprocess.run([sys.executable, "-B", os.path.join(ROOT, "tools.py"), "settings", *a, "--data", d3], capture_output=True, text=True)
+    assert (r.returncode == 0) == ok, (a, r.stdout, r.stderr)
+    return r.stdout
+assert tools("show", "--shell").strip() == ""
+tools("set", "max_probes=400", "host=::", "web_port=8081", "probe_timeout=120")
+tools("set", "web_port=0", ok=False)
+tools("set", "web_port=6881", "dht_port=6881", ok=False)
+tools("set", "host=$(id)", ok=False)
+tools("set", "max_probes", ok=False)
+assert tools("show", "--shell").split() == ["TS_HOST=::", "TS_MAX_PROBES=400", "TS_WEB_PORT=8081"]
+SET.set_password(d3, "a-long-password")
+assert "TS_PANEL_PASSWORD=1" in tools("show", "--shell")
+assert json.loads(tools("show"))["panel_password"] is True
+tools("reset", "max_probes", "host")
+tools("reset", "bogus", ok=False)
+assert SET.load(d3) == {"web_port": 8081, "probe_timeout": 120}
+tools("clear-password")
+assert SET.read_password_hash(d3) is None
+print("tools.py settings show/set/reset/clear-password: OK")
+
+# ---------------------------------------------------------------- admin API (Flask test client)
+import app as A
+from store import Store
+d4 = tempfile.mkdtemp()
+A.STATE["store"] = st = Store(d4)
+cr4, pps4 = FakeCr(), []
+A.STATE["settings"] = mgr4 = SET.Manager(d4, dict(unit), {"host": "0.0.0.0", "web_port": 8080, "dht_port": 6881},
+                                         {"crawler": lambda: cr4, "store": lambda: st, "scraper_pps": pps4.append}, ai_unit={})
+A.admin.init(A.app, lambda: A.STATE["store"], "the-unit-password", d4, get_settings=lambda: A.STATE.get("settings"),
+             get_advisor=lambda: None)
+c = A.app.test_client()
+assert c.get("/api/admin/config").status_code == 401
+assert c.post("/api/admin/config", json={"changes": {"max_probes": 200}}).status_code == 401
+assert c.post("/api/admin/login", json={"password": "the-unit-password"}).status_code == 200
+cfg = c.get("/api/admin/config").json
+assert {r["key"] for r in cfg["settings"]} == set(SET.SPEC) and cfg["groups"] == list(SET.GROUPS)
+assert cfg["systemd"] is False and cfg["panel_password"] is False and cfg["pending_restart"] == []
+assert cfg["info"]["data_dir"] == os.path.abspath(d4)
+assert c.post("/api/admin/config", data="changes=1").status_code == 415
+assert c.post("/api/admin/config", json={"changes": {}}).status_code == 400
+r = c.post("/api/admin/config", json={"changes": {"max_probes": 210, "web_port": "not a port"}})
+assert r.status_code == 400 and "web_port" in r.json["error"] and SET.load(d4) == {} and "max_probes" not in cr4.got
+r = c.post("/api/admin/config", json={"changes": {"dht_port": 8080}})                   # same as the web port
+assert r.status_code == 400 and "different ports" in r.json["error"] and SET.load(d4) == {}, r.json
+# validation problems are values (check / problem / password_problem), the exceptions are built from them
+assert SET.check("max_probes", "x") == (None, "max_probes: expected a whole number") and SET.check("max_probes", "50") == (50, None)
+assert mgr4.problem({"web_port": 0}).startswith("web_port: between") and mgr4.problem({"max_probes": 120}) is None
+assert SET.password_problem("short") and SET.password_problem("a long enough password") is None
+r = c.post("/api/admin/config", json={"changes": {"max_probes": 210, "dht_port": 6882, "batch_scrape_pps": 0}}).json
+assert r["ok"] and sorted(r["applied"]) == ["batch_scrape_pps", "max_probes"] and r["restart"] == ["dht_port"] and pps4 == [0.0]
+assert r["pending_restart"] == ["dht_port"] and cr4.got["max_probes"] == 210
+assert c.post("/api/admin/config/reset", json={"keys": ["bogus"]}).status_code == 400
+r = c.post("/api/admin/config/reset", json={"keys": ["dht_port"]}).json
+assert r["reset"] == ["dht_port"] and r["pending_restart"] == [] and SET.load(d4) == {"max_probes": 210, "batch_scrape_pps": 0.0}
+assert c.post("/api/admin/restart", json={}).status_code == 409, "outside systemd the panel cannot restart the service"
+# password: other sessions end, this one stays; the new one wins over the unit's
+c2 = A.app.test_client()
+assert c2.post("/api/admin/login", json={"password": "the-unit-password"}).status_code == 200
+assert c.post("/api/admin/password", json={"current": "wrong", "new": "a brand new password"}).status_code == 403
+r = c.post("/api/admin/password", json={"current": "the-unit-password", "new": "short"})
+assert r.status_code == 400 and "at least" in r.json["error"], r.json
+assert c.post("/api/admin/password", json={"current": "the-unit-password", "new": "a brand new password"}).json == {"ok": True}
+assert c.get("/api/admin/config").status_code == 200, "the session that changed it stays signed in"
+assert c2.get("/api/admin/config").status_code == 401, "every other session ends"
+c3 = A.app.test_client()
+assert c3.post("/api/admin/login", json={"password": "the-unit-password"}).status_code == 403
+assert c3.post("/api/admin/login", json={"password": "a brand new password"}).status_code == 200
+assert c.get("/api/admin/config").json["panel_password"] is True and not A.admin.default_password()
+# the hash survives a restart (init again)
+A.admin._set_password_state(None)
+A.admin._CFG["phash"] = None
+A.admin._set_password_state(SET.read_password_hash(d4))
+assert A.admin._password_ok("a brand new password") and not A.admin._password_ok("the-unit-password")
+print("admin API: auth, all-or-nothing changes, live apply, reset, restart 409, password change: OK")
+
+# ---------------------------------------------------------------- web port fallback
+s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(1)
+busy = s.getsockname()[1]
+assert not A._can_listen("127.0.0.1", busy) and not A._can_listen("127.0.0.1", None)
+s2 = socket.socket(); s2.bind(("127.0.0.1", 0)); free = s2.getsockname()[1]; s2.close()
+assert A._can_listen("127.0.0.1", free)
+s.close()
+print("web port busy -> fallback check: OK")
+print("ALL OK (settings)")

@@ -37,10 +37,12 @@ from colstore import (AI_ALLOW, AI_DONE, AI_ERR, AI_HIDE, CATEGORY_LIST, F_DEAD,
                       ext_mask, mask_exts)
 from hiderules import RuleBook, evaluate
 from jsonio import atomic_write, iter_jsonl_offsets, load_json, read_jsonl
+from memstat import drop_cache
 from metalog import MetaLog
 from packing import hh_append, unpack_hh
 from peers import PeerStore
-from records import (DEAD_MIN_MEASURES, DEAD_MIN_SPAN, DEAD_MIN_TRACKERS, HH_MAX, REFRESH_INTERVAL, SRC_CODE, STATES,
+from records import (BACKOFF_MAX, BACKOFF_STATES, DEAD_MIN_MEASURES, DEAD_MIN_SPAN, HH_MAX, REFRESH_INTERVAL, SRC_CODE,
+                     STATES, confirmed_update, confirmed_view, dead_streak_entry, next_miss,
                      UNKNOWN_BASE, UNKNOWN_MAX)
 from segindex import SegIndex
 from slots import Breakdowns, HealthFile, History
@@ -63,6 +65,8 @@ MAX_NODES_PERSISTED = 20_000     # (the crawler only seeds itself with 20,000 of
 FLUSH_MIN_INTERVAL = {"nodes": 600}
 CHECKPOINT_EVERY = 24 * 3600     # columns written to state.bin at most once a day (and on shutdown)…
 CHECKPOINT_WAL_BYTES = 64 << 20  # …or when the health WAL reaches this size
+LIGHT_MIN_AGE = 6 * 3600         # batch scrape (scraper.py): a torrent's tracker figures are re-asked at most this often
+PRESCRAPE_LOOK = 1000            # newest hashes of a queue looked at for pre-scraping (older ones are stale anyway)
 SCAN_CHUNK = 262_144             # rows per step of the whole-catalogue passes (refresh schedule, analytics): bounded
                                  # temporary memory (~15 MB) whatever the size of the catalogue
 EXT_COUNTER_MAX = 4096           # distinct extensions counted for the analytics (only the top ones are shown)
@@ -71,7 +75,11 @@ QUEUES = ("peer", "prio", "getpeers", "other")
 BANDIT_WINDOW = 4000             # recent probes that weigh in the split between queues
 _PERSISTED = ("failed", "retry")  # hash states written to hashes.jsonl as they change
 
-STATE_CODES = {s: i for i, s in enumerate(STATES)}        # alive weak quiet dead unknown
+STATE_CODES = {s: i for i, s in enumerate(STATES)}        # alive weak quiet dead unknown claimed
+# "Last health scan" buckets (analytics matrix, `checked:` filter): upper bound of each age, None = never scanned
+ANNOUNCE_MIN_GAP = 3600         # an announce makes a non-alive torrent due again at most once an hour
+CHECK_BUCKETS = (("< 6 h", 6 * 3600), ("6-24 h", 86400), ("1-7 d", 7 * 86400), ("> 7 d", None), ("never", None))
+BACKFILL_CHUNK = 65_536          # documents per step of the confirmed-figures backfill (4.4 -> 4.5)
 SRC_IX = {s: i for i, s in enumerate(SRC_LIST)}            # none scrape swarm legacy
 CAT_IX = {c: i for i, c in enumerate(CATEGORY_LIST)}
 _SCRAPE, _NONE = SRC_IX["scrape"], SRC_IX["none"]
@@ -114,7 +122,7 @@ def history_flags(hh):
     """(dead confirmed?, trailing measurements without a tracker answer) from a history list (oldest first)."""
     streak = []
     for e in reversed(hh):
-        if e[3] == "s" and e[1] == 0 and e[2] == 0 and (e[4] if len(e) > 4 else 1) >= DEAD_MIN_TRACKERS:
+        if dead_streak_entry(e):
             streak.append(e)
         else:
             break
@@ -130,7 +138,7 @@ def history_flags(hh):
 class HashState:
     """State of a discovered infohash (pending / probing / retry / failed). Behaves like the dict it replaces
     (h["status"], h.get("hits", 1), h.setdefault("pe", [])) but takes ~90 B instead of ~400 B."""
-    __slots__ = ("first_seen", "last_seen", "hits", "src", "attempts", "status", "failed_at", "pe", "qk")
+    __slots__ = ("first_seen", "last_seen", "hits", "src", "attempts", "status", "failed_at", "pe", "qk", "ps")   # ps: batch scrape 1 asked · 2 found
     _KEYS = frozenset(__slots__)
 
     def __init__(self, d=None):
@@ -212,7 +220,8 @@ class RecView:
     """One torrent seen as the dict of 3.x (rec["seeders"], rec.get("hh"), rec["health_src"] = …), backed by the
     columns and the slot files. For the code paths that handle ONE torrent (admin, tests, demo)."""
     __slots__ = ("_s", "d")
-    _NUM = ("size", "file_count", "seeders", "peers", "health_at", "checked_at", "seed_ok_at", "last_seen", "indexed_at", "created")
+    _NUM = ("size", "file_count", "seeders", "peers", "health_at", "checked_at", "seed_ok_at", "last_seen", "indexed_at", "created",
+            "cseeds", "cpeers", "conf_at", "miss", "ann_at")
 
     def __init__(self, store, d):
         self._s, self.d = store, d
@@ -229,7 +238,7 @@ class RecView:
         C = s.cols.c
         if k in self._NUM:
             v = int(C[k][d])
-            if k in ("checked_at", "seed_ok_at") and not v:
+            if k in ("checked_at", "seed_ok_at", "conf_at") and not v:
                 raise KeyError(k)
             return v
         if k == "ih":
@@ -275,7 +284,8 @@ class RecView:
 
     def keys(self):
         return [k for k in ("ih", "name", "size", "file_count", "seeders", "peers", "health_at", "health_src", "hh", "last_seen",
-                            "indexed_at", "created", "category", "exts", "private", "checked_at", "seed_ok_at") if k in self]
+                            "indexed_at", "created", "category", "exts", "private", "checked_at", "seed_ok_at", "cseeds", "cpeers",
+                            "conf_at") if k in self]
 
     def __repr__(self):
         return f"RecView({self['ih']})"
@@ -329,14 +339,14 @@ class TorrentsView:
 
 
 class Store:
-    def __init__(self, data_dir="data", peers_cfg=None, index_background=True, indexing=True):
+    def __init__(self, data_dir="data", peers_cfg=None, index_background=True, indexing=True, session=True):
         """indexing=False (offline tools: import, export): documents are not indexed here; the service indexes them
-        in the background when it starts."""
+        in the background when it starts. session=False: not counted as a running session (tools.py upgrade)."""
         self.dir = data_dir
         os.makedirs(self.dir, exist_ok=True)
         self.lock = threading.RLock()
         self._ckpt_lock = threading.Lock()
-        self.stats = Stats(self.dir)
+        self.stats = Stats(self.dir, session=session)
         self.counters = self.stats.counters              # same object: counters are persistent
         self.sources = self.stats.sources
         self.first_start = self.stats.life["first_start"]
@@ -370,6 +380,8 @@ class Store:
         self.queue_max = QUEUE_MAX
         self._analytics_cache = (0, None)
         self._due_cache, self._due_at, self._due_next = [], 0.0, 0.0
+        self._light_cur, self._light_idle = 0, 0.0          # batch-scrape cursor over the catalogue (light_candidates)
+        self.overdue_n = 0                                  # torrents whose re-scan is due (last refill): adaptive share
         self._rebuild_queues()
 
         # ---- index of names / file names / extensions (on disk); missing documents are indexed in the background
@@ -380,6 +392,8 @@ class Store:
         self._ix_thread = threading.Thread(target=self._index_loop, name="indexer", daemon=True) if indexing else None
         if self._ix_thread:
             self._ix_thread.start()
+            if not self.conf_backfilled:                      # 4.4 data started without tools.py upgrade
+                threading.Thread(target=self._backfill_loop, name="backfill", daemon=True).start()
         old = os.path.join(self.dir, "files.idx")              # 3.1 SQLite index: replaced by index/
         for ext in ("", "-wal", "-shm"):
             if os.path.exists(old + ext):
@@ -461,6 +475,7 @@ class Store:
             self.ext_counter = Counter(dict(Counter(hdr.get("ext_counter") or {}).most_common(EXT_COUNTER_MAX // 2)))
             self.names.truncate(hdr["names_size"])
             self.blocklist_seen = hdr.get("blocklist", "")
+            self.conf_backfilled = bool(hdr.get("conf_backfill"))
             n0 = cols.n
             for off, rec in self.meta.iterate(start=hdr["meta_size"]):           # torrents added after the checkpoint
                 self._ingest(rec, off)
@@ -480,6 +495,7 @@ class Store:
             if self.meta.bad_tail is not None:
                 self.meta.truncate(self.meta.bad_tail)
             self._restore_from_history()
+            self.conf_backfilled = True
             replay = [p for g, p in wal_files]
             how = "rebuilt from meta.log"
             fresh = True
@@ -491,6 +507,7 @@ class Store:
             replay = []
             how = "empty"
             fresh = False
+            self.conf_backfilled = True                    # nothing measured yet (3.x conversions carry no breakdown slots)
             if os.path.exists(v3) or os.path.exists(v2):
                 self._migrate_v3(v3 if os.path.exists(v3) else v2)
                 how = "converted from 3.x"
@@ -508,6 +525,8 @@ class Store:
                 if ev.get("t") == "h":
                     self._apply(d, ev["s"], ev["p"], ev["a"], ev["g"], ev.get("n", 1), ev.get("d"))
                     n_ev += 1
+                elif ev.get("t") == "l":                                          # batch scrape (tracker figures only)
+                    self._apply_light(d, ev["s"], ev["p"], ev["a"], ev.get("n", 1))
                 elif ev.get("t") == "c":                                          # checked_at only (deferred refresh)
                     self.cols.c["checked_at"][d] = ev["a"]
                 elif ev.get("t") == "a":                                          # AI moderation result
@@ -537,6 +556,52 @@ class Store:
                 dead, k = history_flags(hh)
                 C["flags"][d] = (C["flags"][d] & (0xFF ^ F_DEAD)) | (F_DEAD if dead else 0)
                 C["unk"][d] = k
+            h = self.hdf.head(d)
+            if h and h[0]:
+                C["conf_at"][d], C["cseeds"][d], C["cpeers"][d] = h[0], min(h[1], 0xFFFF), min(h[2], 0xFFFF)
+
+    def backfill_confirmed(self, progress=None, stop=None):
+        """4.4 -> 4.5, once: the confirmed figures (seeders with the complete torrent and leechers the crawler reached)
+        of every torrent, from its latest breakdown in health.bin (only its 21-byte header is read). Chunked: bounded
+        memory; disk reads happen outside the lock. Returns how many torrents got figures."""
+        if self.conf_backfilled:
+            return 0
+        filled = 0
+        n = self.cols.n
+        for s0 in range(0, n, BACKFILL_CHUNK):
+            if stop is not None and stop():
+                return filled
+            C = self.cols.c
+            s1 = min(n, s0 + BACKFILL_CHUNK)
+            docs = np.flatnonzero(((C["flags"][s0:s1] & F_DELETED) == 0) & (C["conf_at"][s0:s1] == 0)) + s0
+            got = []
+            for d in docs.tolist():
+                h = self.hdf.head(d)
+                if h and h[0]:
+                    got.append((d, h))
+            with self.lock:
+                C = self.cols.c
+                for d, (at, cs, cp, _ci) in got:
+                    if C["conf_at"][d] == 0:              # a probe of these last seconds wins
+                        C["conf_at"][d], C["cseeds"][d], C["cpeers"][d] = at, min(cs, 0xFFFF), min(cp, 0xFFFF)
+                        filled += 1
+            if progress:
+                progress(s1, n, filled)
+        with self.lock:
+            self.conf_backfilled = True
+            self._invalidate()
+            self._due_next = 0.0
+        drop_cache(self.health.fd)                       # a bulk pass: do not keep health.bin as page cache
+        return filled
+
+    def _backfill_loop(self):
+        try:
+            t0 = time.time()
+            n = self.backfill_confirmed(stop=lambda: self._ix_stop)
+            if self.conf_backfilled:
+                log.info("confirmed seeders/peers filled from health.bin for %d torrents in %.1fs", n, time.time() - t0)
+        except Exception:
+            log.exception("confirmed figures backfill")
 
     def _ingest(self, rec, off):
         """A metadata record ("n" new torrent / "d" deletion) -> columns. Returns the document id or -1."""
@@ -768,6 +833,8 @@ class Store:
                 return False
             if d >= 0:
                 self.cols.c["last_seen"][d] = now
+                if src == "announce":
+                    self.cols.c["ann_at"][d] = now           # someone is in this swarm right now (see scan_priority)
                 return False
             h = self.hashes.get(ih)
             if h:
@@ -849,9 +916,23 @@ class Store:
                         h["status"] = "probing"
                         h["qk"] = name
                         self.counters["probes_" + name] += 1            # success rate = metadata_ok_X / probes_X
+                        if h.get("ps") == 2:
+                            self.counters["probes_prescraped"] += 1
                         self._bandit_add(name, 0)
                         return ih
             return None
+
+    def requeue_probe(self, ih):
+        """A probe that was handed out but never finished (a worker process died or stopped): back to the front of the
+        queue, without counting it as a failed attempt."""
+        with self.lock:
+            h = self.hashes.get(ih)
+            if h is None or h.get("status") != "probing":
+                return False
+            h["status"] = "pending"
+            self._enqueue(ih, True, peer=bool(h.get("pe")))
+            self.counters["probes_requeued"] += 1
+            return True
 
     def mark_failed(self, ih):
         with self.lock:
@@ -896,6 +977,10 @@ class Store:
         if detail:
             if detail.get("cs"):
                 C["seed_ok_at"][d] = at                  # last time we actually CONNECTED to a real seeder
+            u = confirmed_update(int(C["conf_at"][d]), detail, at)
+            if u is not None:
+                C["cseeds"][d], C["cpeers"][d], C["conf_at"][d] = u
+            C["miss"][d] = next_miss(int(C["miss"][d]), detail)
             self.hdf.put(d, detail)
         if keep:
             return
@@ -910,31 +995,148 @@ class Store:
         C["flags"][d] = (C["flags"][d] & (0xFF ^ F_DEAD)) | (F_DEAD if dead else 0)
         C["unk"][d] = k
 
+    def _apply_light(self, d, seeders, peers, at, nrep):
+        """Tracker figures from the batch scrape (scraper.py): updates what trackers claim and when, nothing else (no
+        history entry, no confirmed figures, checked_at untouched so the connection scans are not postponed). A torrent
+        whose trackers went from 0/0 to claiming a swarm is scanned with connection again soon (miss back to 0)."""
+        C = self.cols.c
+        seeders, peers, at = max(int(seeders), 0), max(int(peers), 0), int(at)
+        if at < int(C["health_at"][d]):
+            return
+        if (seeders or peers) and not (int(C["seeders"][d]) or int(C["peers"][d])):
+            C["miss"][d] = 0
+        C["seeders"][d], C["peers"][d], C["health_at"][d] = min(seeders, 0xFFFFFFFF), min(peers, 0xFFFFFFFF), at
+        C["src"][d] = _SCRAPE
+
+    def update_light(self, results, at=None):
+        """Applies batch-scrape results {ih: (seeders, peers, trackers that answered)} (journaled in the WAL)."""
+        now = int(at or time.time())
+        n = 0
+        with self.lock:
+            for ih, (s, p, nrep) in results.items():
+                d = self.doc(ih)
+                if d < 0:
+                    continue
+                self._apply_light(d, s, p, now, nrep)
+                self.wal.append({"t": "l", "ih": ih, "s": int(s), "p": int(p), "a": now, "n": int(nrep)})
+                n += 1
+            self.counters["light_scans"] += n
+        return n
+
+    # ------------------------------------------------------------ batch scrape (scraper.py)
+    def prescrape_candidates(self, n):
+        """Up to n of the NEWEST pending hashes of the getpeers/other queues not asked to the trackers yet (marked ps=1).
+        Hashes found by the trackers are promoted to the prio queue by prescrape_result."""
+        out = []
+        with self.lock:
+            for i, name in enumerate(("getpeers", "other")):
+                want = (n + 1) // 2 if i == 0 else n - len(out)
+                q, k, taken = self.queues[name], 0, 0
+                for ih in reversed(q):
+                    if taken >= want or k >= PRESCRAPE_LOOK:
+                        break
+                    k += 1
+                    h = self.hashes.get(ih)
+                    if h and h.get("status") == "pending" and not h.get("ps"):
+                        h["ps"] = 1
+                        out.append(ih)
+                        taken += 1
+        return out
+
+    def prescrape_result(self, asked, found):
+        """found = {ih: (seeders, leechers)} reported by some tracker: a hash with a swarm jumps to the prio queue
+        (ps=2; its metadata success is counted apart: metadata_ok_prescraped / probes_prescraped)."""
+        with self.lock:
+            self.counters["prescrape_asked"] += len(asked)
+            for ih, (sd, lc) in found.items():
+                h = self.hashes.get(ih)
+                if h and h.get("status") == "pending" and (sd or lc) and h.get("ps") != 2:
+                    h["ps"] = 2
+                    self._enqueue(ih, prio=True)
+                    self.counters["prescrape_hits"] += 1
+
+    def light_candidates(self, n, now=None, min_age=LIGHT_MIN_AGE):
+        """Up to n indexed torrents whose connection scan is spaced out (dead, quiet, claimed with miss >= 2) and whose
+        tracker figures are older than min_age: the batch scrape refreshes what the trackers claim for them. Walks the
+        catalogue with a cursor, at most 4 chunks per call; after a full lap without candidates it rests 5 min."""
+        now = int(now or time.time())
+        out = []
+        with self.lock:
+            N = self.cols.n
+            if not N or now < self._light_idle:
+                return []
+            C, s, steps, seen = self.cols.c, self._light_cur % N, 0, 0
+            while len(out) < n and steps < 4 and seen < N:                  # at most one lap: never the same doc twice
+                e = min(N, s + SCAN_CHUNK, s + N - seen)
+                docs = np.arange(s, e)
+                docs = docs[(C["flags"][docs] & F_DELETED) == 0]
+                nxt = e
+                if len(docs):
+                    st = self.states(docs)
+                    ok = ((st == STATE_CODES["dead"]) | (st == STATE_CODES["quiet"])
+                          | ((st == STATE_CODES["claimed"]) & (C["miss"][docs] >= 2)))
+                    ok &= (C["checked_at"][docs] > 0) & (now - C["health_at"][docs].astype(np.int64) >= min_age)
+                    pick = docs[ok][: n - len(out)]
+                    if len(pick):
+                        out.extend(int(d) for d in pick)
+                        if len(out) >= n:
+                            nxt = int(pick[-1]) + 1
+                steps += 1
+                seen += nxt - s
+                s = 0 if nxt >= N else nxt
+            if not out and seen >= N:                                       # a whole lap without candidates: rest
+                self._light_idle = now + 300
+            self._light_cur = s
+            return [self.cols.ih_hex(d) for d in out]
+
     def states(self, docs):
         """Health state code (index into STATES) of these documents, vectorized (= records.health_state)."""
         C = self.cols.c
         src, s, p, fl = C["src"][docs], C["seeders"][docs], C["peers"][docs], C["flags"][docs]
+        cs, cp = C["cseeds"][docs], C["cpeers"][docs]
         st = np.full(len(docs), STATE_CODES["unknown"], np.uint8)
-        known = src != _NONE
+        known = (src != _NONE) | (C["conf_at"][docs] != 0)
         st[known & (src == _SCRAPE)] = STATE_CODES["quiet"]
         st[known & (src == _SCRAPE) & ((fl & F_DEAD) != 0)] = STATE_CODES["dead"]
-        st[known & (p > 0)] = STATE_CODES["weak"]
-        st[known & (s > 0)] = STATE_CODES["alive"]
+        st[known & ((s > 0) | (p > 0))] = STATE_CODES["claimed"]       # only trackers say so: nobody was reached
+        st[known & (cp > 0)] = STATE_CODES["weak"]
+        st[known & (cs > 0)] = STATE_CODES["alive"]
         return st
 
-    def due(self, docs):
-        """When each of these documents should be measured again (epoch), vectorized (= records.refresh_due_at)."""
+    def due(self, docs, with_iv=False):
+        """When each of these documents should be measured again (epoch), vectorized (= records.refresh_due_at).
+        with_iv=True also returns the interval used (seconds), for priorities and the scan demand."""
         C = self.cols.c
         st = self.states(docs)
-        base = np.maximum(C["health_at"][docs], C["checked_at"][docs]).astype(np.int64)
+        ck = C["checked_at"][docs].astype(np.int64)
+        base = np.where(ck > 0, ck, C["health_at"][docs].astype(np.int64))      # = records.scan_base
         iv = np.empty(len(docs), np.int64)
         for name, code in STATE_CODES.items():
             if name != "unknown":
                 iv[st == code] = REFRESH_INTERVAL[name]
+        back = np.isin(st, [STATE_CODES[x] for x in BACKOFF_STATES])
+        if back.any():                                                           # = records.state_interval
+            m = C["miss"][docs].astype(np.int64)
+            k = np.clip(m - 1, 0, 3)
+            iv[back] = np.minimum(iv[back] << k[back], BACKOFF_MAX)
         unk = st == STATE_CODES["unknown"]
         k = np.minimum(C["unk"][docs].astype(np.int64), 8)
         iv[unk] = np.minimum(UNKNOWN_BASE * (2 ** k[unk]), UNKNOWN_MAX)
-        return base + iv
+        return (base + iv, iv) if with_iv else base + iv
+
+    def scan_priority(self, docs, now):
+        """Relative lateness of each document: (now - due) / interval, so an alive torrent 6 h late (1.0) goes before an
+        unconfirmed one 6 h late (0.5). >= 0 = due. A torrent that is not alive/weak and was announced in the DHT after
+        its last scan (someone is in its swarm right now) gets +1, once at least ANNOUNCE_MIN_GAP after that scan."""
+        C = self.cols.c
+        due, iv = self.due(docs, with_iv=True)
+        key = (now - due) / np.maximum(iv, 1)
+        ck = C["checked_at"][docs].astype(np.int64)
+        ann = C["ann_at"][docs].astype(np.int64)
+        st = self.states(docs)
+        boost = (ann > ck) & (now - ck >= ANNOUNCE_MIN_GAP) & (st != STATE_CODES["alive"]) & (st != STATE_CODES["weak"])
+        key[boost] += 1.0
+        return key
 
     def _invalidate(self):
         self._analytics_cache = (0, None)
@@ -973,6 +1175,8 @@ class Store:
             if h and h.get("status") in _PERSISTED:
                 self._hlog_del(ih)
             self.counters["metadata_ok_" + h.get("qk", "other")] += 1      # success per queue (compare with probes_*)
+            if h.get("ps") == 2:
+                self.counters["metadata_ok_prescraped"] += 1
             self._bandit_add(h.get("qk"), 1)
             stored = files
             raw = {
@@ -1053,6 +1257,9 @@ class Store:
             if detail:
                 ev["d"] = detail
             self.wal.append(ev)
+            self.counters["health_checks"] += 1
+            if detail and (detail.get("cs") or detail.get("cp") or detail.get("ci")):
+                self.counters["health_checks_reached"] += 1
 
     def cold(self, d):
         """Cold data of a document: the metadata record (files, comment, trackers…) + the latest breakdown (hd)."""
@@ -1075,11 +1282,13 @@ class Store:
                "health_at": int(C["health_at"][d]), "health_src": SRC_LIST[int(C["src"][d])], "hh": self.hist.get(d),
                "first_seen": r.get("first_seen", int(C["indexed_at"][d])), "last_seen": int(C["last_seen"][d]),
                "indexed_at": int(C["indexed_at"][d]), "src": r.get("src", "?"), "category": CATEGORY_LIST[int(C["cat"][d])],
+               "miss": int(C["miss"][d]), "ann_at": int(C["ann_at"][d]),
                "exts": r["exts"] if isinstance(r.get("exts"), list) else mask_exts(int(C["exts"][d]))}
         if C["checked_at"][d]:
             out["checked_at"] = int(C["checked_at"][d])
         if C["seed_ok_at"][d]:
             out["seed_ok_at"] = int(C["seed_ok_at"][d])
+        out["cseeds"], out["cpeers"], out["conf_at"] = int(C["cseeds"][d]), int(C["cpeers"][d]), int(C["conf_at"][d])
         hd = r.get("hd") if cold is None else self.hdf.get(d)
         if hd is not None:
             out["hd"] = hd
@@ -1101,6 +1310,7 @@ class Store:
         out["files_truncated"] = out["file_count"] > len(out.get("files") or ())
         out["state"] = state
         out["next_check_at"] = due
+        confirmed_view(out)
         out["hidden_by"] = hidden_by
         return out
 
@@ -1195,6 +1405,7 @@ class Store:
         return self.index.indexed_upto() >= self.n_ready
 
     def wait_index(self, timeout=None):
+        """Blocks until everything ready is indexed (used by tests)."""
         end = None if timeout is None else time.time() + timeout
         while self.index.indexed_upto() < self.n_ready:
             if end is not None and time.time() > end:
@@ -1301,7 +1512,7 @@ class Store:
         docs = live if cands is None else np.intersect1d(np.unique(np.concatenate(cands)) if cands else np.zeros(0, np.int64), live)
         C = self.cols.c
         for d, r in self.iter_cold(docs):
-            yield self.cols.ih_hex(d), r.get("name") or self.name_of(d), [x[0] for x in r.get("files") or []], int(C["seeders"][d])
+            yield self.cols.ih_hex(d), r.get("name") or self.name_of(d), [x[0] for x in r.get("files") or []], int(C["cseeds"][d])
 
     def recompute_hidden(self):
         """Recomputes which torrents the active rules hide (outside the lock: the crawler and the web keep going)."""
@@ -1549,12 +1760,12 @@ class Store:
                 truncated = True
             docs = np.array([d for d in docs.tolist() if ql in self.name_of(d).lower() or self.cols.ih_hex(d).startswith(ql)],
                             np.int64)
-        keyed = {"score": sc, "seeders": C["seeders"], "date": C["indexed_at"], "size": C["size"]}
+        keyed = {"score": sc, "seeders": C["cseeds"], "date": C["indexed_at"], "size": C["size"]}
         if sort == "name":
             docs = np.array(sorted(docs.tolist(), key=lambda d: self.name_of(d).lower()), np.int64)
         else:
             k = keyed.get(sort, sc)[docs].astype(np.int64)
-            docs = docs[np.lexsort((-C["seeders"][docs].astype(np.int64), -k))]
+            docs = docs[np.lexsort((-C["cseeds"][docs].astype(np.int64), -k))]
         total = len(docs)
         out = []
         for d in docs[(page - 1) * per: page * per].tolist():
@@ -1563,8 +1774,8 @@ class Store:
                         "cats": [k for i, k in enumerate(CAT_KEYS) if C["ai_cats"][d] >> i & 1],
                         "state": "allowed" if f & AI_ALLOW else "manual" if f & AI_HIDE else "hidden" if hid[d] else "visible",
                         "error": bool(f & AI_ERR), "analysed": bool(f & AI_DONE),
-                        "seeders": int(C["seeders"][d]), "peers": int(C["peers"][d]), "size": int(C["size"][d]),
-                        "category": CATEGORY_LIST[int(C["cat"][d])], "indexed_at": int(C["indexed_at"][d]),
+                        "seeders": int(C["cseeds"][d]), "peers": int(C["cpeers"][d]), "claimed_seeders": int(C["seeders"][d]),
+                        "size": int(C["size"][d]), "category": CATEGORY_LIST[int(C["cat"][d])], "indexed_at": int(C["indexed_at"][d]),
                         "verified": SRC_LIST[int(C["src"][d])] == "scrape"})
         return {"total": total, "page": page, "per_page": per, "pages": max(1, -(-total // per)), "results": out,
                 "truncated": truncated}
@@ -1575,27 +1786,30 @@ class Store:
         is due, the next scan waits until the earliest due time (between 5 s and 1 min) instead of every 5 s."""
         n = self.cols.n
         fl = self.cols.c["flags"]
-        best_d, best_t = np.zeros(0, np.int64), np.zeros(0, np.int64)
+        best_d, best_k = np.zeros(0, np.int64), np.zeros(0, np.float64)
         earliest = None
+        overdue = 0
         for s in range(0, n, SCAN_CHUNK):
             docs = np.flatnonzero((fl[s:min(n, s + SCAN_CHUNK)] & F_DELETED) == 0)
             if not len(docs):
                 continue
             docs += s
-            due = self.due(docs)
-            ok = due <= now
+            key = self.scan_priority(docs, now)
+            ok = key >= 0
+            overdue += int(ok.sum())
             if ok.any():
                 best_d = np.concatenate((best_d, docs[ok]))
-                best_t = np.concatenate((best_t, due[ok]))
+                best_k = np.concatenate((best_k, key[ok]))
                 if len(best_d) > 512:
-                    k = np.argpartition(best_t, 512)[:512]
-                    best_d, best_t = best_d[k], best_t[k]
+                    k = np.argpartition(-best_k, 512)[:512]
+                    best_d, best_k = best_d[k], best_k[k]
             if not ok.all():
-                m = int(due[~ok].min())
+                m = int(self.due(docs[~ok]).min())
                 earliest = m if earliest is None else min(earliest, m)
-            del docs, due, ok
-        order = np.argsort(-best_t, kind="stable")                      # pop() takes the most overdue first
+            del docs, key, ok
+        order = np.argsort(best_k, kind="stable")                       # pop() takes the highest priority first
         self._due_cache = best_d[order].tolist()
+        self.overdue_n = overdue
         self._due_at = now
         wait = 5 if self._due_cache or earliest is None else min(max(earliest - now, 5), 60)
         self._due_next = now + wait
@@ -1608,7 +1822,7 @@ class Store:
             for _ in range(2):
                 while self._due_cache:
                     d = self._due_cache.pop()
-                    if not self.cols.c["flags"][d] & F_DELETED and self.due(np.array([d]))[0] <= now:
+                    if not self.cols.c["flags"][d] & F_DELETED and self.scan_priority(np.array([d]), now)[0] >= 0:
                         return self.cols.ih_hex(d)
                 if now < self._due_next:
                     return None
@@ -1690,8 +1904,13 @@ class Store:
             hidden_docs = self.hidden_docs()
         C = self.cols.c
         age_edges = np.array([lim for _, lim in AGE_BUCKETS[:-1]], np.float64)
-        n_live = n_files = n_ver = sum_size = sum_sd = sum_pe = no_seeds = 0
+        n_live = n_files = n_ver = n_conf = sum_size = sum_sd = sum_pe = no_seeds = scans_24h = 0
         states = np.zeros(len(STATES), np.int64)
+        nb = len(CHECK_BUCKETS)
+        matrix = np.zeros(len(STATES) * nb, np.int64)                 # health state x age of the last scan
+        cov = np.zeros(4, np.int64)                                     # up to date · due within 1 h · overdue · never
+        demand = 0.0                                                    # scans per hour needed to keep everything on time
+        ck_edges = np.array([6 * 3600, 86400, 7 * 86400], np.float64)
         seed_b = np.zeros(len(SEED_BUCKETS), np.int64)
         age_b = np.zeros(len(AGE_BUCKETS), np.int64)
         size_b = np.zeros(len(SIZE_BUCKETS), np.int64)
@@ -1704,15 +1923,30 @@ class Store:
                 continue
             live += s
             ver = C["src"][live] == _SCRAPE
-            sd = C["seeders"][live]
-            sdv = sd[ver]
+            conf = C["conf_at"][live] != 0                         # the crawler connected (or tried) at least once
+            sd = C["cseeds"][live]
+            sdv = sd[conf]
             n_live += len(live)
             n_ver += int(ver.sum())
+            n_conf += int(conf.sum())
             n_files += int(C["file_count"][live].sum())
             sum_sd += int(sdv.sum())
-            sum_pe += int(C["peers"][live][ver].sum())
+            sum_pe += int(C["cpeers"][live][conf].sum())
             no_seeds += int((sdv == 0).sum())
-            states += np.bincount(self.states(live), minlength=len(STATES))
+            stl = self.states(live)
+            states += np.bincount(stl, minlength=len(STATES))
+            ck = C["checked_at"][live].astype(np.float64)
+            never = ck == 0
+            bk = np.searchsorted(ck_edges, now - ck, side="right")
+            bk[never] = nb - 1
+            matrix += np.bincount(stl.astype(np.int64) * nb + bk, minlength=len(STATES) * nb)
+            scans_24h += int((ck >= now - 86400).sum())
+            due, iv = self.due(live, with_iv=True)
+            demand += float((3600.0 / np.maximum(iv, 1)).sum())
+            over = (due <= now) & ~never
+            soon = (due > now) & (due <= now + 3600) & ~never
+            cov += np.array([int((~(never | over | soon)).sum()), int(soon.sum()), int(over.sum()), int(never.sum())])
+            del stl, ck, never, bk, due, iv, over, soon, conf
             seed_b += np.bincount(np.searchsorted(_SEED_EDGES, sdv, side="left"), minlength=len(SEED_BUCKETS))
             age = now - C["indexed_at"][live].astype(np.float64)
             age_b += np.bincount(np.searchsorted(age_edges, age, side="right"), minlength=len(AGE_BUCKETS))
@@ -1722,11 +1956,11 @@ class Store:
             cat = C["cat"][live]
             cats += np.bincount(cat, minlength=len(CATEGORY_LIST))[: len(CATEGORY_LIST)]
             cat_bytes += np.bincount(cat, weights=size.astype(np.float64), minlength=len(CATEGORY_LIST))[: len(CATEGORY_LIST)]
-            cand = live[ver]
+            cand = live[C["cseeds"][live] > 0]
             if len(hidden_docs) and len(cand):
                 cand = cand[~np.isin(cand, hidden_docs, assume_unique=True)]
             if len(cand):
-                cs = C["seeders"][cand].astype(np.int64)
+                cs = C["cseeds"][cand].astype(np.int64)
                 k = np.argsort(-cs, kind="stable")[:8]
                 top_d, top_s = np.concatenate((top_d, cand[k])), np.concatenate((top_s, cs[k]))
             del live, ver, sd, sdv, age, size, cat, cand
@@ -1740,11 +1974,19 @@ class Store:
             "hashes_retry": st_count.get("retry", 0), "hashes_failed": st_count.get("failed", 0),
             "seeders_sum": sum_sd, "peers_sum": sum_pe,
             "torrents_no_seeds": no_seeds,
-            "health_verified": n_ver, "health_unverified": n_live - n_ver,
+            "health_verified": n_ver, "health_unverified": n_live - n_ver, "health_reached": n_conf,
+            "checks": {"buckets": [b for b, _ in CHECK_BUCKETS], "states": list(STATES),
+                       "matrix": matrix.reshape(len(STATES), nb).tolist(),
+                       "coverage": {"ok": int(cov[0]), "soon": int(cov[1]), "overdue": int(cov[2]), "never": int(cov[3])},
+                       "last_24h": scans_24h, "done": int(self.counters.get("health_checks", 0)),
+                       "demand_per_h": int(round(demand)), "rate_per_h": int(round(scans_24h / 24)),
+                       "light_scans": int(self.counters.get("light_scans", 0)),
+                       "backfilled": bool(self.conf_backfilled)},
             "health_states": [{"name": k, "count": int(states[i])} for i, k in enumerate(STATES)],
             "seed_buckets": [{"name": label, "count": int(seed_b[i])} for i, (label, _) in enumerate(SEED_BUCKETS)],
-            "top_seeded": [{"ih": self.cols.ih_hex(d), "name": self.name_of(d), "seeders": int(C["seeders"][d]),
-                            "peers": int(C["peers"][d]), "size": int(C["size"][d]), "category": CATEGORY_LIST[int(C["cat"][d])]}
+            "top_seeded": [{"ih": self.cols.ih_hex(d), "name": self.name_of(d), "seeders": int(C["cseeds"][d]),
+                            "peers": int(C["cpeers"][d]), "claimed_seeders": int(C["seeders"][d]), "size": int(C["size"][d]),
+                            "category": CATEGORY_LIST[int(C["cat"][d])]}
                            for d in top],
             "categories": sorted(({"name": CATEGORY_LIST[i], "count": int(cats[i]), "bytes": int(cat_bytes[i])}
                                   for i in range(len(CATEGORY_LIST)) if cats[i]), key=lambda x: -x["count"]),
@@ -1866,7 +2108,7 @@ class Store:
             self.wal = _WAL(self.dir, old_gen + 1)
             extra = {"meta_size": self.meta.size, "names_size": self.names.size, "wal_gen": self.wal.gen,
                      "ext_counter": dict(self.ext_counter), "blocklist": self.blocklist_seen or "",
-                     "saved_at": int(time.time())}
+                     "saved_at": int(time.time()), "conf_backfill": int(self.conf_backfilled)}
             cols, n = self.cols, self.cols.n
         size = cols.save(os.path.join(self.dir, "state.bin"), extra, n=n)
         if remap:
@@ -1892,11 +2134,6 @@ class Store:
         log.info("checkpoint: %d torrents, %.1f MB on disk in %.1fs%s", n, _disk_size(os.path.join(self.dir, "state.bin")) / 1e6,
                  time.time() - t0, " (columns mapped)" if self.cols.mapped else "")
         return size
-
-    def compact_journal(self):
-        """3.x API: there is no journal to compact any more; a checkpoint is the closest thing."""
-        self.checkpoint()
-        return self.cols.n
 
     def flush(self, force=False):
         now = time.time()

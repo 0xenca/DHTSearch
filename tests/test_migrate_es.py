@@ -75,9 +75,9 @@ assert os.path.exists(os.path.join(rep["backup"], "imported.txt"))
 assert {k: v for k, v in snapshot(src).items() if not k.startswith("IMPORTED-")} == src_before   # source only read
 st = quiet(Store, dst)
 assert len(st.torrents) == 5 and {H(2), H(3), H(6)} <= set(st.torrents) and H(4) not in st.torrents and H(5) not in st.torrents
-assert st.get(H(1))["seeders"] == 99                                         # destination wins
+assert st.get(H(1))["claimed_seeders"] == 99                                         # destination wins
 g2 = st.get(H(2))
-assert g2["category"] == "Images" and st.get(H(6))["category"] == "Documents" and g2["seeders"] == 12
+assert g2["category"] == "Images" and st.get(H(6))["category"] == "Documents" and g2["claimed_seeders"] == 12
 assert len(g2["hh"]) == 5, g2["hh"]                                          # 4 carried in the record + 1 "h" event
 assert st.legacy_converted == 0                                              # imported records are already English
 assert st.wait_index(20)
