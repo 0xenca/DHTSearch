@@ -2,6 +2,18 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 4.10.1 — 2026-12-14
+
+Memory growth made visible, and less of it. With 4.10.0 the workers no longer blow up but still grow a few MB per minute
+under heavy load (~7–8 KB per finished probe, 6× less than 4.9), until the recycling net catches them. Now every worker runs
+garbage collection + malloc trim every minute (not only under memory pressure) and reports what it gave back; its
+diagnostics also count libtorrent's own structures (DHT node cache, stored peers and items, DHT observers, peers, torrents
+by state, disk and rate-limiter queues). Analytics → Crawler processes shows each worker's growth over the last hour (MB/h)
+and its diagnostics (hover the memory cell; counts only); "Program memory" adds the workers' growth and the KB kept per
+finished probe (`/api/stats` → `memory.workers_mb_h`, `kb_per_probe`, `trim_freed_mb`). Admin → Overview reports a leak
+when the workers keep growing for an hour after warming up (2 h), before any recycle. Code clean-up: unused functions and
+imports removed. No data conversion.
+
 ## 4.10.0 — 2026-12-13
 
 Memory that stays flat with worker processes. With 7 workers the service grew ~40 MB/min until the kernel killed it: each

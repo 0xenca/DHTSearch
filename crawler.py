@@ -87,15 +87,6 @@ def _is_global(ip):
         return False
 
 
-def _ep_str(ep):
-    try:
-        if isinstance(ep, (tuple, list)):
-            return f"{ep[0]}:{ep[1]}"
-        return f"{ep.address()}:{ep.port()}"
-    except Exception:
-        return str(ep)
-
-
 def _ep_tuple(ep):
     try:
         if isinstance(ep, (tuple, list)):
@@ -129,6 +120,13 @@ LT_MEMORY = {
     "alert_queue_size": 2000,
 }
 
+
+# libtorrent session counters that size its long-lived native structures (4.10.1 memory diagnostics)
+LT_MEM_METRICS = ("dht.dht_node_cache", "dht.dht_peers", "dht.dht_immutable_data", "dht.dht_mutable_data",
+                  "dht.dht_allocated_observers", "peer.num_peers_half_open",
+                  "peer.num_peers_connected", "ses.num_checking_torrents", "ses.num_downloading_torrents",
+                  "ses.num_upload_only_torrents", "ses.num_queued_download_torrents", "disk.queued_disk_jobs",
+                  "disk.disk_blocks_in_use", "net.limiter_down_queue", "net.limiter_up_queue")
 
 class Job:
     __slots__ = ("ih", "handle", "kind", "started", "deadline", "finish_at",
@@ -209,6 +207,7 @@ class Crawler(threading.Thread):
         self._tok_t = time.time()
         self._sample_errors = 0
         self.tracker_stats = {}              # url -> global scrape/announce counters (admin panel)
+        self.lt_gauges = {}                  # LT_MEM_METRICS of the last session_stats (mem_diag)
         self._noann = None                   # probes without announcing in the DHT? (decided at the first probe)
         self.mem_level, self.mem_factor = 0, 1.0   # memory guard: share of --max-probes that may run
         self.cpu = CpuMeter()                # CPU of this process (all threads) and the cores it may use
@@ -946,6 +945,8 @@ class Crawler(threading.Thread):
             "connect_timeouts": g("peer.connect_timeouts"),
             "dht_nodes_metric": g("dht.dht_nodes"),
         })
+        # libtorrent's own structures that could keep memory (mem_diag → worker telemetry and journal; missing names = 0)
+        self.lt_gauges = {k.split(".", 1)[1]: g(k) for k in LT_MEM_METRICS}
 
     def _record_point(self, now):
         cpu = self.cpu.sample()
@@ -965,7 +966,9 @@ class Crawler(threading.Thread):
             n = len(self.ses.get_torrents()) if self.ses is not None else 0
         except Exception:
             n = -1
-        return {"lt_torrents": n, "ext_ips": len(self.ext_ips)}
+        d = {"lt_torrents": n, "ext_ips": len(self.ext_ips)}
+        d.update({"lt_" + k: v for k, v in self.lt_gauges.items()})
+        return d
 
     def snapshot(self):
         lv = dict(self.live)

@@ -38,6 +38,30 @@ def main():
     assert c["connections_limit"] == 1000 and c["sample_qps"] == 2.0 and c["max_probes"] == 3 and c["probe_timeout"] == 90
     shard = [S.node_shard(f"10.0.{i // 250}.{i % 250}:6881", 4) for i in range(4000)]
     assert all(700 < shard.count(k) < 1300 for k in range(4)), "BEP 51 nodes split evenly"
+
+    # memory trend (4.10.1): growth per hour and KB kept per finished probe, only after TREND_MIN_S of samples
+    from types import SimpleNamespace
+    fake = SimpleNamespace(workers=[S.Worker(0), S.Worker(1)], live={})
+    for w in fake.workers:
+        w.alive = True
+    t0 = 1_000_000.0
+    for k in range(12):                                       # 11 min: worker 0 +1 MB/min, worker 1 flat; 100 probes/min each
+        for w, mem in zip(fake.workers, (40 + k, 40)):
+            w.live = {"mem_mb": mem, "diag": {"trim_freed_mb": 0.5}}
+            w.finished = 100 * k
+        S.ShardedCrawler._mem_trend(fake, t0 + 60 * k)
+        if k == 5:
+            assert fake.workers[0].mb_h is None and fake.live["kb_per_probe"] is None, "no figure before 10 min"
+    assert fake.workers[0].mb_h == 60.0 and fake.workers[1].mb_h == 0.0, [w.mb_h for w in fake.workers]
+    assert fake.live["workers_mb_h"] == 60.0 and fake.live["kb_per_probe"] == round(11 * 1024 / 2200, 2), fake.live
+    assert fake.live["trim_freed_mb"] == 1.0
+    assert S._public_diag({"jobs": 3, "lt_dht_peers": 7, "x": "1.2.3.4", "ok": True, "f": 0.5}) == {"jobs": 3, "lt_dht_peers": 7, "f": 0.5}
+    assert S._public_diag(None) is None
+    # the periodic trim measures what malloc gave back
+    link = S.Link(None, 0, S.RemoteStore("/nonexistent"), SimpleNamespace(jobs={}))
+    link.periodic_trim()
+    assert link.gc_objects > 0 and link.trim_freed_kb >= link.trim_last_kb >= 0
+    print("memory trend per worker, KB per probe, public diagnostics (numbers only), periodic trim: OK")
     # long-lived structures are TOTALS shared by the workers, not one full copy per worker (4.10)
     c7 = [S.worker_cfg({"port": 6881, "data_dir": "/d"}, i, 7) for i in range(7)]
     assert sum(x["nodes_max"] for x in c7) <= 30_000 and c7[0]["nodes_max"] == 30_000 // 7
@@ -117,6 +141,9 @@ def main():
     print("3 workers: every hash probed once, metadata and health in the Store, failures marked, discovery: OK", started)
     assert all((w.live.get("diag") or {}).get("heavy") == 0 for w in cr.workers), [w.live.get("diag") for w in cr.workers]
     assert all((w.live.get("diag") or {}).get("hp") == 0 and (w.live.get("diag") or {}).get("known") == 0 for w in cr.workers)
+    rep = cr.workers_report()
+    assert all(isinstance(r["diag"], dict) and r["diag"].get("heavy") == 0 and "mb_h" in r for r in rep), rep
+    assert sum(r["finished"] for r in rep) >= 64, [r["finished"] for r in rep]
     print("workers do not load the web/Store/numpy (main script not re-run); no peer lists left behind: OK")
 
     # re-scans requested from the panel go out as forced refreshes

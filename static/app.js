@@ -405,6 +405,12 @@ function setPill(cls, text) { const p = $("#pill-live"); p.className = "pill " +
 function kpi(label, value, sub) {
   return h("div", { class: "kpi" }, h("div", { class: "l" }, label), h("div", { class: "v" }, value), h("div", { class: "s" }, sub || " "));
 }
+// growth of the worker processes over the last hour (4.10.1): it should be ~0 once they have warmed up
+function growth(m) {
+  if (m.workers_mb_h == null) return "";
+  const s = m.workers_mb_h > 0 ? "+" : "";
+  return ` (${s}${fmtDec(m.workers_mb_h)} MB/h` + (m.kb_per_probe != null ? `, ${fmtDec(m.kb_per_probe)} KB kept per probe` : "") + ")";
+}
 function memKpi(m) {
   // "program" = what the process itself holds; the cgroup figure (systemd, Proxmox LXC, Docker) also counts the kernel's
   // page cache of the files it read, which the kernel frees as soon as something else needs the memory
@@ -418,7 +424,7 @@ function memKpi(m) {
   const budget = g ? (g.effective_mb || g.budget_mb) : null;
   const sub = (g ? `budget ${mb(budget)}${g.effective_mb && g.effective_mb < g.budget_mb ? ` (set ${mb(g.budget_mb)}, capped below the limit)` : ""}` +
       `${g.level !== "normal" ? " · guard: " + g.level.toUpperCase() : ""} · ` : "") +
-    `main ${mb(main)}` + (m.workers_mb ? ` · workers ${mb(m.workers_mb)}` : "") +
+    `main ${mb(main)}` + (m.workers_mb ? ` · workers ${mb(m.workers_mb)}` : "") + growth(m) +
     (cg && cg.total_mb != null ? ` · systemd/container shows ${mb(cg.total_mb)} (${mb(cg.page_cache_mb)} = file cache, freed when needed` +
       (cg.limit_mb ? `; hard limit ${mb(cg.limit_mb)})` : ")") : "");
   return kpi("Program memory", mb(total), sub);
@@ -785,8 +791,12 @@ function workersTable(lv) {
   }
   const kpi = h("p", { class: "muted small" }, `${lv.workers_alive}/${lv.workers_total} running · CPU ${fmtDec(lv.cpu || 0)} % of one core ` +
     `(${fmtDec(lv.cpu_pct || 0)} % of ${fmtDec(lv.cpu_cores || 0)} cores) · store dispatch ${fmtDec(lv.dispatch_ms || 0)} ms per round` +
-    (lv.memory_level ? " · memory guard active" : ""));
-  const head = ["#", "Engine", "DHT port", "State", "DHT nodes", "Probes", "CPU", "Loop", "↓ / ↑", "Incoming", "Memory / cap"];
+    (lv.memory_level ? " · memory guard active" : "") + growth(lv) +
+    (lv.trim_freed_mb ? ` · malloc trims gave back ${fmtNum(lv.trim_freed_mb)} MB` : "") +
+    " · hover a worker's memory for the sizes of its structures");
+  const head = ["#", "Engine", "DHT port", "State", "DHT nodes", "Probes", "CPU", "Loop", "↓ / ↑", "Incoming", "Memory / cap", "MB/h"];
+  // diagnostics of a worker (counts only): what grows when its memory grows
+  const diag = w => w.diag ? Object.keys(w.diag).sort().map(k => `${k}=${w.diag[k]}`).join(" ") : "";
   return h("div", null, kpi, h("div", { class: "tscroll" }, h("table", { class: "data wtbl" },
     h("thead", null, h("tr", null, head.map(x => h("th", x === "State" ? { class: "l" } : null, x)))),
     h("tbody", null, ws.map(w => h("tr", { class: w.alive ? "" : "bad" },
@@ -798,9 +808,11 @@ function workersTable(lv) {
       h("td", { title: w.cpu_brake < 1 ? "CPU brake active" : "" }, w.loop_ms != null ? fmtDec(w.loop_ms) + " ms" + (w.cpu_brake < 1 ? " ⚠" : "") : "—"),
       h("td", null, `${fmtRate(w.rx_bps || 0)} / ${fmtRate(w.tx_bps || 0)}`),
       h("td", { class: w.incoming ? "" : "warnv", title: w.incoming ? "" : "No incoming connection: is this port forwarded?" }, fmtNum(w.incoming || 0)),
-      h("td", { class: w.recycles ? "warnv" : "", title: w.recycles ? `Recycled ${w.recycles} time(s) for memory: a leak to report` : "Memory / cap per worker" },
+      h("td", { class: w.recycles ? "warnv" : "", title: (w.recycles ? `Recycled ${w.recycles} time(s) for memory: a leak to report\n` : "") + diag(w) },
         (w.mem_mb != null ? fmtNum(w.mem_mb) + (w.cap_mb ? " / " + fmtNum(w.cap_mb) : "") + " MB" : "—") +
-        (w.recycles ? ` · ${w.recycles} recycle(s)` : ""))))))));
+        (w.recycles ? ` · ${w.recycles} recycle(s)` : "")),
+      h("td", { class: (w.mb_h || 0) > 20 ? "warnv" : "", title: "Growth over the last hour (shown after 10 min): ~0 once warmed up" },
+        w.mb_h != null ? (w.mb_h > 0 ? "+" : "") + fmtDec(w.mb_h) : "—")))))));
 }
 
 const ENGINE_LABEL = { libtorrent: "libtorrent", own: "own", lt: "libtorrent" };

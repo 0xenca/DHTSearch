@@ -403,7 +403,14 @@ should grow with time:
   dropped as soon as it starts.
 - **Light workers.** A worker no longer re-runs `app.py` (spawn re-executes the main script in every child: Flask, the
   Store and numpy loaded 7 times for nothing). A worker at rest is ~10 MB plus its engine; under high load ~100 MB.
-- **Workers give memory back** (garbage collection + malloc trim) when the guard is at high/critical, as the main process does.
+- **Workers give memory back** (garbage collection + malloc trim) every minute (4.10.1) and at once when the guard is at
+  high/critical; what the trims gave back is shown (`trim_freed_mb`): if memory stops growing with it, it was malloc's
+  free memory, not a leak.
+- **Growth is measured, not guessed** (4.10.1). Analytics → Crawler processes shows each worker's growth over the last hour
+  (**MB/h**, from 10 min after it started) and, on hovering its memory, the sizes of its structures (Python and libtorrent's:
+  DHT nodes, stored peers, observers, peers, torrents, queues — counts only). "Program memory" adds the workers' total MB/h
+  and the **KB kept per finished probe**: once warmed up both should be ~0; a steady positive value is a leak, and the
+  structure that grows with it says where.
 - **The guard counts what the kernel counts** (under systemd: the service cgroup's anonymous memory, if higher than the sum
   of the processes) against an **effective budget** of at most 85 % of the service's hard limit (`MemoryMax`, which also
   counts file cache): a budget next to the limit acted too late and the kernel killed the service.
@@ -418,7 +425,8 @@ should grow with time:
 
 | Admin says | Meaning | What to do |
 |---|---|---|
-| **Memory leak in the crawler (bug)** | a worker was recycled (Crawler processes: "N recycle(s)") | send `journalctl -u torrent-search \| grep "memory:"` (each worker logs the size of its structures every 10 min) |
+| **Memory leak in the crawler (bug)** | a worker was recycled (Crawler processes: "N recycle(s)") | check MB/h and the diagnostics in Crawler processes, or send `journalctl -u torrent-search \| grep "memory:"` (each worker logs the size of its structures every 10 min) |
+| **Workers keep growing (probable bug)** | workers running ≥ 2 h grew more than 3 % of the budget in the last hour | the same |
 | **Memory keeps growing (probable bug)** | +3 % of the budget per hour for 8 h at a steady load | the same |
 | **Not enough memory for this configuration** | no leak, but the guard slowed the crawler > 10 % of 24 h, or each worker gets < 100 MB | add the RAM it says (≈ (160 + 100 × workers) / 0.85 / 0.6 MB), or use one worker fewer |
 

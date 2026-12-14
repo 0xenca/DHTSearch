@@ -114,7 +114,7 @@ def adaptive_share(base, top, overdue, total):
 
 
 def apply_health(rec, seeders, peers, at, src, nrep=1, detail=None):
-    """Applies a health measurement (nrep = number of trackers that answered the scrape; detail = per-source breakdown).
+    """(Reference for one torrent as a dict: used by tests as the oracle of store._apply.) Applies a health measurement (nrep = number of trackers that answered the scrape; detail = per-source breakdown).
     A measurement WITHOUT scrape that is worse than a recent verified one does not overwrite the figures, but:
       - health_at stays WHEN those figures were measured (it used to be set to "now", so days-old data looked fresh)
       - checked_at = last attempt (used by the refresh queue)

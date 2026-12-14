@@ -176,10 +176,6 @@ def size_bucket(size: int) -> str:
     return _bucket(size, SIZE_BUCKETS, False)
 
 
-def seed_bucket(n: int) -> str:
-    return _bucket(n, SEED_BUCKETS, True)
-
-
 def tracker_host(url):
     """"udp://tracker.opentrackr.org:1337/announce" -> "tracker.opentrackr.org" """
     try:

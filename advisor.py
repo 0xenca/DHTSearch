@@ -203,6 +203,7 @@ WORKER_MB_TYPICAL = 100        # MB a worker needs under high load once its cach
 MAIN_MB_TYPICAL = 160          # MB of the main process (Store, web, index delta) with millions of torrents
 LEAK_MB_H = 0.03               # sustained growth above this share of the budget per hour (8 h) = a leak, not load
 HIGH_SHARE_RAM = 0.10          # guard at high/critical more than this share of 24 h, without a leak = not enough RAM
+TREND_UPTIME_H = 2             # a worker's hourly growth only counts once it has run this long (start-up fills caches)
 
 
 def _max_budget(container_mb):
@@ -226,12 +227,21 @@ def memory_verdict(snap, m=None):
     lim = snap.get("mem_limit_mb")
     ram_for = int(need / 0.6) + 1                               # the budget is at most 60 % of the machine
     slope_h = (m.get("mem_slope_8h") or 0) / 24.0
+    kbp = lv.get("kb_per_probe")
+    per_probe = f" About {kbp:g} KB stay behind per finished probe." if kbp is not None else ""
+    grown = [w for w in wl if w.get("mb_h") is not None and (w.get("uptime") or 0) >= TREND_UPTIME_H * 3600]
+    grow_h = sum(float(w["mb_h"]) for w in grown)
     if recycles:
         worst = max(wl, key=lambda w: int(w.get("recycles") or 0))
         return {"kind": "leak", "need_mb": need, "title": "Memory leak in the crawler (bug)",
                 "text": f"{recycles} worker recycle(s) in {up_h:.1f} h (most: worker {worst.get('i')}, {worst.get('recycles')}): "
                         f"a worker grew past its cap of {worst.get('cap_mb') or '?'} MB and was restarted to protect the "
-                        "service. Memory should stay flat: send `journalctl -u torrent-search | grep \"memory:\"` to fix it."}
+                        f"service.{per_probe} Memory should stay flat: the per-worker diagnostics (Analytics → Crawler "
+                        "processes) or `journalctl -u torrent-search | grep \"memory:\"` show what grows."}
+    if budget and grown and grow_h > budget * LEAK_MB_H:
+        return {"kind": "leak", "need_mb": need, "title": "Workers keep growing (probable bug)",
+                "text": f"+{grow_h:.0f} MB/h over the last hour in {len(grown)} worker(s) running ≥ {TREND_UPTIME_H} h.{per_probe} "
+                        "Nothing should grow with time: the per-worker diagnostics (Analytics → Crawler processes) show what grows."}
     if budget and slope_h > budget * LEAK_MB_H and abs(m.get("rprobes") or 0) > 0:
         return {"kind": "leak", "need_mb": need, "title": "Memory keeps growing (probable bug)",
                 "text": f"+{slope_h:.0f} MB/h for 8 h at a steady load. Nothing should grow with time: send the "

@@ -283,6 +283,7 @@ class PeerStore:
             return None if off < 0 else self._row(ip, _E.unpack_from(blob, off + 16))
 
     def ips_of(self, ih):
+        """IPs known for a torrent (used by tests)."""
         with self.lock:
             blob = self.by_ih.get(ih)
             return [ip for ip, _ in _entries(bytes(blob))] if blob else []

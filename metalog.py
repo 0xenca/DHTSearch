@@ -122,13 +122,3 @@ class MetaLog:
             yield pos, rec
             pos += 4 + n
         drop_cache(self.fd)                      # a bulk pass: do not keep the whole file as page cache
-
-    def check_tail(self, start):
-        """Validates the records from `start` to the end; truncates a damaged/incomplete tail. Returns bytes cut."""
-        for _ in self.iterate(start):
-            pass
-        cut = 0
-        if self.bad_tail is not None:
-            cut = self.size - self.bad_tail
-            self.truncate(self.bad_tail)
-        return cut

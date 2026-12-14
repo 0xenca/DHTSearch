@@ -41,7 +41,7 @@ from memstat import drop_cache
 from metalog import MetaLog
 from packing import hh_append, unpack_hh
 from peers import PeerStore
-from records import (BACKOFF_MAX, BACKOFF_STATES, DEAD_MIN_MEASURES, DEAD_MIN_SPAN, HH_MAX, MISS_MAX, REFRESH_INTERVAL, SRC_CODE,
+from records import (BACKOFF_MAX, BACKOFF_STATES, DEAD_MIN_MEASURES, DEAD_MIN_SPAN, HH_MAX, REFRESH_INTERVAL, SRC_CODE,
                      STATES, confirmed_update, confirmed_view, dead_streak_entry, next_miss,
                      UNKNOWN_BASE, UNKNOWN_MAX)
 from segindex import SegIndex
@@ -1405,6 +1405,7 @@ class Store:
         return self.index.indexed_upto() >= self.n_ready
 
     def wait_index(self, timeout=None):
+        """Blocks until everything ready is indexed (used by tests)."""
         end = None if timeout is None else time.time() + timeout
         while self.index.indexed_upto() < self.n_ready:
             if end is not None and time.time() > end:
@@ -2133,11 +2134,6 @@ class Store:
         log.info("checkpoint: %d torrents, %.1f MB on disk in %.1fs%s", n, _disk_size(os.path.join(self.dir, "state.bin")) / 1e6,
                  time.time() - t0, " (columns mapped)" if self.cols.mapped else "")
         return size
-
-    def compact_journal(self):
-        """3.x API: there is no journal to compact any more; a checkpoint is the closest thing."""
-        self.checkpoint()
-        return self.cols.n
 
     def flush(self, force=False):
         now = time.time()

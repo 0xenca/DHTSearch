@@ -56,6 +56,10 @@ RECYCLE_STOP_WAIT = 30          # s a recycled worker gets to save and exit befo
 WORKER_CAP_MIN = 96             # MB: never a cap below this (interpreter + engine at rest)
 BUDGET_SHARE = 0.85             # share of the memory budget the processes may use together (the rest: headroom)
 DIAG_S = 600                    # memory diagnostics of each worker in the journal
+TRIM_S = 60                     # every worker: gc + malloc_trim this often (4.10.1), measuring what it gave back
+TREND_S = 60                    # coordinator: one (memory, finished probes) sample per worker this often…
+TREND_N = 61                    # …kept for an hour: growth per hour (`mb_h`) and KB kept per finished probe
+TREND_MIN_S = 600               # no growth figure before 10 min of samples (start-up fills caches)
 SPLIT_KEYS = ("connection_speed", "connections_limit", "sample_qps", "max_probes")   # totals divided among the workers
 ENGINES = {"libtorrent": "shards:WorkerCrawler", "own": "pyengine.engine:OwnEngine"}
 ENGINE_KEY = {"libtorrent": "lt", "own": "own"}           # short names in the per-engine counters (eng_<key>_<counter>)
@@ -249,6 +253,10 @@ class Link:
         self.assigned = set()
         self.t_flush = self.t_live = 0.0
         self.t_diag = time.time()
+        self.t_trim = time.time()
+        self.trim_freed_kb = 0                   # what the periodic trims gave back in total (malloc's free memory)
+        self.trim_last_kb = 0
+        self.gc_objects = 0
         self.stopping = False
         self._ended = []
 
@@ -298,6 +306,18 @@ class Link:
             self.stopping = True
             eng.stop()
 
+    def periodic_trim(self):
+        """gc + malloc_trim every TRIM_S: free heap goes back to the system at once instead of only under pressure. What it
+        frees tells malloc's share apart from memory really kept (diag `trim_freed_mb`, `trim_last_kb`)."""
+        before = _own_anon_kb()
+        gc.collect()
+        trim()
+        after = _own_anon_kb()
+        self.gc_objects = len(gc.get_objects())
+        if before is not None and after is not None:
+            self.trim_last_kb = max(0, before - after)
+            self.trim_freed_kb += self.trim_last_kb
+
     def flush(self, now, final=False):
         st, eng = self.store, self.eng
         ended = self._ended
@@ -319,6 +339,9 @@ class Link:
             self.t_live = now
             lv = eng.snapshot()
             lv["probes_by_kind"] = dict(Counter(getattr(j, "kind", "fetch") for j in eng.jobs.values()))
+            if now - self.t_trim >= TRIM_S:
+                self.t_trim = now
+                self.periodic_trim()
             lv["mem_mb"] = _own_mem_mb()
             lv["diag"] = mem_diag(eng, st, self)
             if now - self.t_diag >= DIAG_S:
@@ -352,6 +375,8 @@ def mem_diag(eng, store, link=None):
          "heavy": sum(1 for m in ("numpy", "flask", "store") if m in sys.modules)}    # must be 0: see _start_process
     if link is not None:
         d["assigned"], d["queue"] = _n(link.assigned), _n(link.queue)
+        d["gc_objects"], d["trim_last_kb"] = link.gc_objects, link.trim_last_kb
+        d["trim_freed_mb"] = round(link.trim_freed_kb / 1024, 1)
     extra = getattr(eng, "mem_diag", None)
     if callable(extra):
         try:
@@ -359,6 +384,14 @@ def mem_diag(eng, store, link=None):
         except Exception:
             pass
     return d
+
+
+def _public_diag(d):
+    """What of a worker's diagnostics goes to /api/stats: mem_diag (and every engine's mem_diag) holds counts only (sizes of
+    structures, never addresses or hashes); anything that is not a plain number is dropped all the same."""
+    if not isinstance(d, dict):
+        return None
+    return {k: v for k, v in d.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
 
 
 def _start_process(p):
@@ -377,15 +410,20 @@ def _start_process(p):
         main.__file__ = path
 
 
-def _own_mem_mb():
+def _own_anon_kb():
     try:
         with open("/proc/self/status") as f:
             for line in f:
                 if line.startswith("RssAnon:"):
-                    return int(line.split()[1]) // 1024
+                    return int(line.split()[1])
     except OSError:
         pass
     return None
+
+
+def _own_mem_mb():
+    kb = _own_anon_kb()
+    return None if kb is None else kb // 1024
 
 
 def _load(spec):
@@ -481,6 +519,9 @@ class Worker:
         self.recycles = 0
         self.recycling = 0.0                     # when it was asked to stop for memory (0 = not being recycled)
         self.over = 0                            # consecutive readings above the cap
+        self.finished = 0                        # probes that ended in this process (since it started)
+        self.trend = deque(maxlen=TREND_N)       # (t, mem_mb, finished) every TREND_S: growth per hour / per probe
+        self.mb_h = None
 
 
 class ShardedCrawler(threading.Thread):
@@ -590,6 +631,7 @@ class ShardedCrawler(threading.Thread):
                         "rx_bps": lv.get("rx_bps", 0), "tx_bps": lv.get("tx_bps", 0), "mem_mb": lv.get("mem_mb"),
                         "incoming": lv.get("incoming_connections", 0), "peers": lv.get("peers_connected", 0),
                         "recycles": w.recycles, "cap_mb": self.live.get("worker_cap_mb", 0),
+                        "mb_h": w.mb_h, "finished": w.finished, "diag": _public_diag(lv.get("diag")),
                         "error": w.error or lv.get("error")})
         return out
 
@@ -623,6 +665,9 @@ class ShardedCrawler(threading.Thread):
         child.close()
         w.proc, w.conn, w.alive, w.error = p, parent, True, None
         w.started_at = time.time()
+        w.finished = 0
+        w.trend.clear()                          # a new process: its growth is measured from scratch
+        w.mb_h = None
         if self.mem_level:
             self._send(w, ("mem", self.mem_level))
         log.info("worker %d started (pid %d, %s engine, DHT port %d)", w.i, p.pid, w.engine, cfg["port"])
@@ -722,6 +767,7 @@ class ShardedCrawler(threading.Thread):
                     self._broadcast(("q", len(q) if q is not None else 0))
                     self._aggregate()
                     self._check_memory(now)
+                    self._mem_trend(now)
                 if now - t_pt >= 10:
                     t_pt = now
                     self._record_point(now)
@@ -779,7 +825,8 @@ class ShardedCrawler(threading.Thread):
         if (rx or tx) and hasattr(st, "stats"):
             st.stats.add_traffic(rx, tx)
         for ih in b.get("ended", ()):
-            inflight.pop(ih, None)
+            if inflight.pop(ih, None) is not None:
+                w.finished += 1
         for ih in b.get("aborted", ()):          # cut short (worker stopping or failing): fetches go back to the queue
             if inflight.pop(ih, None) == "fetch":
                 st.requeue_probe(ih)
@@ -870,6 +917,32 @@ class ShardedCrawler(threading.Thread):
             over = [big] if int(big.live.get("mem_mb") or 0) > cap * 0.6 else []
         if over:
             self._recycle(max(over, key=lambda w: int(w.live.get("mem_mb") or 0)), cap, now)
+
+    def _mem_trend(self, now):
+        """Growth of every worker over the last hour (≥ TREND_MIN_S of samples): MB per hour and KB kept per finished probe.
+        Flat memory = 0 for both; a steady positive value is a leak (the recycling net hides it, this shows it)."""
+        grow_kb = probes = 0
+        for w in self.workers:
+            if not w.alive or w.recycling:
+                continue
+            mem = w.live.get("mem_mb")
+            if mem is None:
+                continue
+            if not w.trend or now - w.trend[-1][0] >= TREND_S:
+                w.trend.append((now, int(mem), w.finished))
+            t0, m0, f0 = w.trend[0]
+            t1, m1, f1 = w.trend[-1]
+            if t1 - t0 >= TREND_MIN_S:
+                w.mb_h = round((m1 - m0) * 3600 / (t1 - t0), 1)
+                grow_kb += (m1 - m0) * 1024
+                probes += f1 - f0
+            else:
+                w.mb_h = None
+        lv = self.live
+        rates = [w.mb_h for w in self.workers if w.alive and w.mb_h is not None]
+        lv["workers_mb_h"] = round(sum(rates), 1) if rates else None
+        lv["kb_per_probe"] = round(grow_kb / probes, 2) if probes >= 100 else None
+        lv["trim_freed_mb"] = round(sum(float((w.live.get("diag") or {}).get("trim_freed_mb") or 0) for w in self.workers), 1)
 
     def _recycle(self, w, cap, now):
         self._last_recycle = now

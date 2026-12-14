@@ -87,7 +87,7 @@ def api_stats():
         "live": c.snapshot() if c else {},
         "analytics": STATE["store"].analytics(),
         "memory": dict(process_memory(), guard=STATE["guard"].info() if STATE.get("guard") else None,
-                       workers_mb=_workers_mb()),
+                       workers_mb=_workers_mb(), **_workers_trend()),
     })
 
 
@@ -102,6 +102,13 @@ def _workers_mb():
         return cr.child_mem_mb() if cr is not None and hasattr(cr, "child_mem_mb") else None
     except Exception:
         return None
+
+
+def _workers_trend():
+    """Growth of the worker processes over the last hour (shards._mem_trend): MB/h, KB kept per finished probe, and what the
+    periodic malloc trims gave back. Flat memory = 0 / 0."""
+    lv = getattr(STATE.get("crawler"), "live", None) or {}
+    return {k: lv.get(k) for k in ("workers_mb_h", "kb_per_probe", "trim_freed_mb")}
 
 
 @app.get("/api/history")

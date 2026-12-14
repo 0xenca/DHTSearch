@@ -18,7 +18,7 @@ from datetime import timedelta
 
 from flask import Blueprint, jsonify, request, session
 
-from hiderules import MODES, SCOPES, Matcher, check
+from hiderules import Matcher, check
 from peers import parse_ip_specs
 import settings as SET
 from records import health_state

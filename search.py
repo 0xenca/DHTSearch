@@ -29,8 +29,7 @@ import numpy as np
 
 from colstore import CATEGORY_LIST, EXT_BITS, SRC_LIST, mask_exts
 from records import STATES
-from textutil import (AGE_BUCKETS, SIZE_BUCKETS, ALL_CATEGORIES, ext_of, health_brief, index_tokens, magnet_of, norm, norm_map, resolve_cat,
-                      size_bucket, tokenize)
+from textutil import SIZE_BUCKETS, health_brief, index_tokens, magnet_of, norm, norm_map, resolve_cat, tokenize
 
 _SIZE_EDGES = np.array([lim for _, lim in SIZE_BUCKETS[:-1]], np.float64)
 
@@ -854,7 +853,3 @@ def _checked_mask(store, docs, v, now):
     if v == "old":
         return (ck > 0) & (age >= 7 * 86400)
     return (ck > 0) & (store.due(docs) <= now)                   # overdue
-
-
-def health_state_of(store, d):
-    return STATES[int(store.states(np.array([d], np.int64))[0])]

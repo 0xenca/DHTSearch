@@ -16,7 +16,6 @@ Honest limits:
   - It is a ~20 s snapshot.
 """
 import argparse
-import hashlib
 import ipaddress
 import json
 import os

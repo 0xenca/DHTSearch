@@ -35,6 +35,8 @@ Never write public domains, deployment hosts/IPs, admin passwords or any other c
 - Installer inputs: every value read from the installed unit goes through `trim()`/`unit_line()`/`unit_arg()` (CR and
   blanks removed) and every answer is validated **before** the first change to the system (user name, ports, sizes).
 - Never commit `__pycache__/` or `*.pyc` (ignored in `.gitignore`).
+- No dead code: remove functions/imports nothing calls (4.10.1 clean-up). Helpers only tests use say "used by tests" in their
+  docstring; callbacks reached by name (`krpc` → `getattr(events, "dht_" + name)`, asyncio protocol methods) are not dead.
 - Develop on the branch the session names; no pull requests unless asked.
 
 ## Running
@@ -189,11 +191,19 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   `BUDGET_SHARE` − main) / N ≥ `WORKER_CAP_MIN`; `_check_memory` (every `LIVE_S`) → `_recycle` after `RECYCLE_OVER` readings or the
   biggest at critical, ≤ 1 per `RECYCLE_GAP`; `_lost` restarts a recycled worker at once (not counted in `restarts`), kill after
   `RECYCLE_STOP_WAIT`. Counter `worker_recycles`; rows carry `recycles`, `cap_mb`.
+- Memory trend (4.10.1): `Link.periodic_trim` (every `TRIM_S` 60 s in `flush`: `gc.collect()` + `trim()`, RssAnon before/after →
+  diag `trim_last_kb`, `trim_freed_mb`, `gc_objects`). `crawler.LT_MEM_METRICS` (session counters copied to `lt_gauges` in
+  `_on_session_stats`) go into `Crawler.mem_diag` as `lt_*`. Coordinator `_mem_trend` (every `LIVE_S`, one sample per `TREND_S`,
+  `TREND_N` = 1 h; `Worker.finished` counts ended probes, reset with `trend` on spawn) → `w.mb_h` (after `TREND_MIN_S`), live
+  `workers_mb_h`, `kb_per_probe` (≥ 100 probes), `trim_freed_mb`; `/api/stats` `memory.*` via `app._workers_trend`. Rows carry
+  `mb_h`, `finished`, `diag` = `_public_diag` (numbers only: **mem_diag must hold counts only, never addresses or hashes**: it is
+  public). UI: "MB/h" column, diag in the memory cell's title. `advisor.memory_verdict` also flags workers up ≥ `TREND_UPTIME_H`
+  whose summed `mb_h` > `LEAK_MB_H` × budget, citing `kb_per_probe`.
 - `MemGuard`: anon = max(main + workers, service cgroup anon) under systemd (`INVOCATION_ID`); `effective_mb()` = min(budget,
   `LIMIT_SHARE` 0.85 × MemoryMax); `levels` deque (24 h) → `high_share_24h`. Budget ≤ `settings.max_budget(container)` = 60 %
   (−768 MB with local AI), same as bash `max_budget` (`test_install_sizing` checks parity); `memory_limit_mb(skip_own=True)` =
   container memory without the service's own limit (panel limit, advisor `mem_limit_mb`).
-- `advisor.memory_verdict`: leak (any recycle, or 8 h slope > `LEAK_MB_H` × budget per hour) vs ram (guard high > 10 % of 24 h or
+- `advisor.memory_verdict`: leak (any recycle, workers' hourly growth, or 8 h slope > `LEAK_MB_H` × budget per hour) vs ram (guard high > 10 % of 24 h or
   worker cap < `WORKER_MB_TYPICAL`) vs ok; a leak suppresses the "Larger memory budget" suggestion.
 
 ## Own engine (4.9, `pyengine/`)

@@ -239,6 +239,11 @@ ok = AD.memory_verdict(snap(live={"workers": W(7), "worker_cap_mb": 120}))
 assert ok["kind"] == "ok", ok
 v = AD.memory_verdict(snap(live={"workers": W(7, rec=3), "worker_cap_mb": 120}))
 assert v["kind"] == "leak" and "3 worker recycle" in v["text"] and "worker 1" in v["text"], v
+grow = [dict(w, mb_h=12.0, uptime=3 * 3600) for w in W(7)]                 # 84 MB/h > 3 % of the budget per hour
+v = AD.memory_verdict(snap(live={"workers": grow, "worker_cap_mb": 120, "kb_per_probe": 2.5}))
+assert v["kind"] == "leak" and "+84 MB/h" in v["text"] and "2.5 KB" in v["text"], v
+young = [dict(w, mb_h=12.0, uptime=1800) for w in W(7)]                    # warming up: not judged yet
+assert AD.memory_verdict(snap(live={"workers": young, "worker_cap_mb": 120}))["kind"] == "ok"
 v = AD.memory_verdict(snap(history=hist(hours=10, mem_day=24 * 60)))          # +60 MB/h for 10 h, steady load
 assert v["kind"] == "leak" and "MB/h" in v["text"], v
 assert AD.memory_verdict(snap(history=hist(hours=10, mem_day=24 * 5)))["kind"] == "ok", "+5 MB/h: noise, not a leak"
