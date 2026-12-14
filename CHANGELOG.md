@@ -5,8 +5,10 @@ Version history of DHT Search (not served by the web: the site and `/api/version
 ## 4.10.2 — 2026-12-14
 
 Code-scanning and CI fixes. The own engine's DHT write tokens are now an HMAC-SHA256 of the asking IP with a rotating 16-byte
-secret (was a plain SHA-1; tokens are opaque, other nodes are not affected; checked in constant time). The settings test no
-longer depends on running outside systemd (CI runners are systemd services). No data conversion.
+secret (was a plain SHA-1; tokens are opaque, other nodes are not affected; checked in constant time). Settings validation
+returns its messages as values (`settings.check`, `Manager.problem`, `password_problem`): the admin API answers with them
+without passing exception text to the client. The settings test no longer depends on running outside systemd (CI runners are
+systemd services). No data conversion.
 
 ## 4.10.1 — 2026-12-14
 

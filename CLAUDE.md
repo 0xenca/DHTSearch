@@ -70,7 +70,7 @@ CI (`.github/workflows/tests.yml`) runs every `tests/test_*.py` except `test_mig
 | `segindex.py` | Log-structured inverted index on disk (`data/index/`) |
 | `stats.py` | Persistent counters, history tiers (`raw` 10 s · 24 h, `m5` 5 min · 30 d), HyperLogLog, uptime runs / 30-day availability |
 | `admin.py`, `hiderules.py`, `aimod.py`, `peers.py` | Admin panel API (incl. `/config`, `/config/reset`, `/password`, `/restart`), hide rules, AI moderation (local llama.cpp model), peers per torrent |
-| `settings.py` | Panel settings: `SPEC` (type, range, group, apply, env, CLI dest), `validate`/`check_consistency`, `settings.json`, password hash, auto-tune log, `Manager` (effective values, live apply, update/reset, describe) |
+| `settings.py` | Panel settings: `SPEC` (type, range, group, apply, env, CLI dest), `check`/`consistency_problem`/`password_problem` (problems as values; the admin API returns these, never `str(exception)`) wrapped by `validate`/`check_consistency`/`set_password` (raise), `settings.json`, password hash, auto-tune log, `Manager` (effective values, live apply, update/reset, describe) |
 | `advisor.py` | Suggestions, forecast, scaling table and auto-tune from a snapshot dict (pure functions + `Advisor.tick` called by the memory guard thread) |
 | `memguard.py`, `memstat.py` | Memory budget enforcement and accounting |
 | `metalog.py`, `jsonio.py`, `textutil.py`, `trackers.py` | Immutable metadata log, JSON helpers, text/categories, default trackers |

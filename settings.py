@@ -92,30 +92,31 @@ class SettingError(ValueError):
     pass
 
 
-def validate(key, value, limits=None):
-    """The value converted to its type, or SettingError. limits = {key: max} narrows a maximum (e.g. memory)."""
+def check(key, value, limits=None):
+    """(value converted to its type, None) or (None, message). limits = {key: max} narrows a maximum (e.g. memory).
+    Returns the problem as a value (no exception): the admin API shows these messages as they are."""
     s = SPEC.get(key)
     if s is None:
-        raise SettingError(f"unknown setting: {key}")
+        return None, f"unknown setting: {key}"
     t = s["type"]
     if t is bool:
         if isinstance(value, bool):
-            return value
+            return value, None
         if str(value).strip().lower() in ("1", "true", "yes", "y", "on"):
-            return True
+            return True, None
         if str(value).strip().lower() in ("0", "false", "no", "n", "off"):
-            return False
-        raise SettingError(f"{key}: expected true/false")
+            return False, None
+        return None, f"{key}: expected true/false"
     if t is str:
         v = str(value).strip()
         if key in CHOICES and v not in CHOICES[key]:
-            raise SettingError(f"{key}: one of {', '.join(CHOICES[key])}")
+            return None, f"{key}: one of {', '.join(CHOICES[key])}"
         if key == "host":
             try:
                 ipaddress.ip_address(v)
             except ValueError:
-                raise SettingError(f"{key}: an IP address (0.0.0.0, ::, 127.0.0.1…)") from None
-        return v
+                return None, f"{key}: an IP address (0.0.0.0, ::, 127.0.0.1…)"
+        return v, None
     try:
         if isinstance(value, bool):
             raise ValueError
@@ -123,30 +124,45 @@ def validate(key, value, limits=None):
         if t is int and isinstance(value, float) and value != int(value):
             raise ValueError
     except (TypeError, ValueError):
-        raise SettingError(f"{key}: expected a {'whole ' if t is int else ''}number") from None
+        return None, f"{key}: expected a {'whole ' if t is int else ''}number"
     if v != v:                                                      # NaN
-        raise SettingError(f"{key}: expected a number")
+        return None, f"{key}: expected a number"
     hi = s["max"]
     if limits and key in limits and limits[key] is not None:
         hi = min(hi, limits[key])
     if v < s["min"] or v > hi:
-        raise SettingError(f"{key}: between {s['min']} and {hi}")
+        return None, f"{key}: between {s['min']} and {hi}"
     if key == "mem_budget" and 0 < v < 128:
-        raise SettingError("mem_budget: 0 (automatic) or at least 128 MB")
-    return round(v, 3) if t is float else v
+        return None, "mem_budget: 0 (automatic) or at least 128 MB"
+    return (round(v, 3) if t is float else v), None
 
 
-def check_consistency(values):
-    """Cross-checks of a full set of values (ports must differ)."""
+def validate(key, value, limits=None):
+    """The value converted to its type, or SettingError (see check)."""
+    v, err = check(key, value, limits)
+    if err:
+        raise SettingError(err)
+    return v
+
+
+def consistency_problem(values):
+    """Cross-checks of a full set of values (ports must differ): the problem as a message, or None."""
     ports = [(k, values.get(k)) for k in ("web_port", "dht_port", "ai_port") if values.get(k) is not None]
     seen = {}
     for k, p in ports:
         if p in seen:
-            raise SettingError(f"{k} and {seen[p]} must be different ports")
+            return f"{k} and {seen[p]} must be different ports"
         seen[p] = k
     sh, sm = values.get("refresh_share"), values.get("refresh_share_max")
     if sh is not None and sm is not None and sm < sh:
-        raise SettingError("refresh_share_max must be at least refresh_share")
+        return "refresh_share_max must be at least refresh_share"
+    return None
+
+
+def check_consistency(values):
+    err = consistency_problem(values)
+    if err:
+        raise SettingError(err)
 
 
 def load(data_dir):
@@ -223,9 +239,15 @@ def read_password_hash(data_dir):
         return None
 
 
+def password_problem(pw):
+    """What is wrong with a new panel password (a message), or None."""
+    return f"the password needs at least {PWD_MIN} characters" if len(pw) < PWD_MIN else None
+
+
 def set_password(data_dir, pw):
-    if len(pw) < PWD_MIN:
-        raise SettingError(f"the password needs at least {PWD_MIN} characters")
+    err = password_problem(pw)
+    if err:
+        raise SettingError(err)
     path = _pwd_path(data_dir)
     tmp = path + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -356,6 +378,19 @@ class Manager:
             if cr is not None and hasattr(cr, "apply_setting"):
                 cr.apply_setting(key, value)
         return True
+
+    def problem(self, changes):
+        """The first thing update() would refuse in `changes` (a message), or None: same checks, no exception."""
+        lim = self.limits()
+        clean = {}
+        for k, v in (changes or {}).items():
+            val, err = check(k, v, lim)
+            if err:
+                return err
+            clean[k] = val
+        merged = self.all_effective()
+        merged.update(clean)
+        return consistency_problem(merged)
 
     def update(self, changes, who="panel"):
         """Validates EVERYTHING first (nothing is saved if one value is wrong), saves, applies the live ones.

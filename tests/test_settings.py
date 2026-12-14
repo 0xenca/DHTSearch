@@ -184,6 +184,12 @@ assert c.post("/api/admin/config", data="changes=1").status_code == 415
 assert c.post("/api/admin/config", json={"changes": {}}).status_code == 400
 r = c.post("/api/admin/config", json={"changes": {"max_probes": 210, "web_port": "not a port"}})
 assert r.status_code == 400 and "web_port" in r.json["error"] and SET.load(d4) == {} and "max_probes" not in cr4.got
+r = c.post("/api/admin/config", json={"changes": {"dht_port": 8080}})                   # same as the web port
+assert r.status_code == 400 and "different ports" in r.json["error"] and SET.load(d4) == {}, r.json
+# validation problems are values (check / problem / password_problem), the exceptions are built from them
+assert SET.check("max_probes", "x") == (None, "max_probes: expected a whole number") and SET.check("max_probes", "50") == (50, None)
+assert mgr4.problem({"web_port": 0}).startswith("web_port: between") and mgr4.problem({"max_probes": 120}) is None
+assert SET.password_problem("short") and SET.password_problem("a long enough password") is None
 r = c.post("/api/admin/config", json={"changes": {"max_probes": 210, "dht_port": 6882, "batch_scrape_pps": 0}}).json
 assert r["ok"] and sorted(r["applied"]) == ["batch_scrape_pps", "max_probes"] and r["restart"] == ["dht_port"] and pps4 == [0.0]
 assert r["pending_restart"] == ["dht_port"] and cr4.got["max_probes"] == 210
@@ -195,7 +201,8 @@ assert c.post("/api/admin/restart", json={}).status_code == 409, "outside system
 c2 = A.app.test_client()
 assert c2.post("/api/admin/login", json={"password": "the-unit-password"}).status_code == 200
 assert c.post("/api/admin/password", json={"current": "wrong", "new": "a brand new password"}).status_code == 403
-assert c.post("/api/admin/password", json={"current": "the-unit-password", "new": "short"}).status_code == 400
+r = c.post("/api/admin/password", json={"current": "the-unit-password", "new": "short"})
+assert r.status_code == 400 and "at least" in r.json["error"], r.json
 assert c.post("/api/admin/password", json={"current": "the-unit-password", "new": "a brand new password"}).json == {"ok": True}
 assert c.get("/api/admin/config").status_code == 200, "the session that changed it stays signed in"
 assert c2.get("/api/admin/config").status_code == 401, "every other session ends"

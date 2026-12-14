@@ -213,10 +213,13 @@ def config_set():
     changes = (request.get_json(silent=True) or {}).get("changes")
     if not isinstance(changes, dict) or not changes:
         return jsonify({"error": "changes: {setting: value} expected"}), 400
+    err = mgr.problem(changes)                   # the validation message as a value (never an exception's text)
+    if err:
+        return jsonify({"error": err}), 400
     try:
         res = mgr.update(changes, who="admin panel")
-    except SET.SettingError as e:
-        return jsonify({"error": str(e)}), 400
+    except SET.SettingError:
+        return jsonify({"error": "invalid settings"}), 400
     return jsonify({"ok": True, **res, **_config_payload(mgr)})
 
 
@@ -237,10 +240,13 @@ def password_change():
     if not _password_ok(cur):
         time.sleep(0.4)
         return jsonify({"error": "The current password is wrong"}), 403
+    err = SET.password_problem(new)
+    if err:
+        return jsonify({"error": err}), 400
     try:
         ph = SET.set_password(_CFG["dir"], new)
-    except SET.SettingError as e:
-        return jsonify({"error": str(e)}), 400
+    except SET.SettingError:
+        return jsonify({"error": "invalid password"}), 400
     _set_password_state(ph)
     session["tag"] = _CFG["pwd_tag"]
     log.warning("admin password changed from the panel (other sessions signed out)")
