@@ -1,6 +1,6 @@
 """
-Multi-core crawler: N worker processes, each with its own crawler engine (a libtorrent session = one network thread,
-its own DHT node on DHT_PORT + i) and the main process as the only writer of the Store.
+The crawler: N worker processes (N ≥ 1), each running the engine (pyengine.engine.OwnEngine: one asyncio loop with its own
+DHT node on DHT_PORT + i) and the main process as the only writer of the Store.
 
     main process: Store · web · scraper · memguard · advisor · Coordinator thread
          │  multiprocessing Pipe (spawn), batches every FLUSH_S
@@ -14,9 +14,12 @@ level ("mem"), length of the BEP 51 queue ("q", backpressure), "stop".
 The engine runs unchanged inside the worker: it gets a store FACADE (RemoteStore) with the few Store methods it
 uses, which turns every write into an event. An engine is any class built as Engine(store, cfg) with run(), stop(),
 _start_job(ih, kind), jobs {ih: job with .kind}, live, tracker_stats, brake, apply_setting(), set_memory_pressure(),
-and that calls self._tick(now) once per loop iteration (crawler.Crawler does).
+and that calls self._tick(now) once per loop iteration (OwnEngine does; tests/fake_engine.py is a minimal one).
+
+Also here: what the coordinator needs from the probes' rules (history_point, known_peers, is_global).
 """
 import gc
+import ipaddress
 import logging
 import math
 import multiprocessing as mp
@@ -34,7 +37,7 @@ log = logging.getLogger("shards")
 
 WORKERS_MAX = 16
 WORKERS_AUTO_MAX = 8
-MB_PER_WORKER = 150             # memory one worker process needs (interpreter + libtorrent session + its probes)
+MB_PER_WORKER = 150             # memory one worker process needs (interpreter + engine + its probes)
 FLUSH_S = 0.2                   # worker → main batches
 LIVE_S = 2.0                    # telemetry period
 FILL_S = 0.1                    # how often the coordinator hands out probes
@@ -42,9 +45,7 @@ LRU_MAX = 200_000               # hashes ALL workers remember having sent (split
 LRU_MIN = 20_000
 # Totals shared by the workers (each gets 1/N, at least the minimum): what a single process would keep, not N times it.
 SHARED_CAPS = {"nodes_max": (30_000, 2_000),             # DHT nodes known for BEP 51 sampling
-               "dht_max_torrents": (1000, 200),          # torrents our DHT node stores peers for (others' announces)
-               "dht_max_peers": (100, 100),              # peers per stored torrent (not split: per torrent)
-               "alert_queue_size": (2000, 1000)}         # libtorrent alert queue
+               "dht_max_torrents": (1000, 200)}          # torrents our DHT node stores peers for (others' announces)
 RESTART_MIN, RESTART_MAX = 5, 300
 STOP_WAIT = 60
 # Memory safety net: a worker above its share of the budget is stopped in order (it saves its DHT state, its probes go back
@@ -61,11 +62,9 @@ TREND_S = 60                    # coordinator: one (memory, finished probes) sam
 TREND_N = 61                    # …kept for an hour: growth per hour (`mb_h`) and KB kept per finished probe
 TREND_MIN_S = 600               # no growth figure before 10 min of samples (start-up fills caches)
 SPLIT_KEYS = ("connection_speed", "connections_limit", "sample_qps", "max_probes")   # totals divided among the workers
-ENGINES = {"libtorrent": "shards:WorkerCrawler", "own": "pyengine.engine:OwnEngine"}
-ENGINE_KEY = {"libtorrent": "lt", "own": "own"}           # short names in the per-engine counters (eng_<key>_<counter>)
-# counters every engine produces that are also kept per engine (Analytics → Engines)
-ENGINE_COUNTERS = ("metadata_ok", "fail_nopeers", "fail_noconnect", "fail_nometa", "probe_nopeers",
-                   "meta_t_lt10", "meta_t_lt20", "meta_t_lt30", "meta_t_lt45", "meta_t_lt60", "meta_t_lt90", "meta_t_ge90")
+ENGINE = "pyengine.engine:OwnEngine"   # cfg "engine_class" ("module:Class") replaces it in tests (tests/fake_engine.py)
+KNOWN_CONNECT_AGE = 86400       # a re-scan connects straight to announcers/seeders seen in the last 24 h…
+KNOWN_CONNECT_MAX = 8           # …at most this many
 
 
 # ------------------------------------------------------------------ sizing helpers (also used by advisor/app)
@@ -77,19 +76,9 @@ def auto_workers(cores, budget_mb=0):
     return n
 
 
-def resolve_workers(setting, cores, budget_mb=0, engine="libtorrent"):
+def resolve_workers(setting, cores, budget_mb=0):
     s = int(setting or 0)
-    n = auto_workers(cores, budget_mb) if s <= 0 else min(s, WORKERS_MAX)
-    return max(n, 2) if engine == "mixed" else n       # mixed compares engines: one worker of each at least
-
-
-def engine_of(setting, i):
-    """The engine of worker i: mixed alternates (worker 0 libtorrent, 1 own, 2 libtorrent…)."""
-    if setting == "mixed":
-        return "own" if i % 2 else "libtorrent"
-    if setting in ENGINES or (isinstance(setting, str) and ":" in setting):     # "module:Class" (tests)
-        return setting
-    return "libtorrent"
+    return auto_workers(cores, budget_mb) if s <= 0 else min(s, WORKERS_MAX)
 
 
 def split(total, n, i):
@@ -113,9 +102,8 @@ def worker_cfg(cfg, i, n):
             v = cfg[k]
             c[k] = max(split(v, n, i), 1) if isinstance(v, int) else round(float(v) / n, 3)
     for k, (total, low) in SHARED_CAPS.items():
-        c[k] = max(int(cfg.get(k) or total) // (n if k != "dht_max_peers" else 1), low)
+        c[k] = max(int(cfg.get(k) or total) // max(n, 1), low)
     c["lru_max"] = max(LRU_MAX // max(n, 1), LRU_MIN)
-    c["alert_wait_ms"] = 100
     return c
 
 
@@ -442,7 +430,7 @@ def worker_main(index, conn, cfg):
         pass
     store = RemoteStore(cfg["data_dir"], cfg.get("seed_nodes", ()), cfg.get("peers_enabled", True), cfg.get("keep_dht", False),
                         cfg.get("lru_max", LRU_MAX))
-    cls = _load(ENGINES.get(cfg.get("engine", "libtorrent"), cfg.get("engine", "")))
+    cls = _load(cfg.get("engine_class") or ENGINE)
     eng = cls(store, cfg)
     link = Link(conn, index, store, eng)
     eng._tick = link.tick
@@ -455,41 +443,6 @@ def worker_main(index, conn, cfg):
             conn.send(("bye", {"error": getattr(eng, "error", None)}))
         except Exception:
             pass
-
-
-def _worker_crawler():
-    from crawler import Crawler
-
-    class WorkerCrawler(Crawler):
-        """The libtorrent crawler inside a worker: probes come from the coordinator, BEP 51 nodes are sharded."""
-        worker_index, worker_count = 0, 1
-
-        def _fill_probes(self):
-            pass                                 # Link.tick starts the assigned probes
-
-        def _add_node(self, ep):
-            from crawler import _ep_tuple
-            t = _ep_tuple(ep)
-            if t and self.worker_count > 1 and node_shard(f"{t[0]}:{t[1]}", self.worker_count) != self.worker_index:
-                return                           # another worker samples this node
-            super()._add_node(ep)
-
-        def _record_point(self, now):            # telemetry only: the main process records the history point
-            cpu = self.cpu.sample()
-            loop_avg, loop_max = self.brake.window()
-            self._update_timeout()
-            lv = self.live
-            if cpu is not None:
-                lv["cpu"], lv["cpu_pct"] = cpu
-            lv["cpu_cores"], lv["loop_ms"], lv["loop_ms_max"] = self.cpu.cores, loop_avg, loop_max
-            lv["cpu_brake"] = self.brake.factor
-    return WorkerCrawler
-
-
-def __getattr__(name):                           # shards.WorkerCrawler, imported lazily (libtorrent only in workers)
-    if name == "WorkerCrawler":
-        return _worker_crawler()
-    raise AttributeError(name)
 
 
 # ------------------------------------------------------------------ main process side
@@ -515,7 +468,6 @@ class Worker:
         self.started_at = 0.0
         self.error = None
         self.alive = False
-        self.engine = "libtorrent"
         self.recycles = 0
         self.recycling = 0.0                     # when it was asked to stop for memory (0 = not being recycled)
         self.over = 0                            # consecutive readings above the cap
@@ -525,15 +477,14 @@ class Worker:
 
 
 class ShardedCrawler(threading.Thread):
-    """Same interface as crawler.Crawler for the rest of the app, backed by N worker processes."""
+    """The crawler for the rest of the app (app, admin, advisor, memguard), backed by N worker processes."""
 
     def __init__(self, store, cfg, n):
         super().__init__(daemon=True, name="coordinator")
-        from crawler import DEFAULT_TRACKERS
+        from trackers import DEFAULT_TRACKERS
         from sysload import CpuMeter, LoopBrake
         c = {"max_probes": 60, "refresh_share": 0.15, "refresh_share_max": 0.40, "refresh": True, "bep51_buffer": 2000,
-             "connection_speed": 30, "connections_limit": 3000, "sample_qps": 10, "probe_timeout": 90, "port": 6881,
-             "engine": "libtorrent"}
+             "connection_speed": 30, "connections_limit": 3000, "sample_qps": 10, "probe_timeout": 90, "port": 6881}
         c.update(cfg or {})
         c["trackers"] = list(c.get("trackers") or DEFAULT_TRACKERS)
         c["data_dir"] = store.dir
@@ -623,7 +574,7 @@ class ShardedCrawler(threading.Thread):
         out = []
         for w in self.workers:
             lv = w.live
-            out.append({"i": w.i, "port": int(self.cfg["port"]) + w.i, "engine": w.engine,
+            out.append({"i": w.i, "port": int(self.cfg["port"]) + w.i,
                         "alive": w.alive, "restarts": w.restarts, "pid": w.proc.pid if w.proc else None,
                         "uptime": int(now - w.started_at) if w.alive else 0,
                         "dht_nodes": lv.get("dht_nodes", lv.get("dht_nodes_metric", 0)), "probes": len(w.inflight),
@@ -655,7 +606,6 @@ class ShardedCrawler(threading.Thread):
         parent, child = self._ctx.Pipe(duplex=True)
         cfg = worker_cfg(self.cfg, w.i, self.n)
         cfg["workers"] = self.n
-        cfg["engine"] = w.engine = engine_of(self.cfg.get("engine", "libtorrent"), w.i)
         nodes = list(getattr(self.store, "nodes", ()))
         cfg["seed_nodes"] = [a for a in nodes if node_shard(a, self.n) == w.i][:20000]
         cfg["peers_enabled"] = bool(getattr(getattr(self.store, "peers", None), "enabled", True))
@@ -670,7 +620,7 @@ class ShardedCrawler(threading.Thread):
         w.mb_h = None
         if self.mem_level:
             self._send(w, ("mem", self.mem_level))
-        log.info("worker %d started (pid %d, %s engine, DHT port %d)", w.i, p.pid, w.engine, cfg["port"])
+        log.info("worker %d started (pid %d, DHT port %d)", w.i, p.pid, cfg["port"])
 
     def _send(self, w, msg):
         if w.conn is None or not w.alive:
@@ -785,7 +735,6 @@ class ShardedCrawler(threading.Thread):
         st = self.store
         inflight = w.inflight
         peers = getattr(st, "peers", None)
-        ek = "eng_" + ENGINE_KEY.get(w.engine, w.engine) + "_"
         for e in b.get("ev", ()):
             t = e[0]
             try:
@@ -796,12 +745,9 @@ class ShardedCrawler(threading.Thread):
                 elif t == "u":
                     st.update_health(e[1], e[2], e[3], e[4], e[5], detail=e[6])
                     d = e[6] or {}
-                    st.counters[ek + "scans"] += 1
-                    if d.get("cs", 0) or d.get("cp", 0) or d.get("ci", 0):
-                        st.counters[ek + "scans_reached"] += 1
-                    if d.get("cs", 0):
-                        st.counters[ek + "scans_seeded"] += 1
-                        st.counters[ek + "seeds_reached"] += int(d["cs"])
+                    if d.get("cs", 0):           # health_checks / health_checks_reached are counted by the Store
+                        st.counters["scans_seeded"] += 1
+                        st.counters["seeds_reached"] += int(d["cs"])
                 elif t == "f":
                     st.mark_failed(e[1])
                 elif t == "d":
@@ -819,8 +765,6 @@ class ShardedCrawler(threading.Thread):
                 log.exception("applying %s from worker %d", t, w.i)
         for k, v in (b.get("cnt") or {}).items():
             st.counters[k] += v
-            if k in ENGINE_COUNTERS:
-                st.counters[ek + k] += v
         rx, tx = b.get("traffic") or (0, 0)
         if (rx or tx) and hasattr(st, "stats"):
             st.stats.add_traffic(rx, tx)
@@ -836,7 +780,7 @@ class ShardedCrawler(threading.Thread):
             w.trk = b["trk"]
 
     def _fill(self):
-        """crawler.Crawler._fill_probes for all the workers: forced first, the adaptive re-scan quota, pending hashes."""
+        """Probes for all the workers: forced first, the adaptive re-scan quota, pending hashes."""
         st = self.store
         alive = [w for w in self.workers if w.alive]
         if not alive:
@@ -857,7 +801,6 @@ class ShardedCrawler(threading.Thread):
 
         def free(w):
             return caps[w.i] - len(w.inflight)
-        from crawler import _is_global
         while True:
             w = max(alive, key=free)
             if free(w) <= 0:
@@ -878,13 +821,12 @@ class ShardedCrawler(threading.Thread):
                     break
                 continue
             if kind == "fetch":
-                peers = [p for p in st.hash_peers(ih) if _is_global(p[0])]
+                peers = [p for p in st.hash_peers(ih) if is_global(p[0])]
             else:
-                peers = _known_peers(st, ih)
+                peers = known_peers(st, ih)
                 n_ref += 1
             busy.add(ih)
             w.inflight[ih] = kind
-            st.counters["eng_" + ENGINE_KEY.get(w.engine, w.engine) + "_probes_" + kind] += 1
             out[w.i].append((ih, kind, peers))
         for w in alive:
             if out[w.i] and not self._send(w, ("jobs", out[w.i])):
@@ -977,19 +919,6 @@ class ShardedCrawler(threading.Thread):
         lv["sampling"] = any(w.live.get("sampling") for w in alive)
         lv["bep51_paused"] = any(w.live.get("bep51_paused") for w in alive)
         lv["workers_alive"], lv["workers_total"] = len(alive), self.n
-        engs = {}
-        for w in alive:                          # running figures per engine (Analytics → Engines)
-            e = engs.setdefault(ENGINE_KEY.get(w.engine, w.engine), {"workers": 0, "cpu": 0.0, "probes": 0, "dht_nodes": 0,
-                                                                      "rx_bps": 0.0, "tx_bps": 0.0, "mem_mb": 0, "incoming": 0})
-            e["workers"] += 1
-            e["cpu"] = round(e["cpu"] + float(w.live.get("cpu") or 0), 1)
-            e["probes"] += len(w.inflight)
-            e["dht_nodes"] += int(w.live.get("dht_nodes", w.live.get("dht_nodes_metric", 0)) or 0)
-            e["rx_bps"] += float(w.live.get("rx_bps") or 0)
-            e["tx_bps"] += float(w.live.get("tx_bps") or 0)
-            e["mem_mb"] += int(w.live.get("mem_mb") or 0)
-            e["incoming"] += int(w.live.get("incoming_connections") or 0)
-        lv["engines"] = engs
         own_mem = _own_mem_mb()
         lv["mem_mb"] = (own_mem or 0) + self.child_mem_mb() if own_mem is not None else None
         errs = [f"worker {w.i}: {w.error or w.live.get('error')}" for w in self.workers if w.error or w.live.get("error")]
@@ -1009,7 +938,6 @@ class ShardedCrawler(threading.Thread):
         self.tracker_stats.update(trk)
 
     def _record_point(self, now):
-        from crawler import history_point
         self._aggregate()
         jobs = self.jobs
         try:
@@ -1019,17 +947,48 @@ class ShardedCrawler(threading.Thread):
             log.exception("history point")
 
 
-def _known_peers(store, ih, now=None):
-    """crawler.Crawler._known_peers for the coordinator: announcers / seeders seen in the last 24 h."""
-    from crawler import KNOWN_CONNECT_AGE, KNOWN_CONNECT_MAX, _is_global
+def is_global(ip):
+    try:
+        return ipaddress.ip_address(ip).is_global
+    except ValueError:
+        return False
+
+
+def known_peers(store, ih, now=None):
+    """Who a re-scan connects to first: announcers / seeders seen in the last 24 h (≤ KNOWN_CONNECT_MAX)."""
     ps = getattr(store, "peers", None)
     if ps is None or not getattr(ps, "enabled", False):
         return []
     cut = (now or time.time()) - KNOWN_CONNECT_AGE
     out = []
     for r in ps.peers_of(ih, 64):
-        if r["last"] >= cut and r["port"] and ("a" in r["src"] or r["role"] == 1) and _is_global(r["ip"]):
+        if r["last"] >= cut and r["port"] and ("a" in r["src"] or r["role"] == 1) and is_global(r["ip"]):
             out.append((r["ip"], r["port"]))
             if len(out) >= KNOWN_CONNECT_MAX:
                 break
     return out
+
+
+def history_point(store, lv, now, probes, rprobes):
+    """The 10 s history point: store analytics + the crawler's live figures (the sum of the workers)."""
+    a = store.analytics()
+    c = a["counters"]
+    return {
+        "t": int(now),
+        "rx_bps": round(lv.get("rx_bps", 0)), "tx_bps": round(lv.get("tx_bps", 0)),
+        "dht_nodes": lv.get("dht_nodes", lv.get("dht_nodes_metric", 0)),
+        "peers": lv.get("peers_connected", 0),
+        "connections": lv.get("peers_connected", 0) + lv.get("peers_half_open", 0),
+        "probes": probes,
+        "torrents": a["torrents"], "files": a["files"],
+        "hashes": a["hashes_discovered"], "pending": a["hashes_pending"],
+        # cumulative counters: allow deriving rates (per min/h) and success rates on the web
+        "ok": c.get("metadata_ok", 0), "fail": c.get("probe_timeouts", 0),
+        "drop": c.get("stale_dropped", 0),
+        "bq": c.get("bep51_queries", 0), "br": c.get("bep51_replies", 0),
+        "verified": a["health_verified"],
+        "chk": c.get("health_checks", 0), "overdue": a["checks"]["coverage"]["overdue"],
+        "cpu": lv.get("cpu", 0), "cpu_cores": lv.get("cpu_cores", 0), "loop_ms": lv.get("loop_ms", 0),
+        "mem_mb": lv["mem_mb"] if lv.get("mem_mb") is not None else (_own_mem_mb() or 0), "rprobes": rprobes,
+        "workers": lv.get("workers_alive", 1), "dispatch_ms": lv.get("dispatch_ms", 0),
+    }

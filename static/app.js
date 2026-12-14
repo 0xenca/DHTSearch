@@ -542,7 +542,7 @@ const DEFS = [
   { sec: "Content", id: "ages", kind: "bars", title: "Age of indexed content", get: a => (a.age_buckets || []).map(x => ({ name: x.name, v: x.count })) },
   { sec: "Content", id: "top", kind: "top", title: "Most seeded torrents (seeders reached by connecting)", get: a => a.top_seeded || [] },
   { sec: "System", id: "workers", kind: "workers", title: "Crawler processes", wide: true, get: (a, st) => (st && st.live) || {} },
-  { sec: "System", id: "engines", kind: "engines", title: "Engines compared (libtorrent / own)", wide: true,
+  { sec: "System", id: "conns", kind: "conns", title: "Peer connections: transport, PEX and swarm reach",
     get: (a, st) => ({ c: (a && a.counters) || {}, lv: (st && st.live) || {} }) },
   { sec: "System", id: "cpu", kind: "line", title: "CPU of the program, all its processes (% of one core)", fmt: v => fmtDec(v) + " %",
     series: [{ key: "cpu", name: "CPU", c: C.s1 }] },
@@ -610,7 +610,7 @@ function makeCard(def) {
     card.axBtn.onclick = () => { prefs.axis[def.id] = axisOf(def) === "fit" ? "zero" : "fit"; savePrefs(); card.paint(true); };
     tools.append(card.axBtn);
   }
-  if (!["top", "life", "coverage", "matrix", "workers", "engines"].includes(def.kind)) {
+  if (!["top", "life", "coverage", "matrix", "workers", "conns"].includes(def.kind)) {
     card.tbBtn = h("button", { type: "button", class: "tbl-btn" });
     card.tbBtn.onclick = () => { prefs.table[def.id] = !prefs.table[def.id]; savePrefs(); card.paint(true); };
     tools.append(card.tbBtn);
@@ -639,7 +639,7 @@ function makeCard(def) {
     else if (def.kind === "coverage") node = coverageBar(def.get(st.analytics), st.analytics, st.live || {});
     else if (def.kind === "matrix") node = scanMatrix(def.get(st.analytics));
     else if (def.kind === "workers") node = workersTable(def.get(st.analytics, st));
-    else if (def.kind === "engines") node = enginesTable(def.get(st.analytics, st));
+    else if (def.kind === "conns") node = connsTable(def.get(st.analytics, st));
     else node = topTable(def.get(st.analytics));
     if (card.tbBtn) card.tbBtn.textContent = asTable ? "Show chart" : "Show table";
     body.replaceChildren(node);                           // a single synchronous change: no gaps between frames
@@ -793,22 +793,20 @@ function barTable(rows, extraHead, fmt) {
 function workersTable(lv) {
   const ws = lv.workers || [];
   if (!ws.length) {
-    return h("div", { class: "muted small" }, "One process: the crawler runs inside the main program" +
-      (lv.dht_nodes != null ? ` (${fmtNum(lv.dht_nodes)} DHT nodes, ${fmtNum(lv.active_probes || 0)} probes, CPU ${fmtDec(lv.cpu || 0)} %).` : ".") +
-      " With more cores, set Worker processes in Admin → Settings (one libtorrent session and DHT port each).");
+    return h("div", { class: "muted small" }, "No crawler process is running yet.");
   }
   const kpi = h("p", { class: "muted small" }, `${lv.workers_alive}/${lv.workers_total} running · CPU ${fmtDec(lv.cpu || 0)} % of one core ` +
     `(${fmtDec(lv.cpu_pct || 0)} % of ${fmtDec(lv.cpu_cores || 0)} cores) · store dispatch ${fmtDec(lv.dispatch_ms || 0)} ms per round` +
     (lv.memory_level ? " · memory guard active" : "") + growth(lv) +
     (lv.trim_freed_mb ? ` · malloc trims gave back ${fmtNum(lv.trim_freed_mb)} MB` : "") +
     " · hover a worker's memory for the sizes of its structures");
-  const head = ["#", "Engine", "DHT port", "State", "DHT nodes", "Probes", "CPU", "Loop", "↓ / ↑", "Incoming", "Memory / cap", "MB/h"];
+  const head = ["#", "DHT port", "State", "DHT nodes", "Probes", "CPU", "Loop", "↓ / ↑", "Incoming", "Memory / cap", "MB/h"];
   // diagnostics of a worker (counts only): what grows when its memory grows
   const diag = w => w.diag ? Object.keys(w.diag).sort().map(k => `${k}=${w.diag[k]}`).join(" ") : "";
   return h("div", null, kpi, h("div", { class: "tscroll" }, h("table", { class: "data wtbl" },
     h("thead", null, h("tr", null, head.map(x => h("th", x === "State" ? { class: "l" } : null, x)))),
     h("tbody", null, ws.map(w => h("tr", { class: w.alive ? "" : "bad" },
-      h("td", null, String(w.i)), h("td", null, ENGINE_LABEL[w.engine] || w.engine || "libtorrent"), h("td", { class: "mono" }, String(w.port)),
+      h("td", null, String(w.i)), h("td", { class: "mono" }, String(w.port)),
       h("td", { class: "l", title: w.error || "" }, w.alive ? (w.restarts ? `up ${fmtDur(w.uptime)} · ${w.restarts} restart(s)` : `up ${fmtDur(w.uptime)}`)
         : "down" + (w.error ? ": " + w.error : "")),
       h("td", null, fmtNum(w.dht_nodes || 0)), h("td", null, fmtNum(w.probes || 0)),
@@ -823,46 +821,28 @@ function workersTable(lv) {
         w.mb_h != null ? (w.mb_h > 0 ? "+" : "") + fmtDec(w.mb_h) : "—")))))));
 }
 
-const ENGINE_LABEL = { libtorrent: "libtorrent", own: "own", lt: "libtorrent" };
-// Analytics → Engines: the same probes measured by each engine (cumulative counters eng_<lt|own>_* + live figures)
-function enginesTable(d) {
-  const c = d.c, lv = d.lv, live = lv.engines || {};
-  const keys = ["lt", "own"].filter(k => live[k] || Object.keys(c).some(x => x.startsWith(`eng_${k}_`)));
-  if (!keys.length) {
-    return h("div", { class: "muted small" }, "Shown when the crawler runs in worker processes. To compare the libtorrent engine with the " +
-      "own one (pure Python), set Admin → Settings → Crawler engine to “mixed” (applied on restart).");
-  }
-  const g = (k, n) => c[`eng_${k}_${n}`] || 0;
+// Analytics → Peer connections: cumulative counters since the first start of 5.0 (uTP / TCP, PEX, seeders reached)
+function connsTable(d) {
+  const c = d.c, lv = d.lv, g = n => c[n] || 0;
   const pct = (a, b) => b ? fmtDec(100 * a / b) + " %" : "—";
-  const fails = k => g(k, "fail_nopeers") + g(k, "fail_noconnect") + g(k, "fail_nometa");
-  const fast = k => ["meta_t_lt10", "meta_t_lt20"].reduce((s, n) => s + g(k, n), 0);
+  const okFail = (ok, fail) => `${fmtNum(g(ok))} ok · ${fmtNum(g(fail))} failed (${pct(g(ok), g(ok) + g(fail))})`;
+  const scans = g("health_checks");
   const rows = [
-    ["Worker processes now", k => fmtNum((live[k] || {}).workers || 0)],
-    ["Metadata probes handed out", k => fmtNum(g(k, "probes_fetch"))],
-    ["Metadata found", k => `${fmtNum(g(k, "metadata_ok"))} (${pct(g(k, "metadata_ok"), g(k, "metadata_ok") + fails(k))})`,
-     "Share of the finished metadata probes that got it"],
-    ["…of those in under 20 s", k => pct(fast(k), g(k, "metadata_ok"))],
-    ["Ended: nobody to ask", k => pct(g(k, "fail_nopeers"), g(k, "metadata_ok") + fails(k))],
-    ["Ended: nobody accepted", k => pct(g(k, "fail_noconnect"), g(k, "metadata_ok") + fails(k))],
-    ["Ended: connected, no metadata", k => pct(g(k, "fail_nometa"), g(k, "metadata_ok") + fails(k))],
-    ["Health measurements", k => fmtNum(g(k, "scans"))],
-    ["…reaching some peer", k => pct(g(k, "scans_reached"), g(k, "scans"))],
-    ["…reaching a seeder", k => pct(g(k, "scans_seeded"), g(k, "scans"))],
-    ["Seeders reached per measurement", k => g(k, "scans") ? fmtDec(g(k, "seeds_reached") / g(k, "scans")) : "—"],
-    ["CPU now (% of one core)", k => live[k] ? fmtDec(live[k].cpu) + " %" : "—"],
-    ["CPU per running probe", k => live[k] && live[k].probes ? fmtDec(live[k].cpu / live[k].probes) + " %" : "—",
-     "CPU of the engine's workers divided by their probes running now"],
-    ["DHT nodes (routing tables)", k => live[k] ? fmtNum(live[k].dht_nodes) : "—"],
-    ["Incoming (port reachable)", k => live[k] ? fmtNum(live[k].incoming) : "—"],
-    ["Traffic ↓ / ↑", k => live[k] ? `${fmtRate(live[k].rx_bps)} / ${fmtRate(live[k].tx_bps)}` : "—"],
-    ["Memory", k => live[k] && live[k].mem_mb ? fmtNum(live[k].mem_mb) + " MB" : "—"],
+    ["uTP connections", okFail("conn_utp_ok", "conn_utp_fail"), "Outgoing uTP (BEP 29, over the DHT UDP port): tried first"],
+    ["TCP connections", okFail("conn_tcp_ok", "conn_tcp_fail"), "Outgoing TCP: when uTP gets no answer, or the peer only speaks TCP"],
+    ["Incoming connections now", fmtNum(lv.incoming_connections || 0), "TCP + uTP + unsolicited DHT queries (the ports are reachable)"],
+    ["Incoming uTP (total)", fmtNum(g("incoming_utp")), "Peers that connected to us over uTP (often behind NAT)"],
+    ["PEX messages", fmtNum(g("pex_msgs")), "Peer exchange (BEP 11): connected peers telling us about other peers"],
+    ["Peers learnt by PEX", `${fmtNum(g("pex_peers"))} · ${fmtNum(g("pex_connects"))} connected`],
+    ["Health measurements", fmtNum(scans)],
+    ["…reaching some peer", pct(g("health_checks_reached"), scans)],
+    ["…reaching a seeder", pct(g("scans_seeded"), scans)],
+    ["Seeders reached per measurement", scans ? fmtDec(g("seeds_reached") / scans) : "—"],
+    ["Metadata probes ended: nobody accepted", pct(g("fail_noconnect"), g("metadata_ok") + g("fail_nopeers") + g("fail_noconnect") + g("fail_nometa")),
+     "Share of the finished metadata probes where every connection attempt failed"],
   ];
-  return h("div", null,
-    h("p", { class: "muted small" }, "Counted since the first start with worker processes; each engine gets its share of the same queues. " +
-      "The own engine counts distinct peers reached during a probe, libtorrent the most connected at once."),
-    h("div", { class: "tscroll" }, h("table", { class: "data wtbl" },
-      h("thead", null, h("tr", null, h("th", null, ""), keys.map(k => h("th", null, ENGINE_LABEL[k])))),
-      h("tbody", null, rows.map(([label, f, tip]) => h("tr", null, h("td", { class: "l", title: tip || "" }, label), keys.map(k => h("td", null, f(k)))))))));
+  return h("table", { class: "data wtbl" },
+    h("tbody", null, rows.map(([label, v, tip]) => h("tr", null, h("td", { class: "l", title: tip || "" }, label), h("td", null, v)))));
 }
 
 function topTable(rows) {

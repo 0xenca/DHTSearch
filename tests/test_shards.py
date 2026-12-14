@@ -27,9 +27,7 @@ def main():
     assert S.auto_workers(1) == 1 and S.auto_workers(2) == 1 and S.auto_workers(4) == 3 and S.auto_workers(16) == 8
     assert S.auto_workers(8, 400) == 2, "~150 MB per worker from the memory budget"
     assert S.resolve_workers(0, 4, 1024) == 3 and S.resolve_workers(5, 2) == 5 and S.resolve_workers(99, 2) == S.WORKERS_MAX
-    assert S.resolve_workers(1, 4, 0, "mixed") == 2 and S.resolve_workers(0, 1, 0, "own") == 1
-    assert [S.engine_of("mixed", i) for i in range(3)] == ["libtorrent", "own", "libtorrent"]
-    assert S.engine_of("own", 5) == "own" and S.engine_of("bogus", 0) == "libtorrent" and S.engine_of("m:C", 0) == "m:C"
+    assert S.resolve_workers(1, 4) == 1 and S.resolve_workers(0, 1) == 1
     assert [S.split(10, 3, i) for i in range(3)] == [4, 3, 3] and sum(S.split(601, 4, i) for i in range(4)) == 601
     c = S.worker_cfg({"port": 6881, "data_dir": "/d", "connection_speed": 90, "connections_limit": 3000, "sample_qps": 6.0,
                       "max_probes": 10, "probe_timeout": 90}, 2, 3)
@@ -65,7 +63,7 @@ def main():
     # long-lived structures are TOTALS shared by the workers, not one full copy per worker (4.10)
     c7 = [S.worker_cfg({"port": 6881, "data_dir": "/d"}, i, 7) for i in range(7)]
     assert sum(x["nodes_max"] for x in c7) <= 30_000 and c7[0]["nodes_max"] == 30_000 // 7
-    assert c7[0]["lru_max"] == S.LRU_MAX // 7 and c7[0]["dht_max_torrents"] == 200 and c7[0]["dht_max_peers"] == 100
+    assert c7[0]["lru_max"] == S.LRU_MAX // 7 and c7[0]["dht_max_torrents"] == 200
     assert S.worker_cfg({"port": 1, "data_dir": "/d"}, 0, 1)["nodes_max"] == 30_000
     assert S.worker_cfg({"port": 1, "data_dir": "/d"}, 0, 16)["lru_max"] == S.LRU_MIN
     lru = S._LRU(3)
@@ -83,30 +81,15 @@ def main():
     assert rs.ev[-1][0] == "h", "DHT-only peers are not sent unless kept"
     print("helpers: auto workers, splits, worker ports/state files, node sharding, remote store events: OK")
 
-    # ------------------------------------------------------------ the libtorrent crawler inside a worker (simulated alerts)
-    class _H:
-        def __init__(s, x): s.x = x
-        def __str__(s): return s.x
-    WC = S.WorkerCrawler
-    rs = S.RemoteStore(tempfile.mkdtemp())
-    wc = WC(rs, S.worker_cfg({"port": 6881, "data_dir": rs.dir}, 1, 2))
-    wc.worker_index, wc.worker_count = 1, 2
-    wc._on_alert(type("dht_announce_alert", (), {"info_hash": _H("cd" * 20), "ip": "8.8.4.4", "port": 51413})())
-    kinds = [e[0] for e in rs.ev]
-    assert kinds[0] == "h" and rs.ev[0][4] == ("8.8.4.4", 51413) and "p" in kinds and "P" in kinds, rs.ev
-    rs.ev.clear()
-    nodes = [("9.9.%d.%d" % (i // 200, i % 200), 6881) for i in range(400)]
-    wc._on_alert(type("dht_sample_infohashes_alert", (), {"samples": [_H("ef" * 20)], "nodes": [(None, n) for n in nodes],
-                                                          "endpoint": None, "interval": 60})())
-    mine = {n for n in nodes if S.node_shard(f"{n[0]}:{n[1]}", 2) == 1}
-    assert set(wc.known_nodes) == mine and 100 < len(mine) < 300, len(mine)
-    assert {e[1] for e in rs.ev if e[0] == "n"} == {f"{a}:{p}" for a, p in mine}, "only its share of the nodes"
-    assert rs.counters["bep51_replies"] == 1 and rs.counters["bep51_hashes"] == 1
-    lv = wc.snapshot()
-    assert lv["bep51_buffer"][0] == 0 and "active_probes" in lv
-    wc._fill_probes()
-    assert not wc.jobs, "the coordinator decides what to probe"
-    print("libtorrent crawler in a worker: announces, BEP 51 samples, sharded nodes, no own probe filling: OK")
+    # known peers of a re-scan: announcers / seeders seen < 24 h, global addresses only, ≤ KNOWN_CONNECT_MAX
+    now = time.time()
+    rows = [{"ip": "8.8.8.8", "port": 1, "src": "a", "role": -1, "last": now}, {"ip": "10.0.0.1", "port": 2, "src": "a", "role": 1, "last": now},
+            {"ip": "9.9.9.9", "port": 3, "src": "d", "role": 1, "last": now}, {"ip": "1.1.1.1", "port": 4, "src": "c", "role": 0, "last": now},
+            {"ip": "4.4.4.4", "port": 5, "src": "a", "role": 1, "last": now - 2 * 86400}]
+    fake_store = SimpleNamespace(peers=SimpleNamespace(enabled=True, peers_of=lambda ih, n: rows))
+    assert S.known_peers(fake_store, "ab" * 20, now) == [("8.8.8.8", 1), ("9.9.9.9", 3)]
+    assert S.is_global("8.8.8.8") and not S.is_global("192.168.1.1") and not S.is_global("x")
+    print("known peers for re-scans: OK")
 
     # ------------------------------------------------------------ 3 real worker processes
     S.RESTART_MIN = 0.5
@@ -117,7 +100,7 @@ def main():
         st.add_hash(H(i), "bep51")
     for i in range(3):
         st.add_hash("ff" + H(100 + i)[2:], "bep51")           # these fail (no metadata)
-    cr = S.ShardedCrawler(st, {"engine": "fake_engine:FakeEngine", "max_probes": 12, "port": 7000, "job_s": 0.15,
+    cr = S.ShardedCrawler(st, {"engine_class": "fake_engine:FakeEngine", "max_probes": 12, "port": 7000, "job_s": 0.15,
                                 "connection_speed": 90, "refresh": True, "refresh_share": 0.25}, 3)
     cr.start()
     assert wait(lambda: all(w.alive for w in cr.workers) and all(w.live for w in cr.workers)), "workers report"

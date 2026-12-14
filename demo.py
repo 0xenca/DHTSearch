@@ -228,28 +228,20 @@ class DemoCrawler(threading.Thread):
                     if qk == "prio" and self.rng.random() < 0.3:     # promoted by the tracker pre-scrape
                         hs["ps"] = 2
                         self.store.counters["probes_prescraped"] += 1
-                ek = None
-                if self.cfg.get("engine") == "mixed" and int(self.cfg.get("workers") or 0) > 1:   # Engines card
-                    ek = "eng_" + self.rng.choice(["lt", "own"]) + "_"
-                    self.store.counters[ek + "probes_fetch"] += 1
-                    sc = self.rng.randint(1, 3)
-                    self.store.counters[ek + "scans"] += sc
-                    self.store.counters[ek + "scans_reached"] += self.rng.randint(0, sc)
-                    seeded = self.rng.randint(0, 1)
-                    self.store.counters[ek + "scans_seeded"] += seeded
-                    self.store.counters[ek + "seeds_reached"] += seeded * self.rng.randint(1, 6)
-                if self.rng.random() < (0.32 if ek == "eng_own_" else 0.25):
+                cn = self.store.counters                             # Connections card (transport, PEX, seeders reached)
+                seeded = self.rng.randint(0, 1)
+                cn["scans_seeded"] += seeded
+                cn["seeds_reached"] += seeded * self.rng.randint(1, 6)
+                for k, lo, hi in (("conn_utp_ok", 1, 6), ("conn_utp_fail", 0, 5), ("conn_tcp_ok", 0, 4), ("conn_tcp_fail", 0, 6),
+                                  ("pex_msgs", 0, 3), ("pex_peers", 0, 20), ("pex_connects", 0, 4), ("incoming_utp", 0, 1)):
+                    cn[k] += self.rng.randint(lo, hi)
+                if self.rng.random() < 0.25:
                     why = self.rng.choice(["fail_nopeers"] * 5 + ["fail_noconnect"] * 3 + ["fail_nometa"] * 2)
                     self.store.counters[why] += 1
-                    if ek:
-                        self.store.counters[ek + why] += 1
                     self.store.mark_failed(ih)
                     continue
                 b = self.rng.choice(["lt10", "lt10", "lt10", "lt20", "lt20", "lt30", "lt45", "lt60", "lt90"])
                 self.store.counters["meta_t_" + b] += 1
-                if ek:
-                    self.store.counters[ek + "metadata_ok"] += 1
-                    self.store.counters[ek + "meta_t_" + b] += 1
                 self._add_torrent(ih, now)
             for _ in range(self.rng.randint(0, 6)):
                 self.store.note_node(f"10.{self.rng.randint(0, 255)}.{self.rng.randint(0, 255)}.{self.rng.randint(1, 254)}:{self.rng.randint(1025, 65000)}")
@@ -304,23 +296,12 @@ class DemoCrawler(threading.Thread):
 
     def snapshot(self):
         lv = dict(self.live)
-        n = int(self.cfg.get("workers") or 0)
-        if n > 1:                                   # --demo --workers N: what the Workers card shows with processes
-            now = time.time()
-            mixed = self.cfg.get("engine") == "mixed"
-            lv["workers"] = [{"i": i, "port": 6881 + i, "engine": "own" if mixed and i % 2 else "libtorrent", "alive": True, "restarts": int(i == 1),
-                              "uptime": int(now - self.t0), "dht_nodes": 180 + 37 * i, "probes": int(lv.get("active_probes", 40) / n),
-                              "loop_ms": round(8 + 6 * i + self.rng.random() * 4, 1), "cpu": round(25 + 20 * i + self.rng.random() * 10, 1),
-                              "cpu_brake": 1.0, "rx_bps": 120000 + 9000 * i, "tx_bps": 60000 + 4000 * i, "mem_mb": 95 + 7 * i,
-                              "incoming": 0 if i == n - 1 else 40 + i, "peers": 300 + 20 * i, "error": None} for i in range(n)]
-            lv.update(workers_alive=n, workers_total=n, dispatch_ms=round(4 + self.rng.random() * 3, 1))
-            engs = {}
-            for w in lv["workers"]:
-                e = engs.setdefault("own" if w["engine"] == "own" else "lt", {"workers": 0, "cpu": 0.0, "probes": 0, "dht_nodes": 0,
-                                                                           "rx_bps": 0.0, "tx_bps": 0.0, "mem_mb": 0, "incoming": 0})
-                for k, src in (("cpu", "cpu"), ("probes", "probes"), ("dht_nodes", "dht_nodes"), ("rx_bps", "rx_bps"),
-                               ("tx_bps", "tx_bps"), ("mem_mb", "mem_mb"), ("incoming", "incoming")):
-                    e[k] += w[src]
-                e["workers"] += 1
-            lv["engines"] = engs
+        n = int(self.cfg.get("workers") or 0) or 3  # the Crawler processes card (--demo --workers N)
+        now = time.time()
+        lv["workers"] = [{"i": i, "port": 6881 + i, "alive": True, "restarts": int(i == 1),
+                          "uptime": int(now - self.t0), "dht_nodes": 180 + 37 * i, "probes": int(lv.get("active_probes", 40) / n),
+                          "loop_ms": round(8 + 6 * i + self.rng.random() * 4, 1), "cpu": round(25 + 20 * i + self.rng.random() * 10, 1),
+                          "cpu_brake": 1.0, "rx_bps": 120000 + 9000 * i, "tx_bps": 60000 + 4000 * i, "mem_mb": 95 + 7 * i,
+                          "incoming": 0 if i == n - 1 else 40 + i, "peers": 300 + 20 * i, "error": None} for i in range(n)]
+        lv.update(workers_alive=n, workers_total=n, dispatch_ms=round(4 + self.rng.random() * 3, 1))
         return lv

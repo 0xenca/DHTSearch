@@ -175,11 +175,11 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--host", default="127.0.0.1", help="local only by default; 0.0.0.0 to expose it on the network")
     p.add_argument("--port", type=int, default=8080, help="web port")
-    p.add_argument("--dht-port", type=int, default=6881, help="libtorrent listen port (TCP/UDP)")
+    p.add_argument("--dht-port", type=int, default=6881, help="DHT and peer port of worker 0 (UDP: DHT + uTP, TCP: peers); worker i uses --dht-port + i")
     p.add_argument("--data-dir", default=None)
     p.add_argument("--max-probes", type=int, default=150, help="simultaneous metadata downloads (the bottleneck)")
     p.add_argument("--probe-timeout", type=int, default=90, help="MAX seconds waiting for metadata before giving up (the effective timeout adapts to how long recent successes took, ≥ 30 s)")
-    p.add_argument("--connection-speed", type=int, default=30, help="peer connection attempts per second, in total (30 = libtorrent; higher = more success and more connections)")
+    p.add_argument("--connection-speed", type=int, default=30, help="peer connection attempts per second, in total (higher = more success and more connections)")
     p.add_argument("--nopeer-giveup", type=int, default=30, help="give up after N s on a probe with no candidate peer at all (0 = never): frees the slot for another hash")
     p.add_argument("--dht-announce", action="store_true", help="announce ourselves in the DHT when probing (old behaviour: causes hundreds of ghost incoming connections per second)")
     p.add_argument("--bep51-buffer", type=int, default=2000, help="stop requesting BEP 51 samples while at least N sampled hashes are waiting (0 = always request)")
@@ -207,28 +207,24 @@ def main():
     p.add_argument("--purge-dead-days", type=int, default=int(os.environ.get("TS_PURGE_DEAD_DAYS") or 60), metavar="DAYS",
                    help="delete torrents with no sign of life for this many days (once a day; 0 = never; at least 14). "
                         "Also TS_PURGE_DEAD_DAYS")
-    p.add_argument("--connections-limit", type=int, default=3000, help="libtorrent peer connections at once (each costs memory)")
+    p.add_argument("--connections-limit", type=int, default=3000, help="peer connections at once, in total (each costs memory)")
     p.add_argument("--workers", type=int, default=int(os.environ.get("TS_WORKERS") or 0),
-                   help="crawler worker processes, each with its own libtorrent session (one core each) and DHT port "
-                        "(--dht-port + i). 0 = auto: cores - 1 (1-8, ~150 MB each from the memory budget); 1 = everything "
-                        "in one process. Also TS_WORKERS")
-    p.add_argument("--engine", choices=("libtorrent", "own", "mixed"), default=os.environ.get("TS_ENGINE") or "libtorrent",
-                   help="crawler engine of the worker processes: libtorrent, own (pure Python, pyengine/: no libtorrent "
-                        "needed) or mixed (alternating per worker, at least 2, to compare them). Also TS_ENGINE")
-    p.add_argument("--demo", action="store_true", help="synthetic data, no network and no libtorrent")
-    p.add_argument("--selftest", action="store_true", help="checks the libtorrent API and exits")
+                   help="crawler worker processes, each with its own engine (one core each) and DHT port "
+                        "(--dht-port + i). 0 = auto: cores - 1 (1-8, ~150 MB each from the memory budget). Also TS_WORKERS")
+    p.add_argument("--engine", default=None, help=argparse.SUPPRESS)    # ≤ 4.12 units: accepted and ignored (5.0: one engine)
+    p.add_argument("--demo", action="store_true", help="synthetic data, no network")
+    p.add_argument("--selftest", action="store_true", help="checks the crawler engine on 127.0.0.1 and exits")
     args = p.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     logging.getLogger("werkzeug").setLevel(logging.WARNING)
 
+    if args.engine:
+        logging.warning("--engine %s is ignored: since 5.0 the crawler has one engine (pyengine); remove it from the unit",
+                        args.engine)
     if args.selftest:
-        from crawler import lt, selftest
-        from pyengine.selftest import run as own_selftest
-        own = own_selftest()                     # the own engine on 127.0.0.1 (no libtorrent, no Internet)
-        if lt is None and args.engine == "own":
-            raise SystemExit(own)
-        raise SystemExit(selftest() or own)
+        from pyengine.selftest import run as selftest
+        raise SystemExit(selftest())             # on 127.0.0.1: no Internet
 
     data_dir = args.data_dir or os.path.join(ROOT, "data-demo" if args.demo else "data")
     os.makedirs(data_dir, exist_ok=True)
@@ -262,31 +258,23 @@ def main():
         from demo import DemoCrawler
         crawler = DemoCrawler(store, {k: getattr(args, k) for k in ("max_probes", "connection_speed", "connections_limit",
                                                                      "probe_timeout", "nopeer_giveup", "refresh_share",
-                                                                     "refresh_share_max", "sample_qps", "bep51_buffer", "workers",
-                                                                     "engine")})
+                                                                     "refresh_share_max", "sample_qps", "bep51_buffer", "workers")})
         STATE["mode"] = "demo"
     else:
-        from crawler import Crawler, lt
         from trackers import load_trackers_file
-        if lt is None and args.engine != "own":
-            raise SystemExit("libtorrent is missing:  pip install libtorrent   (or --engine own, or --demo to try the web)")
         ccfg = {"port": args.dht_port, "max_probes": args.max_probes,
                 "probe_timeout": args.probe_timeout,
                 "connection_speed": args.connection_speed, "nopeer_giveup": args.nopeer_giveup, "dht_announce": args.dht_announce, "bep51_buffer": args.bep51_buffer, "sample_qps": args.sample_qps,
                 "refresh_share": args.refresh_share, "refresh_share_max": args.refresh_share_max, "trackers": args.tracker or load_trackers_file(os.path.join(data_dir, "trackers.txt")),
                 "use_trackers": not args.no_trackers, "refresh": not args.no_refresh,
-                "connections_limit": args.connections_limit, "engine": args.engine}
+                "connections_limit": args.connections_limit}
         from memguard import auto_budget_mb
         from shards import ShardedCrawler, resolve_workers
         from sysload import available_cores
-        n_workers = resolve_workers(args.workers, available_cores(), args.mem_budget or auto_budget_mb(), args.engine)
-        if n_workers > 1 or args.engine != "libtorrent":       # the own engine only runs inside worker processes
-            crawler = ShardedCrawler(store, ccfg, n_workers)
-            logging.info("crawler: %d worker process(es), engine %s, DHT ports %d-%d (%s)", n_workers, args.engine,
-                         args.dht_port, args.dht_port + n_workers - 1, "auto" if args.workers <= 0 else "--workers")
-        else:
-            crawler = Crawler(store, ccfg)
-            logging.info("crawler: one process (DHT port %d)", args.dht_port)
+        n_workers = resolve_workers(args.workers, available_cores(), args.mem_budget or auto_budget_mb())
+        crawler = ShardedCrawler(store, ccfg, n_workers)
+        logging.info("crawler: %d worker process(es), DHT ports %d-%d (%s)", n_workers,
+                     args.dht_port, args.dht_port + n_workers - 1, "auto" if args.workers <= 0 else "--workers")
         STATE["workers"] = n_workers
     STATE["crawler"] = crawler
     crawler.start()
@@ -312,7 +300,7 @@ def main():
         logging.error("web port %s (admin panel) is busy: listening on the unit's port %s instead", port, unit.get("web_port"))
         port = unit.get("web_port")
     mgr = STATE["settings"] = SET.Manager(data_dir, unit, {"host": args.host, "web_port": port, "dht_port": args.dht_port,
-                                                     "workers": args.workers, "engine": args.engine},
+                                                     "workers": args.workers},
                                          {"crawler": lambda: STATE.get("crawler"), "store": lambda: STATE.get("store"),
                                           "guard": lambda: STATE.get("guard"), "scraper_pps": scraper_pps})
     if port != args.port:

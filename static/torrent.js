@@ -173,7 +173,7 @@ function verifyBox(t) {
     finally { btn.disabled = false; }
   };
   return h("div", { class: "vbox" }, h("h3", null, "Independent verification (admin only)"),
-    h("p", { class: "muted small" }, "Without libtorrent or the crawler: scrape and announce to every tracker, a DHT lookup, and a BitTorrent handshake with every address to see whether it really has the complete torrent. Same thing from the console: ",
+    h("p", { class: "muted small" }, "Independent of the crawler: scrape and announce to every tracker, a DHT lookup, and a BitTorrent handshake with every address to see whether it really has the complete torrent. Same thing from the console: ",
       h("code", null, "python verify.py " + t.ih)), btn, box);
 }
 

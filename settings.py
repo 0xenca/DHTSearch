@@ -38,11 +38,8 @@ _S = [
     ("connections_limit", int, 100, 100000, "Crawler", "live", "TS_CONNECTIONS_LIMIT", "connections_limit", "Connections at once",
      "Peer connections open at once (each costs some memory; the memory guard lowers it under pressure)."),
     ("workers", int, 0, 16, "Crawler", "restart", "TS_WORKERS", "workers", "Worker processes",
-     "Crawler processes, one libtorrent session (one core) and one DHT port each (DHT port + i: forward the whole range). "
-     "0 = auto (cores - 1, up to 8, ~150 MB each); 1 = one process."),
-    ("engine", str, None, None, "Crawler", "restart", "TS_ENGINE", "engine", "Crawler engine",
-     "libtorrent; own = the pure-Python engine (pyengine: DHT, ut_metadata, MSE; no uTP); mixed = both, alternating "
-     "worker by worker (at least 2 workers) to compare them in Analytics → Engines."),
+     "Crawler processes, one engine (one core) and one DHT port each (DHT port + i: forward the whole range, UDP and TCP). "
+     "0 = auto (cores - 1, up to 8, ~150 MB each)."),
     ("probe_timeout", int, 20, 600, "Crawler", "live", None, "probe_timeout", "Max metadata wait (s)",
      "Longest wait for metadata; the effective timeout adapts to recent successes (≥ 30 s)."),
     ("nopeer_giveup", int, 0, 600, "Crawler", "live", None, "nopeer_giveup", "Give up without peers (s)",
@@ -79,7 +76,8 @@ _S = [
 ]
 SPEC = {k: {"key": k, "type": t, "min": lo, "max": hi, "group": g, "apply": ap, "env": env, "dest": dest,
             "label": lab, "help": hlp} for k, t, lo, hi, g, ap, env, dest, lab, hlp in _S}
-CHOICES = {"engine": ("libtorrent", "own", "mixed")}
+CHOICES = {}                   # str settings with a fixed list of values ({key: (values…)}: a <select> in the panel)
+OBSOLETE = ("engine",)          # settings of older versions, ignored without a warning (5.0: one engine)
 
 
 def max_budget(container_mb, ai=False):
@@ -175,6 +173,8 @@ def load(data_dir):
     raw = load_json(os.path.join(data_dir, FILE), {})
     out = {}
     for k, v in (raw.get("values", {}) if isinstance(raw, dict) else {}).items():
+        if k in OBSOLETE:
+            continue
         try:
             out[k] = validate(k, v)
         except SettingError as e:

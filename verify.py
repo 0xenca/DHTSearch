@@ -1,5 +1,5 @@
 """
-INDEPENDENT checker of a torrent's seeders/peers (pure Python: uses neither libtorrent nor the crawler).
+INDEPENDENT checker of a torrent's seeders/peers (pure Python: does not use the crawler).
 
 Answers "is anybody really seeding this?" by cross-checking sources and testing every peer by hand:
   1. scrape    every tracker (UDP BEP 15 / HTTP): what the tracker SAYS (seeders, leechers, completed)

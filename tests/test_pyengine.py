@@ -116,14 +116,17 @@ def main():
     print("bencoding (strict, bounded): OK")
 
     import settings as SET
-    assert SET.validate("engine", " own ") == "own"
-    try:
-        SET.validate("engine", "lt")
-        raise AssertionError("engine accepts anything")
-    except SET.SettingError:
-        pass
-    assert SET.CHOICES["engine"] == ("libtorrent", "own", "mixed") and SET.SPEC["engine"]["env"] == "TS_ENGINE"
-    print("engine setting (choices, TS_ENGINE): OK")
+    assert "engine" not in SET.SPEC and "engine" in SET.OBSOLETE, "5.0: one engine"
+    d0 = tempfile.mkdtemp()
+    SET.save(d0, {"max_probes": 50})
+    import json as _json
+    with open(os.path.join(d0, SET.FILE)) as f:
+        raw = _json.load(f)
+    raw["values"]["engine"] = "mixed"                   # written by ≤ 4.12
+    with open(os.path.join(d0, SET.FILE), "w") as f:
+        _json.dump(raw, f)
+    assert SET.load(d0) == {"max_probes": 50}
+    print("old engine setting ignored: OK")
 
     # ------------------------------------------------------------------ BEP 42 (vectors from the specification)
     for ip, r, prefix in (("124.31.75.21", 1, "5fbfbf"), ("21.75.31.124", 86, "5a3ce9"), ("65.23.51.170", 22, "a5d432"),
@@ -400,22 +403,21 @@ def _sharded():
         _nd, naddr = aux.call(mk_node())
         st = Store(tmp)
         port = free_port()
-        cr = ShardedCrawler(st, {"engine": "own", "port": port, "bootstrap": [list(naddr)], "allow_private": True,
+        cr = ShardedCrawler(st, {"port": port, "bootstrap": [list(naddr)], "allow_private": True,
                                  "use_trackers": False, "max_probes": 4, "refresh": False}, 1)
         st.add_hash(ih_b.hex(), "get_peers", prio=True)
         cr.start()
         try:
             wait_for(lambda: ih_b.hex() in st.torrents, 60, what="torrent indexed through the own engine worker")
-            wait_for(lambda: st.counters.get("eng_own_metadata_ok", 0) == 1, 10, what="per-engine counter")
-            assert st.counters.get("eng_own_probes_fetch", 0) >= 1
-            wait_for(lambda: (cr.live.get("engines") or {}).get("own", {}).get("workers") == 1, 10, what="live per engine")
+            wait_for(lambda: st.counters.get("metadata_ok", 0) == 1, 10, what="metadata counter")
+            wait_for(lambda: cr.live.get("workers_alive") == 1, 10, what="live figures")
             ws = cr.workers_report()
-            assert ws[0]["engine"] == "own", ws
+            assert ws[0]["alive"] and ws[0]["port"] == port, ws
         finally:
             cr.stop()
             cr.join(10)
             st.close() if hasattr(st, "close") else None
-        print("ShardedCrawler engine=own: DHT lookup -> seeder -> indexed, per-engine counters and live: OK")
+        print("ShardedCrawler: DHT lookup -> seeder -> indexed, counters and live: OK")
     finally:
         aux.close()
         shutil.rmtree(tmp, ignore_errors=True)

@@ -1,5 +1,5 @@
 """
-Memory guard: keeps the program's own memory (anonymous RSS: Python objects, numpy, libtorrent) under a BUDGET, acting
+Memory guard: keeps the program's own memory (anonymous RSS: Python objects, numpy) under a BUDGET, acting
 BEFORE the container runs out instead of after.
 
 Every 10 s it reads the process memory and compares it with the budget (--mem-budget MB; by default 30 % of the memory

@@ -24,10 +24,8 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - name: Install dependencies (libtorrent is not needed by the tests)
-        run: |
-          grep -v '^libtorrent' requirements.txt > "$RUNNER_TEMP/requirements-ci.txt"
-          python -m pip install -r "$RUNNER_TEMP/requirements-ci.txt"
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
       - name: Run tests
         run: |
           set -e
@@ -51,9 +49,7 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-      - name: Install dependencies (libtorrent is not needed by the tests)
-        run: |
-          grep -v '^libtorrent' requirements.txt > "$RUNNER_TEMP/requirements-ci.txt"
-          python -m pip install -r "$RUNNER_TEMP/requirements-ci.txt"
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
       - name: Run migration performance test
         run: python tests/test_migration_perf.py

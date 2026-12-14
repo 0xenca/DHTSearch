@@ -304,7 +304,7 @@ VERIFY_MAX_RUNNING, VERIFY_KEEP = 2, 30
 
 @bp.post("/verify")
 def verify_start():
-    """INDEPENDENT check (verify.py, no libtorrent): scrape + announce to every tracker, DHT, and a handshake with every peer."""
+    """INDEPENDENT check (verify.py, independent of the crawler): scrape + announce to every tracker, DHT, and a handshake with every peer."""
     import verify as V
     st = _store()
     ih = str((request.get_json(silent=True) or {}).get("ih", "")).lower()

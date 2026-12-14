@@ -1,7 +1,7 @@
 """
 Memory of the process, split the way it matters:
 
-  rss_anon   memory the program itself holds (Python objects, libtorrent): what this project can reduce
+  rss_anon   memory the program itself holds (Python objects, numpy arrays): what this project can reduce
   rss_file   pages of files mapped into the process (libraries…)
   cgroup     what systemd / Proxmox (LXC) / Docker show as the service's or container's "memory": it ALSO counts the
              kernel's page cache for the files the service read or wrote (journal, files.idx). That cache is reclaimed
@@ -35,7 +35,7 @@ def tune_malloc(arenas=2, mmap_threshold=128 << 10, trim_threshold=256 << 10):
       threshold every time such a block is freed (up to 32 MiB), after which those blocks come from the heap and the
       memory stays with the process (fragmentation): RSS that only grows.
     * trim threshold 256 KiB: the top of the heap is given back as soon as that much is free.
-    * 2 arenas: without a limit glibc creates up to 8 per core (Flask, libtorrent and the workers are many threads),
+    * 2 arenas: without a limit glibc creates up to 8 per core (Flask and the workers are many threads),
       each keeping its own free memory. (Also MALLOC_ARENA_MAX=2 in the systemd unit, which applies even earlier.)
     Returns True if applied (glibc only)."""
     libc = _c()

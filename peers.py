@@ -2,7 +2,7 @@
 Peers seen per torrent (for the admin panel).
 
 Where they come from (all while the crawler probes a torrent: when indexing it or refreshing its health):
-  c  connected: libtorrent connects to the swarm and get_peer_info() gives IP, port, client and whether it is a SEEDER
+  c  connected: the crawler connects to the swarm (TCP or uTP) and learns IP, port, client and whether it is a SEEDER
      (full bitfield / have_all). The only source that tells seeders from leechers.
   d  DHT get_peers replies to our own lookups (IP:port registered in the DHT; role unknown)
   a  announce_peer received from another node for an already indexed torrent (role unknown)

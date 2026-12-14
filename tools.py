@@ -142,6 +142,7 @@ def export_v3(dst, apply, legacy_categories=False):
 def upgrade(dst, quiet=False):
     """Brings a data directory up to this version, offline (service stopped). Everything is idempotent:
       · <= 3.x journal -> 4.x files (as on the first start)
+      · 5.0: libtorrent's DHT state files (dht_state.bin, dht_state-<i>.bin) removed: the engine keeps dht_own-<i>.bin
       · 4.12: last sign of life of every torrent (alive_at, for the dead-torrent purge; header alive_backfill = 1)
       · 4.5: confirmed seeders/peers of every torrent from its latest breakdown in health.bin (state.bin header gets
         conf_backfill = 1); uptime runs of the last 30 days rebuilt from the 5-min history; history_h1.jsonl removed."""
@@ -150,6 +151,10 @@ def upgrade(dst, quiet=False):
         rep["result"] = "nothing to convert (no data yet)"
         return rep
     rep["h1_history_removed"] = os.path.exists(os.path.join(dst, "history_h1.jsonl"))
+    old_lt = [n for n in os.listdir(dst) if n == "dht_state.bin" or (n.startswith("dht_state-") and n.endswith(".bin"))]
+    for n in old_lt:
+        os.remove(os.path.join(dst, n))
+    rep["libtorrent_state_removed"] = len(old_lt)
     from store import Store
     t0 = time.time()
     st = Store(dst, index_background=False, indexing=False, session=False)
