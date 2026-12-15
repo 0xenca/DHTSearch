@@ -23,6 +23,8 @@ DNS_TTL = 3600
 FAIL_REST = 3                       # failures in a row before a rest
 FAIL_STEPS = (600, 3600, 21600)     # successive rests (s) while it keeps failing: 10 min, 1 h, 6 h
 BATCH = 70
+BATCH_MIN = 8                       # 5.5: smallest scrape a tracker is sent after it refused bigger ones
+BATCH_GROW = 200                    # answers at a reduced size before trying a quarter more (up to the size it refused, − 1)
 HTTP_THREADS = 4
 
 
@@ -30,8 +32,39 @@ class TrackerError(Exception):
     pass
 
 
+class TrackerAnswer(TrackerError):
+    """The tracker answered with an error message (BEP 15 action 3), e.g. "Exceeded maximum number of torrents in scrape
+    request": it is up, the request was not to its liking."""
+
+
+class BatchSize:
+    """How many infohashes one tracker is asked about in one scrape (5.5; also scraper.Tracker). Starts at BATCH; an error
+    answer to a scrape of `asked` > BATCH_MIN hashes halves it and makes asked − 1 its ceiling; after BATCH_GROW full answers
+    it tries a quarter more, never above the ceiling. Kept in memory only."""
+    __slots__ = ("n", "cap", "good")
+
+    def __init__(self):
+        self.n, self.cap, self.good = BATCH, BATCH, 0
+
+    def refused(self, asked):
+        """An error answer to a scrape of `asked` hashes. True when the size went down (not a failure of the tracker)."""
+        if asked <= BATCH_MIN:
+            return False
+        self.cap = max(BATCH_MIN, min(self.cap, asked - 1))
+        self.n = max(BATCH_MIN, min(self.n, asked // 2))
+        self.good = 0
+        return True
+
+    def answered(self, asked):
+        if asked < self.n or self.n >= self.cap:
+            return                                       # a short scrape says nothing about the size
+        self.good += 1
+        if self.good >= BATCH_GROW:
+            self.n, self.good = min(self.cap, self.n + max(1, self.n // 4)), 0
+
+
 class _T:
-    __slots__ = ("url", "host", "port", "addr", "dns_at", "cid", "cid_at", "cid_fut", "fails", "rest_until", "rests")
+    __slots__ = ("url", "host", "port", "addr", "dns_at", "cid", "cid_at", "cid_fut", "fails", "rest_until", "rests", "size")
 
     def __init__(self, url):
         u = urllib.parse.urlsplit(url)
@@ -39,6 +72,7 @@ class _T:
         self.addr, self.dns_at = None, 0.0
         self.cid, self.cid_at, self.cid_fut = None, 0.0, None
         self.fails, self.rest_until, self.rests = 0, 0.0, 0
+        self.size = BatchSize()
 
 
 class Client(asyncio.DatagramProtocol):
@@ -67,7 +101,7 @@ class Client(asyncio.DatagramProtocol):
         if fut.done():
             return
         if act == 3:
-            fut.set_exception(TrackerError("tracker error: " + data[8:].decode("utf-8", "replace")[:100]))
+            fut.set_exception(TrackerAnswer("tracker error: " + data[8:].decode("utf-8", "replace")[:100]))
         elif act == action:
             fut.set_result(data)
         else:
@@ -86,6 +120,11 @@ class Client(asyncio.DatagramProtocol):
     def resting(self, url, now=None):
         t = self.t.get(url)
         return t is not None and (now or time.time()) < t.rest_until
+
+    def batch(self, url):
+        """Infohashes this tracker takes in one scrape (BatchSize; HTTP trackers: BATCH)."""
+        t = self.t.get(url)
+        return t.size.n if t is not None and url.startswith("udp://") else BATCH
 
     def _tr(self, url):
         t = self.t.get(url)
@@ -167,20 +206,30 @@ class Client(asyncio.DatagramProtocol):
 
     # ---------------------------------------------------------------- public
     async def scrape(self, url, ihs):
-        """{ih_bytes: (seeders, leechers)} for up to BATCH hashes. TrackerError if the tracker does not answer."""
+        """{ih_bytes: (seeders, leechers)} for up to batch(url) hashes. TrackerError if the tracker does not answer."""
         ihs = list(ihs)[:BATCH]
         if url.startswith("udp://"):
             t = self._tr(url)
+            ihs = ihs[:t.size.n]
             now = time.time()
             if now < t.rest_until:
                 raise TrackerError("resting after repeated failures")
             try:
                 cid = await self._cid(t)
+            except TrackerError:
+                self._failed(t, time.time())
+                raise
+            try:
                 data = await self._request(t.addr, lambda tx: struct.pack(">QII", cid, 2, tx) + b"".join(ihs), 2)
+            except TrackerAnswer:
+                if not t.size.refused(len(ihs)):           # too many hashes for it: a smaller batch next time
+                    self._failed(t, time.time())
+                raise
             except TrackerError:
                 self._failed(t, time.time())
                 raise
             self._ok(t)
+            t.size.answered(len(ihs))
             out = {}
             for i, ih in enumerate(ihs):
                 if 8 + 12 * (i + 1) > len(data):

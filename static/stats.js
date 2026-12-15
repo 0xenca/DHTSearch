@@ -59,6 +59,11 @@ async function loadStats(opts = {}) {
 }
 
 /* ---------------------------------------------------------------- headline figures */
+// 5.5: totals of the last 30 days (stats.window_30d): the counters, sources, traffic and unique nodes/peers of the window
+const win = a => a.window || { counters: a.counters || {}, sources: a.sources || [], days: 0 };
+const wc = a => win(a).counters || {};
+// "last 30 days", or "since <date>" while the service has run less than that with 5.5
+const winText = a => !a.window ? "" : a.window.days >= 29.5 ? "last 30 days" : "since " + fmtDate(a.window.from);
 const stateCount = (a, k) => ((a.health_states || []).find(x => x.name === k) || {}).count || 0;
 function perHour(hist, key) {                    // change of a cumulative counter over the last hour of history
   if (!hist || hist.length < 2) return null;
@@ -86,27 +91,28 @@ function memFigure(m) {
   return UI.figure("Program memory", mb(total), note, g && g.level !== "normal" ? "warn" : null);
 }
 function renderKpis(st, hist) {
-  const a = st.analytics, lv = st.live || {}, cn = a.counters || {}, life = a.life || {}, c = a.checks;
-  const days = Math.max((Date.now() / 1000 - (life.first_start || Date.now() / 1000)) / 86400, 1 / 24);
+  const a = st.analytics, lv = st.live || {}, w = win(a), cn = wc(a), life = a.life || {}, c = a.checks, wt = winText(a);
   const okN = cn.metadata_ok || 0, failN = cn.probe_timeouts || 0, tot = Math.max(a.torrents, 1);
   const ph = perHour(hist, "torrents");
   const figs = [
-    UI.figure("Torrents indexed", fmtNum(a.torrents), `${fmtNum(a.torrents / days)} per day on average since the start`),
+    UI.figure("Torrents indexed", fmtNum(a.torrents), w.indexed != null ? `${fmtNum(w.indexed)} in the last 30 days (${fmtNum(w.indexed / 30)} per day)` : ""),
     UI.figure("Files found", fmtNum(a.files), a.file_index ? (a.file_index.backlog ? `file-name index: ${fmtNum(a.file_index.backlog)} torrents still to index`
       : `file-name index on disk: ${fmtBytes(a.file_index.bytes)}`) : ""),
     UI.figure("Size indexed", fmtBytes(a.bytes_indexed), "sum of every torrent"),
     UI.figure("With a seeder reached", fmtNum(stateCount(a, "alive")), `${fmtPct(stateCount(a, "alive"), tot)} · ${fmtNum(stateCount(a, "weak"))} leechers only · ` +
       `${fmtNum(stateCount(a, "claimed"))} unconfirmed · ${fmtNum(stateCount(a, "dead"))} dead · ${fmtNum(stateCount(a, "unknown"))} not measured`, "ok"),
-    UI.figure("Infohashes discovered", fmtNum(a.hashes_discovered), `${fmtNum(a.hashes_pending)} queued · ${fmtNum(a.hashes_retry)} to retry · ${fmtNum(a.hashes_dropped)} dropped as stale · ${fmtNum(a.hashes_failed)} without metadata`),
+    UI.figure("Infohashes discovered", fmtNum(w.hashes_discovered != null ? w.hashes_discovered : a.hashes_discovered), `${wt} · ${fmtNum(a.hashes_pending)} queued · ${fmtNum(a.hashes_retry)} to retry · ` +
+      `${fmtNum(w.hashes_dropped != null ? w.hashes_dropped : a.hashes_dropped)} dropped as stale · ${fmtNum(a.hashes_failed)} without metadata`),
     UI.figure("Metadata downloads now", fmtNum(lv.active_probes), `${fmtNum(lv.refresh_probes || 0)} refreshing health · ` + (ph != null ? `${fmtNum(ph)} indexed/h · ` : "") +
-      (okN + failN ? fmtPct(okN, okN + failN) + " success (cumulative)" : "")),
+      (okN + failN ? `${fmtPct(okN, okN + failN)} success (${wt})` : "")),
     c ? UI.figure("Health scans (24 h)", fmtNum(c.last_24h), (c.demand_per_h ? `≈ ${fmtNum(c.rate_per_h)}/h done, ≈ ${fmtNum(c.demand_per_h)}/h needed · ` : "") +
       `${fmtPct(c.coverage.ok, tot)} up to date · ${fmtNum(c.coverage.overdue)} overdue · ${fmtNum(c.coverage.never)} never scanned` + (c.backfilled ? "" : " · filling confirmed figures…"))
       : UI.figure("Health scans", "—"),
-    UI.figure("DHT nodes", fmtNum(lv.dht_nodes), `routing table · ≈ ${fmtNum(a.nodes_seen)} unique nodes seen (all-time)`),
-    UI.figure("Connected peers", fmtNum(lv.peers_connected), `${fmtNum((lv.peers_connected || 0) + (lv.peers_half_open || 0))} connections (${fmtNum(lv.peers_half_open)} half-open) · ≈ ${fmtNum(a.peers_seen)} unique peers (all-time)`),
-    UI.figure("Traffic ↓ / ↑", fmtBytes(life.rx_bytes), `↑ ${fmtBytes(life.tx_bytes)} · now ↓ ${fmtRate(lv.rx_bps)} ↑ ${fmtRate(lv.tx_bps)} · all sessions`),
-    UI.figure("BEP 51 sampling", lv.sampling === false ? "off" : fmtNum(cn.bep51_replies), lv.sampling === false ? "disabled (passive only)" : `replies to ${fmtNum(cn.bep51_queries)} queries (cumulative)` +
+    UI.figure("DHT nodes", fmtNum(lv.dht_nodes), `routing table · ≈ ${fmtNum(w.nodes_seen != null ? w.nodes_seen : a.nodes_seen)} unique nodes seen (${wt})`),
+    UI.figure("Connected peers", fmtNum(lv.peers_connected), `${fmtNum((lv.peers_connected || 0) + (lv.peers_half_open || 0))} connections (${fmtNum(lv.peers_half_open)} half-open) · ` +
+      `≈ ${fmtNum(w.peers_seen != null ? w.peers_seen : a.peers_seen)} unique peers (${wt})`),
+    UI.figure("Traffic ↓ / ↑", fmtBytes(w.rx_bytes != null ? w.rx_bytes : life.rx_bytes), `↑ ${fmtBytes(w.tx_bytes != null ? w.tx_bytes : life.tx_bytes)} (${wt}) · now ↓ ${fmtRate(lv.rx_bps)} ↑ ${fmtRate(lv.tx_bps)}`),
+    UI.figure("BEP 51 sampling", lv.sampling === false ? "off" : fmtNum(cn.bep51_replies), lv.sampling === false ? "disabled (passive only)" : `replies to ${fmtNum(cn.bep51_queries)} queries (${wt})` +
       (lv.bep51_nodes_answering != null ? ` · ${fmtNum(lv.bep51_nodes_answering)} nodes answer it · ${fmtNum(lv.bep51_nodes_new)} new ones to try` : "")),
     memFigure(st.memory),
     lv.cpu == null ? UI.figure("CPU", "—", "not measured yet") : UI.figure("CPU", fmtDec(lv.cpu_pct) + " %",
@@ -125,12 +131,13 @@ const SECTIONS = [
   ["index", "Indexing", "From an infohash seen on the DHT to a searchable torrent with its file list."],
   ["net", "Network & DHT", "Traffic, peers, the routing table and BEP 51 sampling."],
   ["content", "Content", "What the index holds and how alive it is."],
-  ["system", "System", "Worker processes, peer connections, CPU and the all-time record."],
+  ["system", "System", "Worker processes, peer connections, CPU and the last 30 days."],
 ];
 const SRC_NAMES = { announce: "announce_peer", get_peers: "get_peers", bep51: "BEP 51 (sampling)" };
 const CHECK_LABEL = { "< 6 h": "< 6 h", "6-24 h": "6–24 h", "1-7 d": "1–7 d", "> 7 d": "> 7 d", never: "never" };
 const DEFS = [
-  { sec: "scans", id: "coverage", kind: "coverage", title: "Scan coverage of the catalogue", wide: true, get: a => a.checks },
+  { sec: "scans", id: "coverage", kind: "coverage", title: "Scan coverage of the catalogue", wide: true,
+    get: a => a.checks && (a.window ? { ...a.checks, done_30d: a.window.checks, light_scans: a.window.light_scans, window_text: winText(a) } : a.checks) },
   { sec: "scans", id: "matrix", kind: "matrix", span2: true, title: "Health state × time since the last scan", get: a => a.checks },
   { sec: "scans", id: "scans", kind: "line", title: "Health scans done", rateOnly: true, unit: "h", series: [{ key: "chk", name: "Scans", c: C.c3 }] },
   { sec: "scans", id: "overdue", kind: "line", title: "Torrents with an overdue scan", fmt: fmtNum, int: true, axis: "fit", series: [{ key: "overdue", name: "Overdue", c: C.c4 }] },
@@ -139,9 +146,9 @@ const DEFS = [
   { sec: "index", id: "flow", kind: "line", title: "Infohash flow per minute", rateOnly: true, unit: "m",
     series: [{ key: "hashes", name: "Discovered", c: C.c1 }, { key: "ok", name: "With metadata", c: C.c3 }, { key: "fail", name: "Probes without metadata", c: C.c2 }, { key: "drop", name: "Dropped as stale", c: C.c4 }] },
   { sec: "index", id: "success", kind: "line", title: "Metadata success rate", ratio: { num: "ok", plus: "fail" }, fixedMax: 100, fmt: v => fmtDec(v) + " %", series: [{ key: "ok", name: "Success", c: C.c3 }] },
-  { sec: "index", id: "byqueue", kind: "bars", title: "Metadata success by queue", fmt: v => fmtDec(v) + " %", extraHead: "Found / probed", get: a => queueRows(a.counters || {}) },
-  { sec: "index", id: "meta_t", kind: "bars", title: "Time until the metadata arrived", extraHead: "Share", get: a => metaTimeRows(a.counters || {}) },
-  { sec: "index", id: "whyfail", kind: "bars", title: "Why probes end without metadata", extraHead: "Share", get: a => failRows(a.counters || {}) },
+  { sec: "index", id: "byqueue", kind: "bars", title: "Metadata success by queue", fmt: v => fmtDec(v) + " %", extraHead: "Found / probed", get: a => queueRows(wc(a)) },
+  { sec: "index", id: "meta_t", kind: "bars", title: "Time until the metadata arrived", extraHead: "Share", get: a => metaTimeRows(wc(a)) },
+  { sec: "index", id: "whyfail", kind: "bars", title: "Why probes end without metadata", extraHead: "Share", get: a => failRows(wc(a)) },
   { sec: "index", id: "verified", kind: "line", title: "Torrents with a claimed swarm size (DHT estimate or tracker)", fmt: fmtNum, int: true, axis: "fit", series: [{ key: "verified", name: "Verified", c: C.c3 }] },
   { sec: "index", id: "queue", kind: "line", title: "Queued infohashes", fmt: fmtNum, int: true, axis: "fit", series: [{ key: "pending", name: "Queued", c: C.c1 }] },
   { sec: "net", id: "bw", kind: "line", title: "Bandwidth", fmt: fmtRate, bytes: true, series: [{ key: "rx_bps", name: "In", c: C.c1 }, { key: "tx_bps", name: "Out", c: C.c2 }] },
@@ -155,23 +162,23 @@ const DEFS = [
   { sec: "content", id: "sizes", kind: "bars", title: "Size distribution", get: a => a.size_buckets.map(x => ({ name: x.name, v: x.count })) },
   { sec: "content", id: "seeds", kind: "bars", title: "Seeders reached by connecting", get: a => (a.seed_buckets || []).map(x => ({ name: x.name, v: x.count })) },
   { sec: "content", id: "exts", kind: "bars", title: "Most frequent extensions", get: a => a.extensions.map(x => ({ name: "." + x.name, v: x.count })) },
-  { sec: "content", id: "src", kind: "bars", title: "How infohashes are discovered", get: a => a.sources.map(x => ({ name: SRC_NAMES[x.name] || x.name, v: x.count })) },
+  { sec: "content", id: "src", kind: "bars", title: "How infohashes are discovered", get: a => (win(a).sources || []).map(x => ({ name: SRC_NAMES[x.name] || x.name, v: x.count })) },
   { sec: "content", id: "health", kind: "bars", title: "Evidence behind the figures", wideLabel: true,
     get: a => [{ name: "Crawler connected", v: a.health_reached || 0 }, { name: "DHT estimate or tracker answered", v: a.health_verified }, { name: "Neither answered", v: a.health_unverified }] },
   { sec: "content", id: "ages", kind: "bars", title: "Age of indexed content", get: a => (a.age_buckets || []).map(x => ({ name: x.name, v: x.count })) },
   { sec: "content", id: "top", kind: "top", title: "Most seeded torrents", wide: true, get: a => a.top_seeded || [] },
   { sec: "content", id: "deaths", kind: "line", title: "Dead torrents removed", fmt: fmtNum, cumulative: true, unit: "d", int: true, axis: "fit",
     series: [{ key: "dpg", name: "Removed", c: C.c4 }] },
-  { sec: "content", id: "dead", kind: "dead", title: "Dead torrents: how long they lived", get: a => ({ c: a.counters || {}, tomb: a.tombstones || 0 }) },
+  { sec: "content", id: "dead", kind: "dead", title: "Dead torrents: how long they lived", get: a => ({ c: wc(a), tomb: a.tombstones || 0, wt: winText(a) }) },
   { sec: "system", id: "workers", kind: "workers", title: "Crawler processes", wide: true, get: (a, st) => (st && st.live) || {} },
-  { sec: "system", id: "conns", kind: "conns", title: "Peer connections: transport, PEX and swarm reach", get: (a, st) => ({ c: (a && a.counters) || {}, lv: (st && st.live) || {} }) },
+  { sec: "system", id: "conns", kind: "conns", title: "Peer connections: transport, PEX and swarm reach", get: (a, st) => ({ c: a ? wc(a) : {}, lv: (st && st.live) || {}, wt: a ? winText(a) : "" }) },
   { sec: "system", id: "cpu", kind: "line", title: "CPU of every process (% of one core)", fmt: v => fmtDec(v) + " %", series: [{ key: "cpu", name: "CPU", c: C.c1 }] },
   { sec: "system", id: "loop", kind: "line", title: "Crawler loop and store dispatch (ms)", fmt: v => fmtDec(v) + " ms",
     series: [{ key: "loop_ms", name: "Loop (slowest worker)", c: C.c3 }, { key: "dispatch_ms", name: "Store dispatch", c: C.c2 }] },
-  { sec: "system", id: "life", kind: "life", title: "All-time record", wide: true, get: a => a.life || {} },
+  { sec: "system", id: "life", kind: "life", title: "The last 30 days", wide: true, get: a => a.life || {} },
 ];
 
-/* ---------------------------------------------------------------- indexing breakdowns (cumulative counters) */
+/* ---------------------------------------------------------------- indexing breakdowns (counters of the last 30 days) */
 const QUEUE_NAMES = { peer: "Announced + IP:port", prio: "Priority", getpeers: "Searched (get_peers)", other: "BEP 51 samples", prescraped: "Pre-scrape hits" };
 function queueRows(cn) {
   return Object.keys(QUEUE_NAMES).map(k => {
@@ -379,11 +386,13 @@ function connsTable(d) {
     ["PEX messages", fmtNum(g("pex_msgs")), "Peer exchange (BEP 11): connected peers telling us about other peers"],
     ["Peers learnt by PEX", `${fmtNum(g("pex_peers"))} · ${fmtNum(g("pex_connects"))} connected`],
     ["DHT scrape answers (BEP 33)", fmtNum(g("bep33_replies")), "DHT nodes that answered a get_peers with Bloom filters of the seeders and leechers they store"],
-    ["Measurements with a DHT estimate", fmtPct(g("bep33_probes"), scans), "Health measurements whose lookup brought at least one BEP 33 answer (since 5.2)"],
-    ["Health measurements (since 5.0)", fmtNum(scans)],
+    ["Measurements with a DHT estimate", fmtPct(g("bep33_probes"), scans), "Health measurements whose lookup brought at least one BEP 33 answer"],
+    [`Health measurements (${d.wt || "total"})`, fmtNum(scans)],
     ["…reaching some peer", fmtPct(g("scans_reached"), scans)],
     ["…reaching a seeder", fmtPct(g("scans_seeded"), scans)],
     ["Seeders reached per measurement", scans ? fmtDec(g("seeds_reached") / scans) : "—"],
+    ["Unreachable peers skipped", `${fmtNum(g("dead_peer_skips"))} attempts saved · ${fmtNum(g("dead_peers_marked"))} marked · ${fmtNum(lv.dead_peers || 0)} remembered now`,
+     "Addresses that did not connect (no answer in time, refused, no route) are skipped by every probe for a while (Admin → Settings: Skip unreachable peers for)"],
     ["Metadata probes where nobody accepted", fmtPct(g("fail_noconnect"), g("metadata_ok") + g("fail_nopeers") + g("fail_noconnect") + g("fail_nometa")),
      "Share of the finished metadata probes where every connection attempt failed"],
   ];
@@ -396,9 +405,9 @@ function deadTable(d) {
     .sort((x, y) => y.v - x.v);
   return h("div", { class: "stack" },
     h("dl", { class: "facts" },
-      h("dt", { title: "Torrents removed by the dead-torrent purge since 4.12" }, "Removed as dead"), h("dd", null, fmtNum(c.dead_purged || 0)),
+      h("dt", { title: "Torrents removed by the dead-torrent purge (" + (d.wt || "total") + ")" }, "Removed as dead"), h("dd", null, fmtNum(c.dead_purged || 0)),
       h("dt", { title: "What is left of them: name, size, dates (their page answers \"removed\")" }, "Tombstones"), h("dd", null, fmtNum(d.tomb)),
-      h("dt", { title: "Removed as dead, then found in the DHT again and indexed again" }, "Came back"), h("dd", null, fmtNum(c.revived || 0))),
+      h("dt", { title: "Removed as dead, then found in the DHT again and indexed again (" + (d.wt || "total") + ")" }, "Came back"), h("dd", null, fmtNum(c.revived || 0))),
     rows.length ? UI.bars(rows, v => fmtDec(v) + " d", { wideLabel: false }) : UI.note("No dead torrent removed yet: the average life by category (from indexing to the last sign of life) appears here."));
 }
 function topTable(rows) {
@@ -411,18 +420,20 @@ function topTable(rows) {
 }
 const TIER_LABEL = { raw: "10 s · last 24 h", m5: "5 min · last 30 days" };
 function lifeTable(life, a, st) {
-  const days = Math.max((Date.now() / 1000 - life.first_start) / 86400, 1 / 24);
+  const w = win(a), wt = winText(a) || "since the start", days = Math.max(w.days || 0, 1 / 24);
   const downs = life.downtimes_30d || [];
+  const disc = w.hashes_discovered || 0;
   const rows = [
     ["Running version", st && st.version ? "v" + st.version : "—"],
+    ["Window", a.window ? (a.window.days >= 29.5 ? `the last 30 days (from ${fmtDateTime(a.window.from)})` :
+      `since ${fmtDateTime(a.window.from)} (${fmtDur(a.window.days * 86400)}: the counts reach 30 days once the service has run that long)`) : "—"],
     ["Availability (30 d)", life.availability_30d == null ? "—" : `${fmtDec(life.availability_30d)} % · up ${fmtDur(life.uptime_30d)} of ${fmtDur(life.window_30d)} · this session ${fmtDur(life.session_uptime || 0)}`],
     ["Stops (30 d)", downs.length ? h("ul", { class: "plain" }, downs.slice(0, 8).map(([f, t, s]) => h("li", null, `${fmtDateTime(f)} → ${fmtDateTime(t)} (${fmtDur(s)})`)),
       downs.length > 8 ? h("li", { class: "muted" }, `… and ${downs.length - 8} more`) : null) : "none"],
-    ["First start", fmtDateTime(life.first_start) + ` (${fmtDur(Date.now() / 1000 - life.first_start)} ago)`],
-    ["Cumulative traffic", `↓ ${fmtBytes(life.rx_bytes)} · ↑ ${fmtBytes(life.tx_bytes)} (average ${fmtRate((life.rx_bytes + life.tx_bytes) / Math.max(life.uptime_total, 1))})`],
-    ["Torrents indexed", `${fmtNum(a.torrents)} (${fmtNum(a.torrents / days)}/day on average)`],
-    ["Infohashes discovered", `${fmtNum(a.hashes_discovered)} (${fmtNum(a.hashes_discovered / days)}/day) · ${fmtDec(a.torrents / Math.max(a.hashes_discovered, 1) * 100)} % ended up indexed`],
-    ["Unique seen (estimate ±1 %)", `≈ ${fmtNum(life.nodes_unique)} DHT nodes · ≈ ${fmtNum(life.peers_unique)} peers`],
+    ["Traffic", `↓ ${fmtBytes(w.rx_bytes || 0)} · ↑ ${fmtBytes(w.tx_bytes || 0)} (${wt}; average ${fmtRate(((w.rx_bytes || 0) + (w.tx_bytes || 0)) / (days * 86400))})`],
+    ["Torrents indexed (30 d)", w.indexed != null ? `${fmtNum(w.indexed)} (${fmtNum(w.indexed / 30)}/day) · ${fmtNum(a.torrents)} in the index` : fmtNum(a.torrents)],
+    ["Infohashes discovered", `${fmtNum(disc)} (${wt}; ${fmtNum(disc / days)}/day)` + (disc && w.indexed != null && days >= 29.5 ? ` · ${fmtDec(w.indexed / disc * 100)} % ended up indexed` : "")],
+    ["Unique seen (estimate ±2 %)", `≈ ${fmtNum(w.nodes_seen || 0)} DHT nodes · ≈ ${fmtNum(w.peers_seen || 0)} peers (${wt})`],
     ["Health evidence", `crawler connected to ${fmtNum(a.health_reached || 0)} · a tracker answered for ${fmtNum(a.health_verified)} of ${fmtNum(a.torrents)} torrents`],
     ...Object.entries(life.coverage || {}).map(([k, v]) => ["History " + (TIER_LABEL[k] || k), v.points ? `${fmtNum(v.points)} points · since ${fmtDateTime(v.from)}` : "no data yet"]),
   ];
@@ -445,7 +456,7 @@ function coverage(c, lv) {
       (lv.refresh_target != null ? ` · ${fmtNum(lv.refresh_target)} of ${fmtNum(lv.max_probes_now)} probe slots re-scan now (${fmtDec((lv.refresh_share_now || 0) * 100)} %: the share grows while scans are overdue)` : "") +
       (lv.rescan_batch != null ? ` · ${fmtNum(lv.refresh_probes || 0)} re-scans running, ${fmtNum(lv.rescan_lined_up || 0)} lined up (up to ${fmtNum(lv.rescan_batch)} per pass every ${lv.rescan_refill_s} s; last pass ${fmtNum(lv.rescan_pass_ms || 0)} ms, ${fmtNum(lv.rescan_pass_picked || 0)} picked)` : "") +
       (c.light_scans ? ` · ${fmtNum(c.light_scans)} light tracker-only refreshes (batch scrape) of dead, quiet and unanswered torrents` : "")) : null,
-    UI.note(`${fmtNum(c.last_24h)} torrents scanned in the last 24 h · ${fmtNum(c.done)} scans counted since 4.5. ` +
+    UI.note(`${fmtNum(c.last_24h)} torrents scanned in the last 24 h · ${fmtNum(c.done_30d != null ? c.done_30d : c.done)} scans ${c.window_text || "in total"}. ` +
       "A scan looks the swarm up in the DHT (peers + a BEP 33 seeders estimate) and connects to the peers until the lookup ends (≥ 6 s); only peers that accept the connection count. " +
       "Torrents nobody answers are spaced out (12 h → 3 d)." + (c.backfilled ? "" : " Filling the confirmed figures of the existing catalogue…")));
 }

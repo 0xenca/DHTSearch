@@ -44,6 +44,12 @@ _S = [
      "Longest wait for metadata; the effective timeout adapts to recent successes (≥ 30 s)."),
     ("nopeer_giveup", int, 0, 600, "Crawler", "live", None, "nopeer_giveup", "Give up without peers (s)",
      "Abandon a probe that has no candidate peer at all after this many seconds (0 = never)."),
+    ("dead_peer_min", int, 0, 1440, "Crawler", "live", None, "dead_peer_min", "Skip unreachable peers for (min)",
+     "An address that did not connect (no answer in time, refused, no route) is skipped by every probe for this many "
+     "minutes: connection attempts go to peers that may answer. 0 = off (every probe tries every address)."),
+    ("dead_peers_max", int, 1000, 1000000, "Crawler", "live", None, "dead_peers_max", "Unreachable peers remembered",
+     "How many unreachable addresses are remembered in total (split among the workers; the oldest are forgotten first). "
+     "About 200 bytes each: 60 000 ≈ 12 MB. Kept in memory only."),
     ("refresh_share", float, 0.0, 0.9, "Health scans", "live", None, "refresh_share", "Re-scan share (base)",
      "Share of probe slots for health re-scans while almost nothing is overdue."),
     ("refresh_share_max", float, 0.0, 0.9, "Health scans", "live", None, "refresh_share_max", "Re-scan share (max)",

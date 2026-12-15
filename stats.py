@@ -5,6 +5,8 @@ PERSISTENT statistics (survive restarts and deployments).
   · lifetime totals                 -> stats.json  (uptime, sessions, cumulative traffic)
   · unique items seen (peers, nodes)-> stats.json  (HyperLogLog: ~0.8 % error, fixed size, unbounded)
   · uptime of the last 30 days      -> stats.json  (life.runs: [start, end] of every stretch the service was running)
+  · the last 30 days (5.5)          -> stats.json  (days: the counters, sources and traffic at the start of each UTC day;
+                                       hll_days: unique nodes/peers of each day) -> window_30d(): totals of the last 30 days
   · history in 2 resolutions        -> history_raw.jsonl (10 s · 24 h), history_m5.jsonl (5 min · 30 d)
     (4.5 retired history_h1.jsonl, 1 h · 2 years: analytics show 30 days at most; the file is deleted on start)
 
@@ -34,6 +36,9 @@ TIERS = (("raw", 10, 24 * 3600), ("m5", 300, HISTORY_MAX))
 UPTIME_WINDOW = 30 * 86400       # availability is measured over the last 30 days (long planned stops are forgotten)
 RUN_GAP = 120                    # s without a tick = the process was stopped/suspended: a new run starts
 RUNS_MAX = 5000
+WINDOW = 30 * 86400              # 5.5: the analytics totals cover the last 30 days (not "since the first start")
+WINDOW_DAYS = WINDOW // 86400
+DAY_HLL_P = 12                   # unique nodes/peers of one UTC day: 4 KiB each (~1.6 %); the union of 30 days = the 30-day figure
 log = logging.getLogger("stats")
 _POW = [2.0 ** -i for i in range(80)]
 FIELDS = ("t",) + GAUGES + CUMULATIVE + ("rxb", "txb")
@@ -43,6 +48,10 @@ _NAN = float("nan")
 
 def _num(v):
     return int(v) if v.is_integer() and abs(v) < 2 ** 53 else v
+
+
+def _hash64(item: str) -> int:
+    return int.from_bytes(hashlib.blake2b(item.encode("utf-8", "ignore"), digest_size=8).digest(), "big")
 
 
 class Tier:
@@ -127,7 +136,9 @@ class HLL:
         self._cache = (0.0, 0)
 
     def add(self, item: str):
-        h = int.from_bytes(hashlib.blake2b(item.encode("utf-8", "ignore"), digest_size=8).digest(), "big")
+        self.add_hash(_hash64(item))
+
+    def add_hash(self, h: int):
         idx = h >> (64 - self.p)
         w = h & ((1 << (64 - self.p)) - 1)
         rank = (64 - self.p) - w.bit_length() + 1
@@ -146,6 +157,15 @@ class HLL:
             est = m * math.log(m / zeros)
         self._cache = (now, int(round(est)))
         return self._cache[1]
+
+    @classmethod
+    def union(cls, hlls, p):
+        """One HLL counting every item of `hlls` (same p): the register-wise maximum."""
+        u = cls(p)
+        for x in hlls:
+            if x.p == p:
+                u.reg = bytearray(map(max, u.reg, x.reg))
+        return u
 
     def to_b64(self) -> str:
         return base64.b64encode(zlib.compress(bytes(self.reg), 6)).decode("ascii")
@@ -303,6 +323,15 @@ class Stats:
         self._last_tick = self.session_start
         self.hll_peers = HLL.from_b64(st["hll_peers"]) if st.get("hll_peers") else HLL()
         self.hll_nodes = HLL.from_b64(st["hll_nodes"]) if st.get("hll_nodes") else HLL()
+        # 5.5: the last 30 days. days = [{"t", "c": counters, "s": sources, "rx", "tx"}] at the start of each UTC day (first
+        # one: the first start of 5.5); hll_days = {day number: [nodes, peers]}. Older versions ignore both keys.
+        self.days = [m for m in st.get("days") or () if isinstance(m, dict) and isinstance(m.get("t"), (int, float))]
+        self.day_hll = {}
+        for k, v in (st.get("hll_days") or {}).items():
+            if str(k).isdigit() and isinstance(v, list) and len(v) == 2:
+                self.day_hll[int(k)] = [HLL.from_b64(v[0], DAY_HLL_P), HLL.from_b64(v[1], DAY_HLL_P)]
+        self._today = None                                 # (day number, nodes HLL, peers HLL) of the current UTC day
+        self._win_cache = (0.0, None)
 
         # history. raw (10 s, 24 h) is APPENDED to history_raw.jsonl (it used to be rewritten whole every minute:
         # ~3 GB/day of writes); older formats: history_raw.json, or stats.json["history"]
@@ -340,6 +369,7 @@ class Stats:
         self._init_runs()
         if session:
             self.life["runs"].append([int(self.session_start), int(self.session_start)])
+            self._roll_day(self.session_start)
 
     def _init_runs(self):
         """life.runs: when the service was running in the last 30 days. Missing (upgrade from <= 4.4): rebuilt from
@@ -457,6 +487,56 @@ class Stats:
                 out[name] = {"points": len(d), "from": _num(d.t(0)) if len(d) else None, "to": _num(d.t(len(d) - 1)) if len(d) else None}
             return out
 
+    # ---------------------------------------------------------- the last 30 days (5.5)
+    def _roll_day(self, now):
+        """At the first tick of each UTC day: a mark of the counters (the 30-day totals subtract the oldest mark of the
+        window) and a new pair of daily HLLs; marks and HLLs older than the window are dropped."""
+        day = int(now // 86400)
+        if self._today is None or self._today[0] != day:
+            pair = self.day_hll.get(day)
+            if pair is None:
+                pair = self.day_hll[day] = [HLL(DAY_HLL_P), HLL(DAY_HLL_P)]
+            for k in [k for k in self.day_hll if k <= day - WINDOW_DAYS or k > day]:
+                del self.day_hll[k]
+            self._today = (day, pair[0], pair[1])
+        if not self.days or int(self.days[-1]["t"] // 86400) != day:
+            self.days.append({"t": int(now), "c": dict(self.counters), "s": dict(self.sources),
+                              "rx": int(self.life["rx_bytes"]), "tx": int(self.life["tx_bytes"])})
+            self.days = [m for m in self.days if m["t"] >= now - WINDOW - 86400][-(WINDOW_DAYS + 2):]
+            self._win_cache = (0.0, None)
+
+    def window_30d(self, now=None):
+        """Totals of the last 30 days: counters and sources (current − the oldest daily mark inside the window), traffic,
+        unique nodes and peers (union of the daily HLLs). `from` = where the window starts: later than 30 days ago until
+        5.5 has run that long (the web then says "since <date>")."""
+        now = now or time.time()
+        with self.lock:
+            at, cached = self._win_cache
+            if cached is not None and now - at < 30:
+                return cached
+            base = next((m for m in self.days if m["t"] >= now - WINDOW), self.days[-1] if self.days else None)
+            if base is None:                               # offline tools: no marks, the window is empty
+                base = {"t": int(now), "c": dict(self.counters), "s": dict(self.sources),
+                        "rx": self.life["rx_bytes"], "tx": self.life["tx_bytes"]}
+
+            def diff(cur, old):
+                out = {}
+                for k, v in cur.items():
+                    d = v - (old.get(k) or 0)
+                    if d > 0:
+                        out[k] = d
+                return out
+            day = int(now // 86400)
+            days = [v for k, v in self.day_hll.items() if day - WINDOW_DAYS < k <= day]
+            out = {"from": int(base["t"]), "days": round(max(now - base["t"], 0) / 86400, 2),
+                   "counters": diff(self.counters, base.get("c") or {}), "sources": diff(self.sources, base.get("s") or {}),
+                   "rx_bytes": max(int(self.life["rx_bytes"]) - int(base.get("rx") or 0), 0),
+                   "tx_bytes": max(int(self.life["tx_bytes"]) - int(base.get("tx") or 0), 0),
+                   "nodes_unique": HLL.union((x[0] for x in days), DAY_HLL_P).count() if days else 0,
+                   "peers_unique": HLL.union((x[1] for x in days), DAY_HLL_P).count() if days else 0}
+            self._win_cache = (now, out)
+            return out
+
     # ---------------------------------------------------------- lifetime totals
     def tick(self):
         now = time.time()
@@ -464,6 +544,7 @@ class Stats:
         self._last_tick = now
         if not self.session:
             return
+        self._roll_day(now)
         runs = self.life["runs"]
         if 0 < dt < RUN_GAP:                              # if the process was stopped, that gap is not counted
             self.life["uptime_s"] += dt
@@ -480,10 +561,18 @@ class Stats:
 
     def note_peer(self, ip: str):
         if ip:
-            self.hll_peers.add(ip)
+            h = _hash64(ip)
+            self.hll_peers.add_hash(h)
+            t = self._today
+            if t is not None:
+                t[2].add_hash(h)
 
     def note_node(self, addr: str):
-        self.hll_nodes.add(addr)
+        h = _hash64(addr)
+        self.hll_nodes.add_hash(h)
+        t = self._today
+        if t is not None:
+            t[1].add_hash(h)
 
     def snapshot(self):
         with self.lock:
@@ -524,7 +613,8 @@ class Stats:
                 life = dict(self.life, runs=[list(r) for r in self.life["runs"]])
                 meta = {"counters": dict(self.counters), "sources": dict(self.sources), "life": life,
                         "first_start": self.life["first_start"], "hll_peers": self.hll_peers.to_b64(),
-                        "hll_nodes": self.hll_nodes.to_b64()}
+                        "hll_nodes": self.hll_nodes.to_b64(), "days": [dict(m) for m in self.days],
+                        "hll_days": {str(k): [v[0].to_b64(), v[1].to_b64()] for k, v in self.day_hll.items()}}
                 self._last_flush["meta"] = now
                 for f in self._files.values():
                     f.flush()

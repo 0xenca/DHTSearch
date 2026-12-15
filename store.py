@@ -2124,7 +2124,8 @@ class Store:
             hidden_docs = self.hidden_docs()
         C = self.cols.c
         age_edges = np.array([lim for _, lim in AGE_BUCKETS[:-1]], np.float64)
-        n_live = n_files = n_ver = n_conf = sum_size = sum_sd = sum_pe = no_seeds = scans_24h = 0
+        n_live = n_files = n_ver = n_conf = sum_size = sum_sd = sum_pe = no_seeds = scans_24h = indexed_30d = 0
+        win = self.stats.window_30d(now)                               # 5.5: totals of the last 30 days
         states = np.zeros(len(STATES), np.int64)
         nb = len(CHECK_BUCKETS)
         matrix = np.zeros(len(STATES) * nb, np.int64)                 # health state x age of the last scan
@@ -2169,6 +2170,7 @@ class Store:
             del stl, ck, never, bk, due, iv, over, soon, conf
             seed_b += np.bincount(np.searchsorted(_SEED_EDGES, sdv, side="left"), minlength=len(SEED_BUCKETS))
             age = now - C["indexed_at"][live].astype(np.float64)
+            indexed_30d += int((age < 30 * 86400).sum())
             age_b += np.bincount(np.searchsorted(age_edges, age, side="right"), minlength=len(AGE_BUCKETS))
             size = C["size"][live]
             sum_size += int(size.sum())
@@ -2222,6 +2224,14 @@ class Store:
         snap = self.stats.snapshot()
         data["life"] = snap
         data["nodes_seen"], data["peers_seen"] = snap["nodes_unique"], snap["peers_unique"]
+        wc = win["counters"]
+        data["window"] = {"from": win["from"], "days": win["days"], "counters": wc,
+                          "sources": [{"name": k, "count": v} for k, v in Counter(win["sources"]).most_common()],
+                          "rx_bytes": win["rx_bytes"], "tx_bytes": win["tx_bytes"],
+                          "nodes_seen": win["nodes_unique"], "peers_seen": win["peers_unique"],
+                          "indexed": indexed_30d,              # live torrents indexed in the last 30 days (columns: exact)
+                          "hashes_discovered": wc.get("hashes_new", 0), "hashes_dropped": wc.get("stale_dropped", 0),
+                          "checks": wc.get("health_checks", 0), "light_scans": wc.get("light_scans", 0)}
         data["file_index"] = {"docs": self.index.indexed_upto(), "backlog": max(self.cols.n - self.index.indexed_upto(), 0),
                               "bytes": self.index.stats()["bytes"]}
         self._analytics_cache = (now, data)

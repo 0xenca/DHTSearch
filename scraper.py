@@ -29,6 +29,7 @@ import threading
 import time
 import urllib.parse
 
+from pyengine.trackers import BatchSize
 from textutil import set_magnet_trackers
 
 log = logging.getLogger("scraper")
@@ -59,6 +60,10 @@ def udp_trackers(urls, stats=None):
     return out
 
 
+class ErrorAnswer(OSError):
+    """The tracker answered with an error message (BEP 15 action 3): it is up, it did not like the request."""
+
+
 def scrape_packet(cid, txid, ihs):
     return struct.pack(">QII", cid, 2, txid) + b"".join(ihs)
 
@@ -71,7 +76,7 @@ def parse_scrape(data, n):
 
 class Tracker:
     __slots__ = ("url", "host", "port", "addr", "dns_at", "sock", "cid", "cid_at", "fails", "rest_until",
-                 "ok", "err", "last_error", "next_at", "ok_at", "rests", "since")
+                 "ok", "err", "last_error", "next_at", "ok_at", "rests", "since", "size")
 
     def __init__(self, url):
         u = urllib.parse.urlsplit(url)
@@ -83,6 +88,7 @@ class Tracker:
         self.last_error = ""
         self.next_at = 0.0
         self.ok_at, self.rests, self.since = 0.0, 0, 0.0
+        self.size = BatchSize()             # 5.5: hashes per packet for this tracker (smaller after "too many torrents")
 
     def resolve(self, now):
         if self.addr is None or now - self.dns_at > DNS_TTL:
@@ -154,7 +160,7 @@ def exchange(reqs, timeout, clock=time.time):
             if tid != txid:
                 continue                                   # late answer of an older round: ignore
             if act == 3:
-                out[t] = OSError("tracker error: " + data[8:].decode("utf-8", "replace")[:100])
+                out[t] = ErrorAnswer("tracker error: " + data[8:].decode("utf-8", "replace")[:100])
             elif act == action:
                 out[t] = data
             else:
@@ -273,7 +279,8 @@ class BatchScraper(threading.Thread):
         return [t for t in ts if t.cid is not None]
 
     def scrape(self, ihs_hex):
-        """Asks every usable tracker about these hashes (≤ BATCH). Returns {ih: (max seeders, max leechers, trackers)}."""
+        """Asks every usable tracker about these hashes (≤ BATCH; each tracker about the first ones its BatchSize takes).
+        Returns {ih: (max seeders, max leechers, trackers)}."""
         ihs_hex = list(ihs_hex)[:BATCH]
         if not ihs_hex:
             return {}
@@ -282,20 +289,27 @@ class BatchScraper(threading.Thread):
         if not ts:
             return {}
         ihs = [bytes.fromhex(x) for x in ihs_hex]
-        reqs = {}
+        reqs, asked = {}, {}
         for t in ts:
             txid = random.getrandbits(32)
-            reqs[t] = (scrape_packet(t.cid, txid, ihs), 2, txid)
+            asked[t] = n = min(t.size.n, len(ihs))
+            reqs[t] = (scrape_packet(t.cid, txid, ihs[:n]), 2, txid)
             t.next_at = now + 1.0 / max(self.pps, 0.01)
         res = exchange(reqs, self.timeout, self.clock)
         now = self.clock()
         agg = {}
         for t, r in res.items():
+            if isinstance(r, ErrorAnswer) and t.size.refused(asked[t]):
+                t.err += 1                              # too many hashes for it: smaller packets, not a failure
+                t.last_error = f"{str(r)[:80]} (now {t.size.n} hashes per packet)"
+                self.store.counters["batch_scrape_shrunk"] += 1
+                continue
             if isinstance(r, Exception):
                 t.failed(now, r)
                 continue
             t.answered(now)
-            for ih, (sd, _done, lc) in zip(ihs_hex, parse_scrape(r, len(ihs))):
+            t.size.answered(asked[t])
+            for ih, (sd, _done, lc) in zip(ihs_hex, parse_scrape(r, asked[t])):
                 a = agg.get(ih)
                 agg[ih] = (sd, lc, 1) if a is None else (max(a[0], sd), max(a[1], lc), a[2] + 1)
         return agg
@@ -329,7 +343,7 @@ class BatchScraper(threading.Thread):
                 "trackers": [{"url": t.url, "ok": t.ok, "err": t.err, "resting": now < t.rest_until,
                               "rest_until": int(t.rest_until) if now < t.rest_until else 0,
                               "ok_at": int(t.ok_at), "answering": t.healthy(now), "since": int(t.since),
-                              "last_error": t.last_error} for t in self.trackers.values()]}
+                              "last_error": t.last_error, "batch": t.size.n} for t in self.trackers.values()]}
 
     def refresh_trackers(self):
         """The list in use changed (admin panel): take it at the next round instead of within a minute."""

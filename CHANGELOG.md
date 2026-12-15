@@ -2,6 +2,27 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 5.5.0 — 2026-12-15
+
+Unreachable peers, trackers that refuse big scrapes, deleting trackers, and analytics over the last 30 days.
+- **Unreachable peers are remembered** (`pyengine/engine.py`): an address whose outgoing connection timed out, was refused or had
+  no route is skipped by every probe for *Skip unreachable peers for* minutes (`dead_peer_min`, 30, 0 = off), without spending a
+  connection attempt; *Unreachable peers remembered* (`dead_peers_max`, 60,000 in total, split among the workers, oldest
+  forgotten first; ~200 bytes each, memory only). Both live in Admin → Settings → Crawler; also `--dead-peer-min`,
+  `--dead-peers-max`. Counters `dead_peers_marked`, `dead_peer_skips`; live `dead_peers`; Analytics → *Peer connections*.
+- **Scrape packet size per tracker** (`scraper.py`, `pyengine/trackers.py` `BatchSize`): a tracker that answers a scrape of many
+  hashes with an error (e.g. "Exceeded maximum number of torrents in scrape request") gets half as many next time instead of
+  failing and resting; that size − 1 becomes its ceiling, and after 200 answers it tries a quarter more. Counter
+  `batch_scrape_shrunk`; Admin → Trackers shows *Per packet*.
+- **Delete trackers** in Admin → Trackers: a *Delete* button per row takes it out of the list and out of the table (then Save).
+- **Analytics over the last 30 days**, not since the first start or since a version: `stats.json` keeps a mark of the counters,
+  sources and traffic at the start of each UTC day (`days`) and the unique nodes/peers of each day (`hll_days`, 4 KiB HLLs);
+  `/api/stats` `analytics.window` = counters, sources, traffic, unique nodes/peers of the window, torrents indexed in the last
+  30 days, infohashes discovered/dropped, scans. The KPIs, the indexing breakdowns, *How infohashes are discovered*, *Dead
+  torrents*, *Peer connections*, the scan coverage note and the home page use them; *All-time record* is now *The last 30
+  days*. Until 5.5 has run 30 days the window starts at its first start and the web says "since <date>". Older versions ignore
+  the new keys.
+
 ## 5.4.0 — 2026-12-15
 
 BEP 51 sampling learns which DHT nodes answer it. In production the own engine got ~1 answer per 20 `sample_infohashes`

@@ -147,4 +147,43 @@ w._last_tick -= 30; w.tick(); assert len(w.life["runs"]) == 1 and w.life["runs"]
 w._last_tick -= 600; w.tick(); assert len(w.life["runs"]) == 2
 w.close(); assert json.load(open(d8 + "/stats.json"))["life"]["runs"], "persisted in stats.json"
 print("availability over 30 days, downtimes, rebuild from the 5-min history, sessions/suspensions: OK")
+
+# --- 5.5: totals of the last 30 days (daily marks of the counters + daily HLLs), not since the first start
+d9 = tempfile.mkdtemp(); w9 = Stats(d9); now9 = time.time()
+assert len(w9.days) == 1 and abs(w9.days[0]["t"] - now9) < 5, "first start of 5.5: the window starts now"
+w9.counters["metadata_ok"] += 7; w9.sources["bep51"] += 3; w9.add_traffic(1000, 500)
+w9.note_node("192.0.2.1:6881"); w9.note_node("192.0.2.2:6881"); w9.note_node("192.0.2.1:6881"); w9.note_peer("198.51.100.7")
+win9 = w9.window_30d()
+assert win9["counters"] == {"metadata_ok": 7} and win9["sources"] == {"bep51": 3} and win9["days"] < 0.01, win9
+assert (win9["rx_bytes"], win9["tx_bytes"], win9["nodes_unique"], win9["peers_unique"]) == (1000, 500, 2, 1), win9
+w9.counters["metadata_ok"] += 1
+assert w9.window_30d()["counters"]["metadata_ok"] == 7, "cached for 30 s"
+w9.close()
+w9b = Stats(d9); w9b._win_cache = (0.0, None)
+assert len(w9b.days) == 1 and w9b.window_30d()["counters"] == {"metadata_ok": 8} and w9b.window_30d()["nodes_unique"] == 2, \
+    "marks and daily HLLs survive a restart (stats.json keys days / hll_days)"
+w9b.close()
+# marks older than the window are dropped; the oldest mark inside it is the base; daily HLLs are united
+D9 = 86400; t9 = int(time.time()); day9 = t9 // D9
+h_old, h_a, h_b = HLL(S.DAY_HLL_P), HLL(S.DAY_HLL_P), HLL(S.DAY_HLL_P)
+h_old.add("203.0.113.9:1"); h_a.add("203.0.113.1:1"); h_b.add("203.0.113.2:1"); h_b.add("203.0.113.1:1")
+e = HLL(S.DAY_HLL_P).to_b64()
+json.dump({"counters": {"x": 60, "y": 5}, "sources": {"get_peers": 9}, "first_start": t9 - 90 * D9,
+           "life": {"first_start": t9 - 90 * D9, "uptime_s": 80 * D9, "rx_bytes": 900, "tx_bytes": 90, "repaired": True},
+           "days": [{"t": t9 - 40 * D9, "c": {"x": 1}, "s": {}, "rx": 0, "tx": 0},
+                    {"t": t9 - 29 * D9, "c": {"x": 10, "y": 9}, "s": {"get_peers": 4}, "rx": 100, "tx": 10},
+                    {"t": t9 - D9, "c": {"x": 50}, "s": {}, "rx": 800, "tx": 80}],
+           "hll_days": {str(day9 - 40): [h_old.to_b64(), e], str(day9 - 3): [h_a.to_b64(), e], str(day9 - 1): [h_b.to_b64(), e]}},
+          open(d9 + "/stats.json", "w"))
+w10 = Stats(d9); wn = w10.window_30d()
+assert [int(m["t"]) for m in w10.days][:2] == [t9 - 29 * D9, t9 - D9] and len(w10.days) == 3, "the 40-day-old mark is gone; today's added"
+assert wn["counters"] == {"x": 50} and wn["sources"] == {"get_peers": 5} and 28.9 < wn["days"] < 29.1, wn
+assert (wn["rx_bytes"], wn["tx_bytes"]) == (800, 80) and wn["nodes_unique"] == 2, ("union of the daily HLLs inside the window", wn)
+assert day9 - 40 not in w10.day_hll and day9 in w10.day_hll, "daily HLLs older than 30 days are dropped"
+w10.close()
+# offline tools (session=False) keep the marks and add none
+w11 = Stats(d9, session=False); assert len(w11.days) == 3 and w11.window_30d()["counters"] == {"x": 50}; w11.close()
+assert len(json.load(open(d9 + "/stats.json"))["days"]) == 3
+u = HLL.union([h_a, h_b], S.DAY_HLL_P); assert u.count() == 2 and HLL.union([], 14).count() == 0
+print("last 30 days: marks, window, daily unique nodes/peers, persistence: OK")
 print("ALL OK (stats)")

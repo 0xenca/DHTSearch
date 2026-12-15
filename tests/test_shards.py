@@ -33,6 +33,8 @@ def main():
                       "max_probes": 10, "probe_timeout": 90}, 2, 3)
     assert c["port"] == 6883 and c["state_file"] == "/d/dht_state-2.bin" and c["connection_speed"] == 30
     assert S.worker_cfg({"port": 6881, "data_dir": "/d"}, 0, 3)["state_file"] == "/d/dht_state.bin", "worker 0 keeps the old file"
+    assert S.worker_cfg({"port": 6881, "data_dir": "/d", "dead_peers_max": 60000}, 5, 6)["dead_peers_max"] == 10000, \
+        "5.5: the unreachable-peer memory is a total split among the workers"
     assert c["connections_limit"] == 1000 and c["sample_qps"] == 2.0 and c["max_probes"] == 3 and c["probe_timeout"] == 90
     shard = [S.node_shard(f"10.0.{i // 250}.{i % 250}:6881", 4) for i in range(4000)]
     assert all(700 < shard.count(k) < 1300 for k in range(4)), "BEP 51 nodes split evenly"

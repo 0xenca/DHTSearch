@@ -71,7 +71,7 @@ CI (`.github/workflows/tests.yml`) installs `requirements.txt` and runs every `t
 | `records.py` | Health rules for one torrent as a dict: `STATES`, `REFRESH_INTERVAL`, `health_state`, `apply_health`, confirmed figures |
 | `search.py` | Query parser/operators, filters, sorting, ranking, facets, related; works on whole columns |
 | `segindex.py` | Log-structured inverted index on disk (`data/index/`) |
-| `stats.py` | Persistent counters, history tiers (`raw` 10 s · 24 h, `m5` 5 min · 30 d), HyperLogLog, uptime runs / 30-day availability |
+| `stats.py` | Persistent counters, history tiers (`raw` 10 s · 24 h, `m5` 5 min · 30 d), HyperLogLog, uptime runs / 30-day availability, last-30-days totals (`window_30d`, 5.5) |
 | `admin.py`, `hiderules.py`, `aimod.py`, `peers.py` | Admin panel API (opened with Ctrl+Alt+A or `/#admin`) (incl. `/config`, `/config/reset`, `/password`, `/restart`, `/trackers`, `/trackers/test`; `restart_soon()` shared with the automatic compaction), hide rules, AI moderation (local llama.cpp model), peers per torrent |
 | `settings.py` | Panel settings: `SPEC` (type, range, group, apply, env, CLI dest), `check`/`consistency_problem`/`password_problem` (problems as values; the admin API returns these, never `str(exception)`) wrapped by `validate`/`check_consistency`/`set_password` (raise), `settings.json`, password hash, auto-tune log, `Manager` (effective values, live apply, update/reset, describe) |
 | `advisor.py` | Suggestions, forecast, scaling table and auto-tune from a snapshot dict (pure functions + `Advisor.tick` called by the memory guard thread) |
@@ -149,7 +149,11 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   empty lap); `store.update_light` → `_apply_light` (claims, health_at, src; never history, confirmed figures or checked_at).
   5.2: a tracker that fails `FAIL_REST` 3 times rests `FAIL_STEPS` 10 min → 1 h → 6 h (also `pyengine/trackers.py`), one answer resets it;
   `answered(now)` gates scrapes, `healthy(now)` (answer < `HEALTHY_S` 24 h) feeds `set_magnet_trackers(healthy=)` from `snapshot()`;
-  `refresh_trackers()` re-reads the list at once (live setting); snapshot rows carry `rest_until`, `ok_at`, `answering`, `since`.
+  `refresh_trackers()` re-reads the list at once (live setting); snapshot rows carry `rest_until`, `ok_at`, `answering`, `since`, `batch`.
+  5.5: packet size per tracker = `pyengine.trackers.BatchSize` (also the engine `Client`, `batch(url)`, `_flush_scrapes` chunks per
+  tracker): an error answer (`scraper.ErrorAnswer` / `trackers.TrackerAnswer`, BEP 15 action 3) to a scrape of `asked` > `BATCH_MIN` 8
+  hashes → n = asked // 2, cap = asked − 1, NOT a failure (no rest; `err` + `last_error`, counter `batch_scrape_shrunk`); after
+  `BATCH_GROW` 200 full answers n += n // 4 ≤ cap. Memory only.
 - `checks.demand_per_h` (Σ 3600 / interval), `rate_per_h`, `light_scans` in analytics; live: `refresh_share_now`, `refresh_target`,
   `max_probes_now`, `probe_timeout_now`, `cpu`, `cpu_pct`, `cpu_cores`, `loop_ms`, `cpu_brake`, `batch_scrape`.
 - Installer sizing (`detect_cores`, `suggest_sizing`, `in_range` between the `# --- sizing` markers, tested by
@@ -161,6 +165,16 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
 - History gauges include `cpu`, `cpu_cores`, `loop_ms` (4.6); Indexing cards "Metadata success by queue", "Time until the metadata
   arrived", "Why probes end without metadata" read cumulative counters (`probes_X`, `metadata_ok_X`, `meta_t_*`, `fail_*`).
 - History ranges are capped at 30 days (`stats.HISTORY_MAX`); the UI range buttons go 15 min … 30 d.
+- **Totals are of the last 30 days (5.5), never "since the start" or "since version X"** in the UI: `Stats.days` (stats.json key
+  `days`) = a mark `{t, c: counters, s: sources, rx, tx}` at the first tick of each UTC day (`_roll_day`, from `tick()`; first one at the
+  first start of 5.5; kept ≥ now − 31 d) and `Stats.day_hll` (key `hll_days`, {day number: [nodes, peers]} HLL p=`DAY_HLL_P` 12, the
+  last `WINDOW_DAYS` 30; `note_node`/`note_peer` hash once (`_hash64`) into the lifetime and today's HLL). `window_30d(now)` (cached
+  30 s) = counters/sources minus the oldest mark with t ≥ now − 30 d (negatives dropped), traffic, `HLL.union` of the daily HLLs;
+  `from`/`days` say where it starts. `Store.analytics()["window"]`: counters, sources (list), rx/tx, nodes_seen/peers_seen, `indexed`
+  (live docs with indexed_at in the last 30 d, from the columns), hashes_discovered/dropped, checks, light_scans. `stats.js`:
+  `win(a)`, `wc(a)` (falls back to lifetime `counters` when an old server has no window), `winText(a)` ("last 30 days" or "since
+  <date>"); a new analytics figure built on counters uses `wc(a)`. The demo inserts a mark 30 days back. Lifetime `counters`,
+  `sources`, `life.*` stay in the API (advisor, tools).
 - `life.runs` = `[[start, end], …]` ranges the service was running (a gap > `RUN_GAP` 120 s is a stop), pruned to 30 days;
   `runs_since` marks since when they are known (rebuilt from `m5`/`raw` history the first time). `uptime_30d()` gives
   `availability_30d`, `uptime_30d`, `window_30d`, `downtimes_30d`, `outages_30d`; the running session's range reaches "now".
@@ -303,9 +317,18 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   `conn_<utp|tcp>_<ok|fail>` (outgoing), live `<kind>_ok`. `Stream.read_exactly` is safe to time out and retry (partial data stays buffered).
   `Stream.write` drops writes when the writer `is_closing()` (5.2.1: asyncio logs every write to a lost TCP transport) and never
   raises: `Job.meta_released` calls `_maybe_fetch` on OTHER sessions; a lost session ends at its next read.
-- Analytics card `conns` (`connsTable`): uTP/TCP ok/fail, incoming (TCP, uTP), PEX, scans reached/seeded, seeders per scan,
-  fail_noconnect share. Engine `_stats`: `incoming_utp`, `utp_conns`, `utp_half_open`, `utp_retransmits`, `utp_syn_rejected`.
-- Tests: `tests/test_utp.py` (two Muxes on 127.0.0.1, lossy/reordering sendto, windows, FIN/linger, RESET, incoming limits, SYN
+- Analytics card `conns` (`connsTable`): uTP/TCP ok/fail, incoming (TCP, uTP), PEX, unreachable peers skipped, scans reached/seeded,
+  seeders per scan, fail_noconnect share (30-day counters).
+- Unreachable peers (5.5): `OwnEngine.dead_peers` {(ip, port): when it failed} in insertion order (re-mark = pop + insert).
+  `Job.on_closed` → `mark_dead` when the outgoing session never connected and `dead_error(s.error)` (peerwire "connect: Timeout…",
+  or `[Errno n]` in `DEAD_ERRNOS` = ECONNREFUSED, EHOSTUNREACH; not EMFILE/ENETUNREACH, not incoming). `_connect_round` pops until an
+  address not tried and not `is_dead` (dead → `job.tried`, counter `dead_peer_skips`, no token; it stays in `cand`, so the failure
+  is `fail_noconnect`). TTL = cfg `dead_peer_min` × 60 (0 = off: nothing marked, `_prune_dead` clears), checked on lookup and pruned
+  from the old end every 2 s; cap = cfg `dead_peers_max` (in `SPLIT_KEYS`: a total). Counters `dead_peers_marked`, `dead_peer_skips`
+  (store counters: persistent, in the 30-day window); live and `mem_diag` `dead_peers` (summed in `_aggregate`). Settings rows in
+  group Crawler (live, no `TS_*`), CLI `--dead-peer-min`, `--dead-peers-max`, both in `ccfg` and the demo `dcfg`. Engine `_stats`: `incoming_utp`, `utp_conns`, `utp_half_open`, `utp_retransmits`, `utp_syn_rejected`.
+- Tests: `tests/test_pyengine.py` `_dead_peers()` (no network: errors, TTL, cap, skip without an attempt, off at 0);
+  `tests/test_utp.py` (two Muxes on 127.0.0.1, lossy/reordering sendto, windows, FIN/linger, RESET, incoming limits, SYN
   timeout, peerwire race), `tests/test_pyengine.py` (localhost only: fake seeders (TCP and/or uTP, PEX), fake UDP tracker, extra DHT
   nodes, BEP 51 sampling without network (`_bep51_sampling`), engine thread with a `RemoteStore` (fetch, re-scan, PEX over uTP with num_pieces, incoming TCP and uTP), and a
   `ShardedCrawler` + real Store finding the seeder through the DHT). `--selftest` runs `pyengine.selftest.run()`.
@@ -372,12 +395,14 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   keeping scroll and open cards and never while typing; analytics `loadStats`; torrent page repaints only the health cards;
   admin `window.onAdminRefresh`). Nothing else may poll on a timer.
 - Analytics: `SECTIONS` + `DEFS` in `stats.js`, cards built once (`makeCard`, `#card-<id>`) and repainted in place (not while
-  hovered); kinds: line, bars, top, life, coverage, matrix, workers, conns, dead (5.2: `deaths` line of `dpg`, `dead` = `deadTable`).
+  hovered); kinds: line, bars, top, life (5.5: *The last 30 days*, was *All-time record*), coverage, matrix, workers, conns, dead
+  (5.2: `deaths` line of `dpg`, `dead` = `deadTable`). Totals come from `analytics.window` (see Analytics and uptime).
   Range in `#range`, prefs in `localStorage.prefs`.
 - Admin console (`admin.js`): `.console` = side nav (`SUBTABS`, `localStorage.admSub`, `aria-selected`) + one `.console__pane`
   per section; only the visible one loads/refreshes; settings refresh is skipped while the form has unsaved edits (`CFG.dirty`).
   Settings: one `fieldset.setgroup` per group in `.setgrid`, rows `.setting`; a `list` setting shows a link to its own tab.
-  Trackers tab (5.2): `buildTrackers`/`loadTrackers`/`renderTrackers`, state `TRK = {data, draft, dirty, tests}`; saves through
+  Trackers tab (5.2): `buildTrackers`/`loadTrackers`/`renderTrackers`, state `TRK = {data, draft, dirty, tests, deleted}` (5.5: a
+  *Delete* button per row removes the URL from `draft` and hides the row via `deleted` until reload/Discard; column *Per packet*); saves through
   `/api/admin/config` `{changes: {trackers}}`, "Back to the unit's list" = `/config/reset`; refresh skipped while `TRK.dirty`.
 - Torrent page (5.2): `api()` errors carry `e.data` (JSON body); a 410 with `gone` → `renderGone(g)` (dates, Find similar via
   `similarQuery`); `rec.revived` → a "Back after N days" alert.

@@ -233,6 +233,11 @@ class DemoCrawler(threading.Thread):
     def run(self):
         last_pt = 0.0
         self._seed_graves(time.time())
+        stt = self.store.stats                      # 5.5: a mark 30 days back, so the demo shows a full "last 30 days" window
+        with stt.lock:
+            if len(stt.days) <= 1 and (not stt.days or stt.days[0]["t"] > time.time() - 86400):
+                stt.days.insert(0, {"t": int(time.time() - 30 * 86400 + 3600), "c": {}, "s": {}, "rx": 0, "tx": 0})
+                stt._win_cache = (0.0, None)
         while not self.stop_evt.is_set():
             now = time.time()
             wave = 0.6 + 0.4 * math.sin((now - self.t0) / 40)
@@ -288,6 +293,8 @@ class DemoCrawler(threading.Thread):
             q = self.rng.randint(0, 8)
             self.store.counters["bep51_queries"] += q
             self.store.counters["bep51_replies"] += int(q * 0.6)
+            self.store.counters["dead_peers_marked"] += self.rng.randint(0, 6)
+            self.store.counters["dead_peer_skips"] += self.rng.randint(0, 9)
             self.store.stats.add_traffic(rx, tx)
             self.rx_total += rx
             self.tx_total += tx
@@ -298,6 +305,7 @@ class DemoCrawler(threading.Thread):
                 "peers_half_open": self.rng.randint(0, 8),
                 "active_probes": len(self.pending), "sampling": True,
                 "bep51_nodes_answering": int(900 + 300 * wave), "bep51_nodes_new": self.rng.randint(2000, 4000),
+                "dead_peers": int(4000 + 1500 * wave),
             })
             if now - last_pt >= 10 or not last_pt:
                 last_pt = now

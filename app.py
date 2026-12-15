@@ -190,6 +190,8 @@ def main():
     p.add_argument("--probe-timeout", type=int, default=90, help="MAX seconds waiting for metadata before giving up (the effective timeout adapts to how long recent successes took, ≥ 30 s)")
     p.add_argument("--connection-speed", type=int, default=30, help="peer connection attempts per second, in total (higher = more success and more connections)")
     p.add_argument("--nopeer-giveup", type=int, default=30, help="give up after N s on a probe with no candidate peer at all (0 = never): frees the slot for another hash")
+    p.add_argument("--dead-peer-min", type=int, default=30, help="minutes an address that did not connect is skipped by every probe (0 = off)")
+    p.add_argument("--dead-peers-max", type=int, default=60000, help="unreachable addresses remembered, in total (split among the workers)")
     p.add_argument("--dht-announce", action="store_true", help=argparse.SUPPRESS)  # ≤ 4.12 (libtorrent): accepted, no effect
     p.add_argument("--bep51-buffer", type=int, default=2000, help="stop requesting BEP 51 samples while at least N sampled hashes are waiting (0 = always request)")
     p.add_argument("--sample-qps", type=float, default=5, help="BEP 51 queries per second (discovery)")
@@ -276,7 +278,7 @@ def main():
         from demo import DemoCrawler
         dcfg = {k: getattr(args, k) for k in ("max_probes", "connection_speed", "connections_limit", "probe_timeout",
                                               "nopeer_giveup", "refresh_share", "refresh_share_max", "sample_qps",
-                                              "bep51_buffer", "workers")}
+                                              "bep51_buffer", "workers", "dead_peer_min", "dead_peers_max")}
         crawler = DemoCrawler(store, dict(dcfg, trackers=list(args.tracker)))
         STATE["mode"] = "demo"
     else:
@@ -285,7 +287,8 @@ def main():
                 "connection_speed": args.connection_speed, "nopeer_giveup": args.nopeer_giveup, "bep51_buffer": args.bep51_buffer, "sample_qps": args.sample_qps,
                 "refresh_share": args.refresh_share, "refresh_share_max": args.refresh_share_max, "trackers": list(args.tracker),
                 "use_trackers": not args.no_trackers, "probe_trackers": args.probe_trackers, "refresh": not args.no_refresh,
-                "connections_limit": args.connections_limit}
+                "connections_limit": args.connections_limit,
+                "dead_peer_min": min(max(args.dead_peer_min, 0), 1440), "dead_peers_max": min(max(args.dead_peers_max, 1000), 1000000)}
         from memguard import auto_budget_mb
         from shards import ShardedCrawler, resolve_workers
         from sysload import available_cores

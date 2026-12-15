@@ -239,6 +239,11 @@ for bad in ([], "", [U1, U1], ["ftp://x.example/announce"], ["udp://nohost.examp
     v, err = SET.check("trackers", bad)
     assert v is None and err.startswith("trackers:"), (bad, err)
 assert SET.check("probe_trackers", "on") == (True, None) and SET.SPEC["probe_trackers"]["apply"] == "live"
+# 5.5: unreachable peers (live; the memory is a total split among the workers)
+assert SET.check("dead_peer_min", 0) == (0, None) and SET.check("dead_peer_min", 1441)[1] and SET.check("dead_peers_max", 999)[1]
+assert SET.SPEC["dead_peer_min"]["apply"] == SET.SPEC["dead_peers_max"]["apply"] == "live" and SET.SPEC["dead_peers_max"]["env"] is None
+import shards as SH
+assert "dead_peers_max" in SH.SPLIT_KEYS and "dead_peer_min" not in SH.SPLIT_KEYS
 assert SET.check("compact_auto_pct", 10) == (10, None) and SET.check("compact_hour", 24)[1]
 assert TR.tracker_problem(U1) is None and TR.tracker_problem("dht:bep33")
 # precedence: panel > --tracker > data/trackers.txt > built-in (app.main resolves the unit's list before the panel)

@@ -7,10 +7,11 @@ from store import Store
 
 
 class FakeTracker(threading.Thread):
-    """BEP 15 tracker: connect + scrape. swarm = {ih bytes: (seeders, completed, leechers)}; mode: ok | silent | error | short."""
-    def __init__(self, swarm, mode="ok"):
+    """BEP 15 tracker: connect + scrape. swarm = {ih bytes: (seeders, completed, leechers)}; mode: ok | silent | error | short.
+    limit: more hashes than this in one scrape get an error answer (like opentracker's "Exceeded maximum number…")."""
+    def __init__(self, swarm, mode="ok", limit=None):
         super().__init__(daemon=True)
-        self.swarm, self.mode = swarm, mode
+        self.swarm, self.mode, self.limit = swarm, mode, limit
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); self.sock.bind(("127.0.0.1", 0))
         self.sock.settimeout(0.2)
         self.url = "udp://127.0.0.1:%d/announce" % self.sock.getsockname()[1]
@@ -42,6 +43,9 @@ class FakeTracker(threading.Thread):
                 assert cid in self.cids, "scrape with a connection id we gave"
                 if self.mode == "error":
                     self.sock.sendto(struct.pack(">II", 3, txid) + b"go away", addr); continue
+                if self.limit is not None and len(ihs) > self.limit:
+                    self.sock.sendto(struct.pack(">II", 3, txid) + b"Exceeded maximum number of torrents in scrape request", addr)
+                    continue
                 if self.mode == "short":
                     ihs = ihs[:1]
                 body = b"".join(struct.pack(">III", *self.swarm.get(ih, (0, 0, 0))) for ih in ihs)
@@ -131,6 +135,31 @@ big = [H(100 + i) for i in range(150)]
 next(iter(bs2.trackers.values())).next_at = 0; bs2.scrape(big)
 assert t1.sizes[-1] == (16 + 70 * 20, 70), "never more than 70 per packet"
 print("rate limit per tracker and batch size: OK")
+
+# --- 5.5: a tracker that refuses big scrapes gets smaller packets (not a failure); it grows back slowly, never past what it refused
+from pyengine.trackers import BATCH_GROW, BATCH_MIN, BatchSize
+z = BatchSize()
+assert (z.n, z.cap) == (70, 70) and z.refused(70) and (z.n, z.cap) == (35, 69)
+assert z.refused(35) and (z.n, z.cap) == (17, 34)
+for _ in range(BATCH_GROW):
+    z.answered(17)
+assert z.n == 21, z.n
+z.answered(21); z.answered(5); assert z.good == 1, "a short scrape says nothing about the size"
+for _ in range(BATCH_GROW * 10):
+    z.answered(z.n)
+assert z.n == 34, "grows back up to the size it refused − 1"
+assert not BatchSize().refused(BATCH_MIN), "an error to a small scrape is a real failure"
+tL = FakeTracker({bytes.fromhex(H(1)): (9, 0, 1)}, limit=20)
+bsL = SC.BatchScraper(st, lambda: [tL.url], pps=100, timeout=0.5); bsL._sync()
+xL = next(iter(bsL.trackers.values()))
+many = [H(1)] + [H(300 + i) for i in range(69)]
+assert bsL.scrape(many) == {} and xL.size.n == 35 and xL.fails == 0 and xL.err == 1 and "35 hashes" in xL.last_error
+xL.next_at = 0; assert bsL.scrape(many) == {} and xL.size.n == 17
+xL.next_at = 0; res = bsL.scrape(many)
+assert tL.sizes[-1][1] == 17 and res[H(1)] == (9, 1, 1) and len(res) == 17 and xL.ok == 1 and xL.rest_until == 0, (tL.sizes, res)
+assert st.counters["batch_scrape_shrunk"] == 2 and bsL.snapshot()["trackers"][0]["batch"] == 17
+tL.close()
+print("per-tracker packet size after \"too many torrents\": OK")
 
 # --- use A: pending hashes found by a tracker jump to the prio queue; the rest stay
 stA = Store(tempfile.mkdtemp()); stA.queue_max = 10000; stA.sched = "fixed"

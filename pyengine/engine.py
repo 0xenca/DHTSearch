@@ -15,6 +15,7 @@ scrapes, DHT addresses, peers reached by connecting: cs / cp / ci) and why it fa
 cp / ci are distinct peers reached during the probe. Incoming TCP and uTP connections for a running probe count too.
 """
 import asyncio
+import errno
 import heapq
 import logging
 import os
@@ -62,10 +63,20 @@ STATUS_WAIT = 4.0                # s a connected peer is kept to learn whether i
 SETTLE_MIN_S = 6.0               # connecting time a probe keeps after the DHT lookup / trackers answered (uTP head start + TCP)
 PEX_WAIT = 3.0                   # s a peer that speaks ut_pex is kept (its first PEX message comes ~1 s after the handshake)
 PEX_MAX = 200                    # PEX peers queued per probe
+DEAD_PEER_MIN = 30               # 5.5: minutes an address that did not connect (timeout / refused) is skipped by every probe
+DEAD_PEERS_MAX = 60_000          # addresses remembered (total for all workers: shards.SPLIT_KEYS splits it)
+DEAD_ERRNOS = (errno.ECONNREFUSED, errno.EHOSTUNREACH)   # connect errors that say the peer is gone (not EMFILE, ENETUNREACH…)
 
 
 def _now():
     return time.time()
+
+
+def dead_error(err):
+    """True for a peerwire connect error that says the address does not answer: a timeout, refused, no route to it."""
+    if not err.startswith("connect: "):
+        return False
+    return err.startswith("connect: Timeout") or any(err.startswith(f"connect: [Errno {n}]") for n in DEAD_ERRNOS)
 
 
 def client_tag(v):
@@ -220,6 +231,8 @@ class Job:
         eng = self.eng
         if not connected and s.error.startswith("connect: Timeout"):
             eng.live_c["connect_timeouts"] += 1
+        if not connected and not s.incoming and dead_error(s.error):
+            eng.mark_dead((s.ip, s.port))
         if s.stream is not None and s.transport != "utp":   # uTP datagrams are counted by the Mux
             eng.traffic_rx += s.stream.rx
             eng.traffic_tx += s.stream.tx
@@ -365,6 +378,7 @@ class OwnEngine(threading.Thread):
         self._scrape_q = []               # ih_bytes waiting for this tick's batched scrape
         self._bg = set()                  # background tasks (kept referenced)
         self.sample_supported = True
+        self.dead_peers = {}              # (ip, port) -> when it last failed to connect (oldest first); see DEAD_PEER_*
 
     # ------------------------------------------------------------------ contract
     def stop(self):
@@ -392,6 +406,44 @@ class OwnEngine(threading.Thread):
         self.cfg[key] = value
         if key == "probe_timeout":
             self._update_timeout()
+
+    # ------------------------------------------------------------------ dead peers (5.5)
+    def _dead_ttl(self):
+        return float(self.cfg.get("dead_peer_min", DEAD_PEER_MIN) or 0) * 60
+
+    def mark_dead(self, a, now=None):
+        """An address that did not connect (timeout, refused, no route): skipped by every probe for dead_peer_min minutes.
+        Oldest first in insertion order; the cap (dead_peers_max, this worker's share) drops the oldest."""
+        if self._dead_ttl() <= 0:
+            return
+        d = self.dead_peers
+        d.pop(a, None)
+        d[a] = time.time() if now is None else now
+        self.store.counters["dead_peers_marked"] += 1
+        cap = max(int(self.cfg.get("dead_peers_max", DEAD_PEERS_MAX) or 0), 0)
+        while len(d) > cap:
+            del d[next(iter(d))]
+
+    def is_dead(self, a, now):
+        t = self.dead_peers.get(a)
+        if t is None:
+            return False
+        if now - t < self._dead_ttl():
+            return True
+        del self.dead_peers[a]
+        return False
+
+    def _prune_dead(self, now):
+        """Drops expired entries from the old end (every 2 s, with the telemetry); all of them when the setting is 0."""
+        d, ttl = self.dead_peers, self._dead_ttl()
+        if ttl <= 0:
+            d.clear()
+            return
+        while d:
+            k = next(iter(d))
+            if now - d[k] < ttl:
+                break
+            del d[k]
 
     def _conn_limit(self):
         return max(int((self.cfg.get("connections_limit") or 3000) * (1.0, 0.5, 0.25)[self.mem_level]), 20)
@@ -447,6 +499,7 @@ class OwnEngine(threading.Thread):
                     self._tick(now)
                     if now - t_stats >= 2:
                         t_stats = now
+                        self._prune_dead(now)
                         self._stats(now)
                     if now - t_pt >= 10:
                         t_pt = now
@@ -779,10 +832,10 @@ class OwnEngine(threading.Thread):
         if not self._scrape_q:
             return
         batch, self._scrape_q = self._scrape_q, []
-        for i in range(0, len(batch), trk.BATCH):
-            part = batch[i:i + trk.BATCH]
-            for u in self.cfg["trackers"]:
-                self._spawn(self._scrape(u, part))
+        for u in self.cfg["trackers"]:
+            n = max(self.trk.batch(u), 1)                  # 5.5: a tracker that refused big scrapes gets smaller ones
+            for i in range(0, len(batch), n):
+                self._spawn(self._scrape(u, batch[i:i + n]))
 
     async def _scrape(self, url, ihs):
         try:
@@ -830,6 +883,7 @@ class OwnEngine(threading.Thread):
         self._ctokens = min(self._ctokens + (now - self._ctok_t) * rate, max(rate, 1.0))
         self._ctok_t = now
         limit = self._conn_limit()
+        dead_on = bool(self.dead_peers)
         jobs = [j for j in self.jobs.values() if j.queue and not j.finished and j.open < JOB_CONNS and j.attempts < JOB_ATTEMPTS]
         random.shuffle(jobs)
         while self._ctokens >= 1 and jobs and self.conns < limit:
@@ -837,8 +891,18 @@ class OwnEngine(threading.Thread):
             for job in jobs:
                 if self._ctokens < 1 or self.conns >= limit:
                     break
-                a = job.queue.popleft()
-                if a in job.tried:
+                a = None
+                while job.queue:                         # skips addresses already tried or known dead (no token spent)
+                    b = job.queue.popleft()
+                    if b in job.tried:
+                        continue
+                    if dead_on and self.is_dead(b, now):
+                        job.tried.add(b)
+                        self.store.counters["dead_peer_skips"] += 1
+                        continue
+                    a = b
+                    break
+                if a is None:
                     continue
                 job.tried.add(a)
                 job.attempts += 1
@@ -1030,6 +1094,7 @@ class OwnEngine(threading.Thread):
             "utp_conns": len(self.utp.conns), "utp_half_open": self.utp.half_open,
             "utp_retransmits": ux["retransmits"], "utp_syn_rejected": ux["syn_rejected"],
             "connection_attempts": lc["connection_attempts"], "connect_timeouts": lc["connect_timeouts"],
+            "dead_peers": len(self.dead_peers),
             "handshakes": lc["handshakes"], "encrypted": lc["encrypted"],
             "dht_queries_in": sum(v for k, v in node.stats.items() if k.startswith("q_in_")),
             "dht_timeouts": node.stats["timeouts"], "external_ip_known": bool(node.ext_ip),
@@ -1061,7 +1126,7 @@ class OwnEngine(threading.Thread):
                 "dht_pending": len(nd.pending) if nd else 0, "contacted": len(nd.contacted) if nd else 0,
                 "trk_pending": len(tk.pending) if tk else 0, "trk_urls": len(tk.t) if tk else 0,
                 "sessions": sum(len(j.sessions) for j in self.jobs.values()),
-                "utp_conns": len(self.utp.conns) if self.utp else 0,
+                "utp_conns": len(self.utp.conns) if self.utp else 0, "dead_peers": len(self.dead_peers),
                 "bep51_new": sum(len(q) for q in self.fresh.values()), "bep51_tags": len(self.tag_stats)}
 
     def snapshot(self):

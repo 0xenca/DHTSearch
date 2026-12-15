@@ -9,6 +9,7 @@
   BEP 51 samples arriving from another DHT node, an incoming peer connection;
 - BEP 51 sampling (5.4, no network): nodes that answered first when due, one query per new node, best client first,
   KRPC error / timeout / local error handling, answering nodes saved across a restart;
+- unreachable peers (5.5, no network): which connect errors mark an address, TTL, cap, skipped by every probe, setting 0 = off;
 - ShardedCrawler with engine "own" and a real Store: the seeder found through the DHT, the torrent indexed.
 """
 import asyncio
@@ -171,6 +172,7 @@ def main():
     print("BEP 42 node ids (spec vectors, crc32c): OK")
 
     _bep51_sampling()
+    _dead_peers()
 
     aux = Aux()
     try:
@@ -283,6 +285,73 @@ def _protocols(aux):
         {b"length": 3, b"path": [b"a.mkv"]}, {b"length": 9, b"path": [b".pad", b"9"], b"attr": b"p"}]})
     assert padded["file_count"] == 1 and padded["size"] == 3
     print("metadata extraction (multi-file, single file, padding files): OK")
+
+
+def _dead_peers():
+    """5.5: an address that did not connect is skipped by every probe for dead_peer_min minutes (cap dead_peers_max)."""
+    import errno
+    import pyengine.engine as E
+    from shards import RemoteStore
+    assert E.dead_error("connect: TimeoutError") and E.dead_error(f"connect: [Errno {errno.ECONNREFUSED}] Connect call failed")
+    assert E.dead_error(f"connect: [Errno {errno.EHOSTUNREACH}] No route to host")
+    assert not E.dead_error(f"connect: [Errno {errno.EMFILE}] Too many open files") and not E.dead_error("OSError: x")
+    assert not E.dead_error("") and not E.dead_error("IncompleteReadError: 0 bytes"), "only connect errors"
+    tmp = tempfile.mkdtemp(prefix="dead-")
+    st = RemoteStore(tmp)
+    eng = OwnEngine(st, {"port": 1, "allow_private": True, "utp": False, "connection_speed": 100, "dead_peer_min": 30,
+                         "dead_peers_max": 3, "state_file": os.path.join(tmp, "dht_state.bin")})
+    now = time.time()
+    a, b, c, d = (("10.9.0.1", 1001), ("10.9.0.2", 1002), ("10.9.0.3", 1003), ("10.9.0.4", 1004))
+    for x in (a, b, c):
+        eng.mark_dead(x, now)
+    eng.mark_dead(a, now + 1)                       # marked again: the newest
+    eng.mark_dead(d, now + 2)                       # over the cap: the oldest (b) is forgotten
+    assert list(eng.dead_peers) == [c, a, d] and st.counters["dead_peers_marked"] == 5, list(eng.dead_peers)
+    assert eng.is_dead(a, now + 60) and not eng.is_dead(b, now + 60)
+    assert not eng.is_dead(c, now + 30 * 60 + 1) and c not in eng.dead_peers, "expired: forgotten when looked up"
+    eng._prune_dead(now + 30 * 60 + 1.5)
+    assert list(eng.dead_peers) == [d], "pruned from the old end"
+    # a probe skips a dead address without spending a connection attempt; the live one is tried
+    job = E.Job(eng, "ab" * 20, "fetch", 30)
+    eng.jobs[job.ih] = job
+    live = ("10.9.0.9", 1009)
+    eng.mark_dead(a)
+    assert job.add_peers([a, live]) == 2
+    tasks = []
+
+    class Task:                                          # hashable (job.tasks is a set)
+        def add_done_callback(self, cb):
+            pass
+
+    class Loop:
+        def create_task(self, coro):
+            coro.close()                                 # no connection is made in this test
+            tasks.append(Task())
+            return tasks[-1]
+    eng.loop, eng._ctok_t = Loop(), time.time() - 1
+    eng._connect_round()
+    assert job.attempts == 1 and len(tasks) == 1 and a in job.tried and live in job.tried, (job.attempts, job.tried)
+    assert st.counters["dead_peer_skips"] == 1 and a in job.cand, "still a candidate: the probe failed for nobody accepting"
+    # what marks an address: an outgoing connection that never connected with a timeout / refused, not incoming ones
+    class Sess:                                          # what on_closed reads of a peerwire.Session (hashable)
+        def __init__(self, ip, err, incoming):
+            self.ip, self.port, self.error, self.incoming, self.stream, self.transport = ip, 2000, err, incoming, None, None
+
+    def sess(ip, err, incoming=False):
+        return Sess(ip, err, incoming)
+    job.on_closed(sess("10.9.1.1", "connect: TimeoutError"), False)
+    job.on_closed(sess("10.9.1.2", "connect: TimeoutError", incoming=True), False)
+    job.on_closed(sess("10.9.1.3", f"connect: [Errno {errno.EMFILE}] Too many open files"), False)
+    job.on_closed(sess("10.9.1.4", "PeerError: bad handshake"), True)
+    assert ("10.9.1.1", 2000) in eng.dead_peers and len(eng.dead_peers) == 3, list(eng.dead_peers)
+    assert eng.mem_diag()["dead_peers"] == 3
+    eng.apply_setting("dead_peer_min", 0)                # off: nothing is remembered or skipped
+    eng.mark_dead(("10.9.1.5", 1))
+    assert not eng.is_dead(("10.9.1.1", 2000), time.time())
+    eng._prune_dead(time.time())
+    assert not eng.dead_peers
+    shutil.rmtree(tmp, ignore_errors=True)
+    print("unreachable peers: errors that mark, TTL, cap, skipped without an attempt, off at 0: OK")
 
 
 def _bep51_sampling():

@@ -431,7 +431,7 @@ remembered and only the visible one is loaded and refreshed. Long explanations a
   incoming connections, workers that are down, and a data store that cannot keep up with the workers (dispatch > 150 ms per round).
 
 **Settings.** Every installer option (address, web and DHT ports, probes, connection attempts, connections, memory budget, AI server port
-and threads) plus the crawler knobs (metadata wait, give-up without peers, re-scan shares, re-scans per pass, batch scrape, BEP 51 rate and buffer, queue size)
+and threads) plus the crawler knobs (metadata wait, give-up without peers, unreachable peers (skip minutes, how many remembered), re-scan shares, re-scans per pass, batch scrape, BEP 51 rate and buffer, queue size)
 and auto-tune. Each row shows the value, when it applies (**live** = at once · **restart** · **installer**), where it comes from (**panel**,
 **unit** = the service options, **default**) and the suggested value. Everything is validated before anything is saved (one wrong value
 saves nothing). Values are kept in `data/settings.json` and win over the unit's options when the service starts; "reset" goes back to the
@@ -442,8 +442,8 @@ The memory budget can't exceed half of the container's memory limit.
 **Trackers (5.2).** The tracker list is a setting (`trackers`, live) edited in its own tab: every tracker with *in use* on/off,
 its batch-scrape answers and last error, whether it answered in the last 24 h, and a **Test** button (one scrape of a known hash,
 with the time it took or the error). Add a URL (`udp://`, `http://` or `https://`, host and port, no credentials, ≤ 40 trackers),
-**Remove the silent ones** (in use, no answer for a day), **Save** (validated like any setting), **Discard**, or **Back to the unit's
-list**. Where the list comes from: panel > `--tracker` > `data/trackers.txt` > the built-in list. Trackers are used by the batch
+**Remove the silent ones** (in use, no answer for a day), **Delete** one (out of the list and of the table, 5.5), **Save** (validated
+like any setting), **Discard**, or **Back to the unit's list**. Where the list comes from: panel > `--tracker` > `data/trackers.txt` > the built-in list. Trackers are used by the batch
 scrape (healthy ones only) and in magnet links; health probes use them only with *Ask trackers in every scan* on (Settings → Health scans).
 
 **Auto-tune** (Settings → Automation, off by default): every 30 min at most it applies ONE safe suggestion (step downs first); if the CPU
@@ -628,7 +628,10 @@ needed and ~20,000/h were done. 4.6 closes the gap from both sides:
   confirmed figures and `checked_at` untouched; a torrent whose trackers go from 0 to a swarm is re-scanned with connection soon),
   and pre-scrapes the newest pending hashes of the `getpeers`/`other` queues: those some tracker knows jump to `prio`
   (`prescrape_asked`, `prescrape_hits`, `probes_prescraped` / `metadata_ok_prescraped`). Only UDP trackers whose scrapes work: a
-  tracker that fails 3 times in a row rests 10 min, then 1 h, then 6 h each time, and one answer resets it (5.2).
+  tracker that fails 3 times in a row rests 10 min, then 1 h, then 6 h each time, and one answer resets it (5.2). A tracker that
+  answers a scrape of many hashes with an error ("Exceeded maximum number of torrents in scrape request") is sent half as many next
+  time (≥ 8), not counted as a failure; that size − 1 is its ceiling and after 200 answers it tries a quarter more (5.5; Admin →
+  Trackers → *Per packet*, counter `batch_scrape_shrunk`).
 
 **Incoming connections.** UDP DHT queries are what discovery feeds on (`get_peers`, `announce_peer`), and the announces of indexed
 torrents are used as above. TCP/uTP peers connecting to us during a probe count in the confirmed figures (`incoming_tcp`,
@@ -703,8 +706,16 @@ last report is `data/compact.last.json`. After a compaction the previous version
 <details>
 <summary><b>Persistent analytics</b></summary>
 
-They survive restarts and deployments: cumulative counters, number of sessions, **cumulative traffic** (↓/↑), **unique nodes and peers**
-seen (HyperLogLog ±1 %) and a history with ranges from 15 min to **30 days** (10 s points for 24 h, 5-min points for 30 days).
+They survive restarts and deployments: cumulative counters, number of sessions, traffic (↓/↑), **unique nodes and peers**
+seen (HyperLogLog) and a history with ranges from 15 min to **30 days** (10 s points for 24 h, 5-min points for 30 days).
+
+**Totals are of the last 30 days (5.5)**, not since the first start: at the start of each UTC day `stats.json` keeps a mark of
+the counters, sources and traffic (`days`) and the unique nodes/peers of that day (`hll_days`, 4 KiB HyperLogLog each, ±2 %).
+The figures of the window are the current counters minus the oldest mark inside the last 30 days, and the union of the daily
+HyperLogLogs (`/api/stats` → `analytics.window`). KPIs, metadata success, BEP 51, traffic, unique nodes/peers, the indexing
+breakdowns, how infohashes are discovered, dead torrents, peer connections and *The last 30 days* card use them; "torrents indexed
+in the last 30 days" comes from the indexing dates. Right after upgrading the window starts at the upgrade and the web says
+"since <date>" until 30 days have passed.
 Total/rate (per hour, per day on long ranges), Y axis "from 0 / fitted", health scans, infohash flow, metadata success, BEP 51, catalogue
 health, seeder distribution, age, top torrents and a summary. Updated in place without scroll jumps, with the header's auto-refresh.
 
@@ -843,6 +854,11 @@ it did better once uTP and PEX were added here).
   failed), incoming (TCP, uTP), PEX and how often a health measurement reached somebody or a seeder (`conn_utp_ok`, `conn_tcp_ok`,
   `conn_utp_fail`, `conn_tcp_fail`, `incoming_utp`, `scans_reached`, `scans_seeded`, `seeds_reached`).
 - **Reachability**: incoming = TCP and uTP peers plus DHT queries from nodes it never wrote to (they only arrive if the port is reachable).
+- **Unreachable peers (5.5).** Most connection attempts end in a timeout (the peer left, or is behind a NAT). An address whose
+  outgoing connection timed out, was refused or had no route is remembered for `dead_peer_min` minutes (30; 0 = off) and every
+  probe skips it without spending an attempt (`dead_peer_skips`; marked: `dead_peers_marked`; remembered now: live `dead_peers`).
+  At most `dead_peers_max` addresses (60,000 in all, split among the workers, the oldest forgotten first; ~200 bytes each, memory
+  only). Both are live settings (Admin → Settings → Crawler, `--dead-peer-min`, `--dead-peers-max`).
 - **Not done**: the IPv6 DHT, HTTP announces, sending PEX. RC4 runs in Python: fine for metadata.
 
 </details>
@@ -967,7 +983,7 @@ See `deploy/torrent-search.service` (or the minimal unit of your install: `Worki
 <summary><b>Tests (no network)</b></summary>
 
 ```bash
-python tests/test_stats.py             # HyperLogLog, history tiers, stats.json migration
+python tests/test_stats.py             # HyperLogLog, history tiers, stats.json migration, last-30-days window
 python tests/test_search.py            # search engine, journal, compaction, health, on-disk category compatibility
 python tests/test_admin.py             # hide rules, peers, admin API (login, public 404, peer search)
 python tests/test_packing.py           # compact in-memory representations
@@ -977,13 +993,13 @@ python tests/test_memory.py            # cold data on disk, history split, compa
 python tests/test_lowmem.py            # mapped columns, checkpoint adoption, 4.3 checkpoints, memory guard, packed history
 python tests/test_tools_upgrade.py     # tools.py upgrade on 4.4 data: confirmed figures, 30-day uptime, idempotent
 python tests/test_schedule.py          # 4.6 re-scan schedule: backoff, relative lateness, announce boost, demand, adaptive share, re-scan supply (5.3)
-python tests/test_scraper.py           # batch scrape against fake UDP trackers on 127.0.0.1 (pre-scrape, light scan, rests, Test)
+python tests/test_scraper.py           # batch scrape against fake UDP trackers on 127.0.0.1 (pre-scrape, light scan, rests, Test, packet size per tracker)
 python tests/test_sysload.py           # CPU meter, cgroup quota, loop brake
 python tests/test_install_sizing.py    # installer sizing by cores / memory, panel settings precedence (bash)
 python tests/test_install_files.py     # installer: required files list = repository, incomplete copy, roll-back by stage (bash)
 python tests/test_settings.py          # 4.7 panel settings: validation, live apply, admin API, password, tools.py settings
 python tests/test_advisor.py           # suggestions, forecast, scaling, auto-tune, sizing parity with install.sh
-python tests/test_pyengine.py          # crawler engine on 127.0.0.1: bencode, MSE, BEP 42, DHT lookups, peer wire, probes, PEX, uTP in/out, BEP 51 sampling, sharded
+python tests/test_pyengine.py          # crawler engine on 127.0.0.1: bencode, MSE, BEP 42, DHT lookups, peer wire, probes, PEX, uTP in/out, BEP 51 sampling, unreachable peers, sharded
 python tests/test_utp.py               # 5.0 uTP: headers, transfers with loss and reordering, windows, FIN/linger, RESET, incoming limits, TCP race
 python tests/test_purge.py             # 4.12 signs of life, dead candidates, daily deletion, alive_at backfill, setting; 5.2 tombstones, revived
 python tests/test_compact.py           # 4.12 compaction: every field kept, failures restore the data, admin request; 5.2 automatic compaction
