@@ -93,7 +93,7 @@ REQUIRED_FILES=(
   requirements.txt
   admin.py advisor.py aimod.py app.py colstore.py demo.py hiderules.py jsonio.py memguard.py memstat.py metalog.py
   migrate_es.py packing.py peers.py records.py scraper.py search.py segindex.py settings.py shards.py slots.py stats.py store.py
-  sysload.py textutil.py tools.py trackers.py verify.py version.py compact.py
+  sysload.py textutil.py tools.py trackers.py verify.py version.py compact.py graves.py
   pyengine/__init__.py pyengine/bencode.py pyengine/engine.py pyengine/krpc.py pyengine/mse.py pyengine/peerwire.py
   pyengine/selftest.py pyengine/trackers.py pyengine/utp.py
   static/admin.js static/core.js static/favicon.svg static/index.html static/logo.svg static/search.js static/stats.js

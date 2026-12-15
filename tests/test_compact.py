@@ -115,5 +115,45 @@ assert compact.requested(d)
 rep3 = compact.run_if_requested(d)
 assert rep3["result"] == "ok" and rep3["deleted"] == 1 and not compact.requested(d)
 assert compact.run_if_requested(d) is None
+assert rep3["by"] == "admin" and compact.last_report(d)["by"] == "admin"
 print("compact.request -> run at the start: OK")
+
+# ---- 5.2: tombstones (data/graves/) are not touched by a compaction
+st = Store(d, indexing=False, session=False)
+st.graves.add([{"ih": H(1000), "name": "gone", "purged_at": now, "cat": 0}])
+st.delete(H(4))
+st.close()
+rep4 = compact.compact(d)
+assert rep4["result"] == "ok", rep4
+st = Store(d, indexing=False, session=False)
+assert st.grave(H(1000))["name"] == "gone" and st.graves.count() == 1
+st.close()
+print("tombstones survive a compaction: OK")
+
+# ---- 5.2: automatic compaction: threshold, hour, 7 days since the last attempt (failures too), free disk
+H4 = time.mktime(time.localtime(now)[:3] + (4, 10, 0, 0, 0, -1))           # today 04:10 local time
+est = {"documents": 1000, "deleted": 150}
+os.remove(os.path.join(d, compact.LAST))
+assert compact.auto_due(d, est, 10, 4, now=H4, free=10 ** 12)[0], "15 % ≥ 10 %, at 04:xx, never compacted"
+assert not compact.auto_due(d, est, 0, 4, now=H4, free=10 ** 12)[0], "0 = off"
+assert not compact.auto_due(d, est, 20, 4, now=H4, free=10 ** 12)[0], "below the threshold"
+assert not compact.auto_due(d, est, 10, 5, now=H4, free=10 ** 12)[0], "not the hour"
+assert not compact.auto_due(d, est, 10, 4, now=H4, free=1)[0], "not enough disk"
+assert not compact.auto_due(d, {"documents": 0, "deleted": 0}, 10, 4, now=H4, free=10 ** 12)[0]
+compact._save_last(d, {"result": "failed", "error": "OSError", "at": int(H4 - 3 * 86400)})
+assert not compact.auto_due(d, est, 10, 4, now=H4, free=10 ** 12)[0], "a failure 3 days ago: wait a week"
+assert compact.auto_due(d, est, 10, 4, now=H4 + 4 * 86400, free=10 ** 12)[0], "7 days after the failed attempt"
+compact.request(d, by="auto")
+assert not compact.auto_due(d, est, 10, 4, now=H4 + 4 * 86400, free=10 ** 12)[0], "already requested"
+st = Store(d, indexing=False, session=False)
+st.delete(H(5))
+st.close()
+rep5 = compact.run_if_requested(d)
+assert rep5["by"] == "auto" and compact.last_report(d)["by"] == "auto" and compact.last_report(d)["at"] >= now
+w = compact.next_window(d, est, 10, 4, now=H4 + 30 * 86400)
+assert w is not None and time.localtime(w).tm_hour == 4, w
+assert compact.next_window(d, est, 0, 4) is None and compact.next_window(d, est, 50, 4) is None
+w2 = compact.next_window(d, est, 10, 4, now=now)
+assert w2 >= compact.last_report(d)["at"] + compact.AUTO_GAP and time.localtime(w2).tm_hour == 4
+print("automatic compaction: threshold, hour, a week between attempts, disk, next window: OK")
 print("ALL OK")

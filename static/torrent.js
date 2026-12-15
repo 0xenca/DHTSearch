@@ -12,7 +12,7 @@ if (FROM_Q) $("#q").value = FROM_Q;
 (async function init() {
   let t;
   try { t = await api("/api/torrent/" + IH); }
-  catch (e) { return renderMissing(e.status === 404); }
+  catch (e) { return e.status === 410 && e.data && e.data.gone ? renderGone(e.data) : renderMissing(e.status === 404); }
   document.title = t.name + " · DHT Search";
   render(t);
   api(`/api/torrent/${IH}/related`).then(renderRelated).catch(() => renderRelated([]));
@@ -48,6 +48,31 @@ function renderMissing(notFound) {
       UI.btn("Back to search", { kind: "primary", href: "/" })));
 }
 
+// 5.2: purged after days without any sign of life; its tombstone says what it was and when it died
+function renderGone(g) {
+  document.title = g.name + " (removed) · DHT Search";
+  const simQ = similarQuery(g.name);
+  const days = g.alive_at && g.indexed_at ? Math.max(0, Math.round((g.alive_at - g.indexed_at) / 86400)) : null;
+  main.replaceChildren(backLink(),
+    h("div", { class: "missing" },
+      h("p", { class: "kicker" }, h("span", { class: "tor-head__cat" }, icon(g.category, 16), g.category), " · ", UI.state("dead")),
+      h("h1", { class: "display" }, g.name),
+      h("p", { class: "lede" }, `Removed from the index on ${fmtDate(g.purged_at)}: nobody had been seen in its swarm since ${fmtDate(g.alive_at)}. `,
+        "Torrents with no sign of life for weeks make room for new ones; if this one comes back to the DHT it will be indexed again."),
+      h("dl", { class: "facts" }, [
+        ["Size", fmtBytes(g.size)], ["Files", fmtNum(g.files)],
+        ["Indexed", fmtDate(g.indexed_at)], ["Last sign of life", fmtDate(g.alive_at) + (days != null ? ` (${plural(days, "day")} after indexing)` : "")],
+        ["Last scanned", fmtDate(g.checked_at)], ["Most seeders reached", fmtNum(g.peak_seeders)], ["Removed", fmtDate(g.purged_at)],
+      ].map(([l, v]) => [h("dt", null, l), h("dd", null, v)])),
+      h("p", null, h("code", { class: "mono" }, IH)),
+      h("div", { class: "tor-head__actions" },
+        simQ ? UI.btn("Find similar", { icon: "search", kind: "primary", href: "/?q=" + encodeURIComponent(simQ) }) : null,
+        UI.btn("Back to search", { kind: "ghost", href: "/" }))));
+}
+function similarQuery(name) {
+  return name.replace(/[^\p{L}\p{N}]+/gu, " ").trim().split(/\s+/).filter(w => w.length > 2).slice(0, 4).join(" ");
+}
+
 /* ---------------------------------------------------------------- page */
 const extOf = p => { const b = p.slice(p.lastIndexOf("/") + 1), i = b.lastIndexOf("."); return i > 0 ? b.slice(i + 1).toLowerCase().slice(0, 8) : ""; };
 const plain = s => s.toLowerCase().normalize("NFD").replace(/\p{M}/gu, "");
@@ -59,15 +84,19 @@ function scanChip(t) {
 
 function render(t) {
   const isAdmin = Array.isArray(t.peers_known);          // the API only sends peers to an admin session
-  const simQ = t.name.replace(/[^\p{L}\p{N}]+/gu, " ").trim().split(/\s+/).filter(w => w.length > 2).slice(0, 4).join(" ");
+  const simQ = similarQuery(t.name);
   const copyMagnet = UI.btn("Copy magnet", { icon: "copy", kind: "ghost", onclick: () => copyText(t.magnet, copyMagnet) });
   const copyHash = UI.btn("Copy infohash", { kind: "ghost", onclick: () => copyText(t.ih, copyHash) });
   const hiddenBanner = t.hidden_by && t.hidden_by.length ? UI.alert("warn", h("b", null, "Hidden from public search"), " by " +
     [t.hidden_by.includes("ai") ? "AI moderation" : null, t.hidden_by.filter(x => x !== "ai").length ? t.hidden_by.filter(x => x !== "ai").length + " admin panel rule(s)" : null].filter(Boolean).join(" and ") +
     ". Only you (with an admin session) see this page; for everyone else it does not exist. Admin → AI moderation can show it again.") : null;
+  const rv = t.revived;
+  const revivedBanner = rv ? UI.alert("info", h("b", null, `Back after ${plural(Math.max(1, Math.round((t.indexed_at - rv.purged_at) / 86400)), "day")}`),
+    `: removed as dead on ${fmtDate(rv.purged_at)} (no sign of life since ${fmtDate(rv.alive_at)}), first indexed on ${fmtDate(rv.first_indexed_at)}.`) : null;
   main.replaceChildren(...[                              // replaceChildren(null) would insert the text "null"
     backLink(),
     hiddenBanner,
+    revivedBanner,
     h("header", { class: "tor-head" },
       h("div", { class: "tor-head__kicker" }, h("span", { class: "tor-head__cat" }, icon(t.category, 16), t.category), UI.state(t.state),
         t.private ? UI.tag("private", "warn", "Private torrent: DHT/PEX are not used") : null),
@@ -82,7 +111,7 @@ function render(t) {
       h("div", { class: "tor-main" },
         UI.panel({ title: "Health", id: "card-health", kicker: "Measured by connecting to the swarm" }, h("div", { id: "health-body" }, healthBlock(t))),
         UI.panel({ title: "Files", id: "card-files", sub: `${plural(t.file_count, "file")} · ${fmtBytes(t.size)}` }, filesBlock(t.files, t)),
-        UI.panel({ title: "Who reports what", id: "card-sources", sub: "Each tracker's claim next to what the crawler reached" }, h("div", { id: "sources-body" }, sourcesBlock(t, isAdmin))),
+        UI.panel({ title: "Who reports what", id: "card-sources", sub: "What the crawler reached next to what the DHT and trackers claim" }, h("div", { id: "sources-body" }, sourcesBlock(t, isAdmin))),
         isAdmin ? UI.panel({ title: "Known peers", kicker: "Admin only" },
           peerTable(t.peers_known, ip => { sessionStorage.setItem("admSearchIp", ip); location.href = "/#admin"; })) : null),
       h("aside", { class: "tor-side" },
@@ -111,13 +140,13 @@ function healthBlock(t) {
     h("div", { class: "health-figs" },
       UI.figure("Seeders ✓", never ? "?" : fmtNum(t.seeders), conf ? "reached by connecting" : "nobody reached yet", t.seeders ? "ok" : null),
       UI.figure("Leechers ✓", never ? "?" : fmtNum(t.peers), conf ? "reached by connecting" : "—"),
-      UI.figure("Trackers claim", t.health_src === "none" ? "—" : `${fmtNum(claimS)} / ${fmtNum(claimP)}`, "seeders / leechers, unverified", suspicious ? "warn" : "dim"),
+      UI.figure("DHT / trackers claim", t.health_src === "none" ? "—" : `${fmtNum(claimS)} / ${fmtNum(claimP)}`, "seeders / leechers, unverified", suspicious ? "warn" : "dim"),
       UI.figure("Last scan", sc.cls === "never" ? "never" : sc.text, t.checked_at ? fmtDateTime(t.checked_at) : "only the metadata was fetched", sc.cls === "over" ? "warn" : null)),
-    suspicious ? UI.alert("warn", "Trackers claim peers, but the crawler could not connect to any of them: the figures may be inflated, stale or behind NAT. They are not counted as seeders.") : null,
+    suspicious ? UI.alert("warn", "The DHT estimate or trackers claim peers, but the crawler could not connect to any of them: the figures may be inflated, stale or behind NAT. They are not counted as seeders.") : null,
     UI.note((conf ? `Confirmed figures from ${fmtRel(t.conf_at)}. ` : "") +
-      `Next scan: ${nxt}. Torrents are re-scanned by state: alive every 6 h, leechers-only or unconfirmed every 12 h, dead every 3 days.` +
+      `Next scan: ${nxt}. Torrents are re-scanned by state: alive every 6 h, leechers-only or unconfirmed every 12 h, dead every 3 days; after 60 days without any sign of life they are removed.` +
       ((t.miss || 0) > 1 && (t.state === "claimed" || t.state === "quiet")
-        ? ` Nobody answered the last ${fmtNum(t.miss)} scans, so this one is spaced out (the interval doubles up to 3 days); the trackers' figures are still refreshed in between by a light batch scrape.` : "")),
+        ? ` Nobody answered the last ${fmtNum(t.miss)} scans, so this one is spaced out (the interval doubles up to 3 days); tracker figures are still refreshed in between by a light batch scrape.` : "")),
     hh.length >= 2 ? healthChart(hh) : UI.note(hh.length ? "Only one measurement in the last 30 days; the trend appears after the next scan." : "No measurement in the last 30 days."));
 }
 function healthChart(hh) {
@@ -126,10 +155,10 @@ function healthChart(hh) {
   const mx = Math.max(4, ...hh.map((p, i) => Math.max(p[1], p[2], cs[i] || 0)));
   const e = Math.pow(10, Math.floor(Math.log10(mx))), f = mx / e, top = (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * e;
   const series = [{ name: "Seeders reached", c: "var(--st-alive)", dots: true, area: true },
-                  { name: "Trackers: seeders", c: "var(--c1)", dashed: true }, { name: "Trackers: leechers", c: "var(--c2)", dashed: true }];
+                  { name: "Claimed: seeders", c: "var(--c1)", dashed: true }, { name: "Claimed: leechers", c: "var(--c2)", dashed: true }];
   return h("figure", { class: "chart-fig" },
     plot({ T, arrs: [cs, hh.map(p => p[1]), hh.map(p => p[2])], series, fmt: fmtNum, min: 0, max: top, ticks: [0, 1, 2, 3, 4].map(i => top * i / 4),
-      title: "Seeders reached and tracker figures over the last 30 days", height: 170 }),
+      title: "Seeders reached and claimed figures (DHT estimate / trackers) over the last 30 days", height: 170 }),
     h("figcaption", null, legend(series), h("span", { class: "note" }, "last 30 days at most")));
 }
 
@@ -140,7 +169,7 @@ function sourcesBlock(t, isAdmin) {
   if (!d) out.append(UI.note("No per-source breakdown yet: it appears after the next measurement."));
   else {
     const rows = d.tr.map(x => h("tr", null,
-      h("td", { class: "is-left", title: x.u }, hostOf(x.u)),
+      h("td", { class: "is-left", title: x.u === DHT_ESTIMATE ? "Bloom filters of the DHT nodes that store this swarm (BEP 33): an estimate of distinct seeders and leechers" : x.u }, x.u === DHT_ESTIMATE ? "DHT estimate (BEP 33)" : hostOf(x.u)),
       h("td", { class: x.s != null ? "" : "is-bad" }, x.s != null ? fmtNum(x.s) : "—"),
       h("td", null, x.l != null ? fmtNum(x.l) : "—"),
       h("td", { title: "IP:port addresses the tracker returned when the crawler announced" }, x.r != null ? fmtNum(x.r) : "—"),
@@ -151,8 +180,8 @@ function sourcesBlock(t, isAdmin) {
     rows.push(h("tr", null, h("td", { class: "is-left" }, "DHT (get_peers)"), h("td", null, "—"), h("td", null, "—"), h("td", null, fmtNum(d.dht)), h("td", { class: "is-left" }, UI.tag("unverified"))));
     out.append(
       UI.table([["Source", null, "is-left"], "Seeders", "Leechers", "Addresses", ["Status", null, "is-left"]], rows),
-      UI.note(`Probe ${fmtRel(d.at)}. Trackers report what they believe (peers that announced to them in the last hour or so, reachable or not). `,
-        h("b", null, "Only the direct connection is verified"), ": peers that accepted the connection and showed the complete torrent. Many seeders according to trackers and 0 connected usually means ",
+      UI.note(`Probe ${fmtRel(d.at)}. The DHT estimate counts the addresses the DHT nodes keep for this swarm; trackers report what they believe (peers that announced to them in the last hour or so, reachable or not). Trackers are only asked in scans when the admin enables it. `,
+        h("b", null, "Only the direct connection is verified"), ": peers that accepted the connection and showed the complete torrent. Many claimed seeders and 0 connected usually means ",
         "seeders behind NAT, uTP/encryption only, expired, or inflated figures."));
   }
   if (isAdmin) out.append(verifyBox(t));

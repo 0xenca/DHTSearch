@@ -155,7 +155,7 @@ def status():
     st = _store()
     return jsonify({"hidden": len(st.hidden), "torrents": len(st.torrents), "rules": len(st.rules.list()),
                     "recompute": st.hidden_info, "peers": st.peers.summary(), "forced_pending": st.forced_pending(),
-                    "default_password": default_password(), "trackers": _tracker_report()})
+                    "default_password": default_password()})
 
 
 def _tracker_report():
@@ -165,6 +165,47 @@ def _tracker_report():
         return fn() if fn else []
     except Exception:
         return []
+
+
+@bp.get("/trackers")
+def trackers_get():
+    """Admin -> Trackers: the list in use (setting `trackers`), where it comes from, and how each tracker answers (batch
+    scrape and, with probe_trackers, the probes)."""
+    import trackers as TR
+    mgr, cr = _CFG["get_settings"](), _CFG["get_crawler"]()
+    if mgr is not None:
+        in_use, src = list(mgr.effective(SET.TRACKERS_KEY) or []), "panel" if SET.TRACKERS_KEY in mgr.values else "unit"
+    else:
+        in_use, src = list((getattr(cr, "cfg", None) or {}).get("trackers") or []), "unit"
+    bs = (getattr(cr, "live", None) or {}).get("batch_scrape") or {}
+    rows = TR.report(in_use, _tracker_report(), bs.get("trackers") or [])
+    return jsonify({"rows": rows[:TR.TRACKERS_MAX * 2], "in_use": in_use, "source": src, "max": TR.TRACKERS_MAX,
+                    "unit_value": mgr.unit.get(SET.TRACKERS_KEY) if mgr is not None else None,
+                    "probe_trackers": bool(mgr.effective("probe_trackers")) if mgr is not None else False,
+                    "batch_on": bool(bs) and float(bs.get("pps") or 0) > 0, "batch_answering": int(bs.get("answering") or 0)})
+
+
+@bp.post("/trackers/test")
+def trackers_test():
+    """One scrape of an indexed torrent (the one trackers claim most seeders for) to this tracker, short timeout."""
+    import trackers as TR
+    from scraper import test_tracker
+    url = str((request.get_json(silent=True) or {}).get("url") or "").strip()
+    err = TR.tracker_problem(url)
+    if err:
+        return jsonify({"error": err}), 400
+    return jsonify({"url": url, **test_tracker(url, _test_hash())})
+
+
+def _test_hash():
+    st = _store()
+    try:
+        n = int(st.cols.n)
+        if n:
+            return st.cols.ih_hex(int(st.cols.c["seeders"][:n].argmax()))
+    except Exception:
+        log.debug("no indexed torrent for the tracker test", exc_info=True)
+    return os.urandom(20).hex()
 
 
 # ------------------------------------------------------------ settings, suggestions, forecast (settings.py, advisor.py)
@@ -259,12 +300,13 @@ def restart():
     which systemd's Restart=on-failure turns into a restart. Only under systemd: otherwise nobody would start it again."""
     if not os.environ.get("INVOCATION_ID"):
         return jsonify({"error": "not running under systemd: restart it yourself"}), 409
-    _restart_soon()
+    restart_soon()
     log.warning("restart requested from the admin panel")
     return jsonify({"ok": True})
 
 
-def _restart_soon():
+def restart_soon():
+    """Restart through systemd (SIGUSR1 -> app.py flushes and exits 75): the admin panel and the automatic compaction."""
     import signal
 
     def later():
@@ -277,10 +319,16 @@ def _restart_soon():
 def compact_get():
     """Deleted torrents still on disk, the space a compaction would give back, the last compaction (4.12)."""
     import compact
-    st = _CFG["get_store"]()
-    return jsonify({**st.compact_estimate(), "dead_purged": int(st.counters.get("dead_purged", 0)),
-                    "requested": compact.requested(_CFG["dir"]), "last": compact.last_report(_CFG["dir"]),
-                    "systemd": bool(os.environ.get("INVOCATION_ID"))})
+    st, mgr = _CFG["get_store"](), _CFG["get_settings"]()
+    est = st.compact_estimate()
+    pct = int(mgr.effective("compact_auto_pct") or 0) if mgr is not None else 0
+    hour = int(mgr.effective("compact_hour") or 0) if mgr is not None else 4
+    systemd = bool(os.environ.get("INVOCATION_ID"))
+    return jsonify({**est, "dead_purged": int(st.counters.get("dead_purged", 0)), "revived": int(st.counters.get("revived", 0)),
+                    "tombstones": st.graves.count(), "requested": compact.requested(_CFG["dir"]),
+                    "last": compact.last_report(_CFG["dir"]), "systemd": systemd,
+                    "auto": {"pct": pct, "hour": hour,
+                             "next_at": compact.next_window(_CFG["dir"], est, pct, hour) if systemd else None}})
 
 
 @bp.post("/compact")
@@ -291,7 +339,7 @@ def compact_post():
         return jsonify({"error": "not running under systemd: stop the service and run tools.py compact"}), 409
     import compact
     compact.request(_CFG["dir"])
-    _restart_soon()
+    restart_soon()
     log.warning("compaction requested from the admin panel: restarting")
     return jsonify({"ok": True})
 

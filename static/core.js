@@ -76,7 +76,11 @@ const plural = (n, one, many) => `${fmtNum(n)} ${n === 1 ? one : (many || one + 
 
 async function api(path) {
   const r = await fetch(path);
-  if (!r.ok) { const e = new Error(path + " → " + r.status); e.status = r.status; throw e; }
+  if (!r.ok) {
+    const e = new Error(path + " → " + r.status); e.status = r.status;
+    try { e.data = await r.json(); } catch {}          // e.g. 410 with a tombstone (torrent page)
+    throw e;
+  }
   return r.json();
 }
 const store = { get(k) { try { return localStorage.getItem(k); } catch { return null; } },
@@ -104,6 +108,7 @@ const ICONS = {
   logout: ["M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3", "M10 17l-5-5 5-5", "M5 12h11"],
   pulse: ["M3 12h4l3-7 4 14 3-7h4"],
   sparkle: ["M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"],
+  plus: ["M12 5v14", "M5 12h14"],
   Video: ["M4 6h11a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1z", "M16 10l5-3v10l-5-3"],
   Audio: ["M9 18V5l11-2v13", "M3 18a3 3 0 1 0 6 0a3 3 0 1 0-6 0", "M14 16a3 3 0 1 0 6 0a3 3 0 1 0-6 0"],
   Images: ["M4 5h16a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z", "M3 16l5-5 4 4 3-3 6 6", "M14.5 8.5v.01"],
@@ -121,16 +126,16 @@ function icon(name, size = 16, cls) {
 }
 
 /* ---------------------------------------------------------------- health vocabulary (records.health_state on the server) */
-// Only what the crawler REACHED by connecting counts as real; trackers' figures are what they claim.
+// Only what the crawler REACHED by connecting counts as real; the DHT estimate (BEP 33) and trackers' figures are claims.
 const STATE_ORDER = ["alive", "weak", "claimed", "quiet", "dead", "unknown"];
 const STATE_LABEL = { alive: "Alive", weak: "Leechers only", claimed: "Unconfirmed", quiet: "No activity", dead: "Dead", unknown: "Not measured" };
 const STATE_HELP = {
   alive: "The crawler connected to at least one seeder (complete torrent) in the latest scan.",
   weak: "No seeder reached, but the crawler connected to leechers.",
-  claimed: "Trackers report seeders/peers, but the crawler could not reach any of them: stale, unreachable (NAT, uTP/encryption only) or inflated figures.",
-  quiet: "Trackers report 0 seeders and 0 peers, but it is not confirmed yet: a tracker that does not know the torrent also answers 0.",
-  dead: "0 seeders and 0 peers in 3 or more measurements verified by 2 or more trackers, spread over at least 12 h.",
-  unknown: "Not measured yet, or no tracker has answered.",
+  claimed: "The DHT estimate (BEP 33) or trackers report seeders/peers, but the crawler could not reach any of them: stale, unreachable (NAT, uTP/encryption only) or inflated figures.",
+  quiet: "Scanned, nobody reached and nobody claims a swarm, but it showed some sign of life in the last 7 days (or the last scans are too few).",
+  dead: "No sign of life for 7 days or more (nobody reached, no DHT address or sighting, no claimed swarm) and the last 3 scans reached nobody. After 60 days it is removed.",
+  unknown: "Not measured yet.",
 };
 const SRC_LONG = { announce: "announce_peer (a node announced it to us)", get_peers: "get_peers (a node looked for it)", bep51: "BEP 51 sampling" };
 const ROLE_LABEL = { "1": "Seeder", "0": "Leecher", "-1": "Unknown role" };
@@ -145,7 +150,7 @@ const srcText = src => (src || "").split("").map(c => PEER_SRC[c] || c).join(" +
 function claimTitle(r) {
   return `Reached by connecting: ${fmtNum(r.seeders)} seeders · ${fmtNum(r.peers)} leechers` +
     (r.conf_at ? ` (${fmtRel(r.conf_at)})` : " (never connected)") +
-    (r.claimed_seeders != null ? ` · trackers claim ${fmtNum(r.claimed_seeders)} seeders` + (r.claimed_peers != null ? ` / ${fmtNum(r.claimed_peers)} leechers` : "") : "");
+    (r.claimed_seeders != null ? ` · DHT / trackers claim ${fmtNum(r.claimed_seeders)} seeders` + (r.claimed_peers != null ? ` / ${fmtNum(r.claimed_peers)} leechers` : "") : "");
 }
 function scanText(r) {                           // last periodic health scan + next one
   const now = Date.now() / 1000;
@@ -168,7 +173,8 @@ function spanNodes(text, spans) {
   if (pos < text.length) out.push(text.slice(pos));
   return out;
 }
-const trShort = host => (host || "?").replace(/^tracker\./, "");
+const DHT_ESTIMATE = "dht:bep33";                // the DHT's own estimate, stored like a tracker's scrape (5.2)
+const trShort = host => host === DHT_ESTIMATE ? "DHT estimate" : (host || "?").replace(/^tracker\./, "");
 const hostOf = u => { try { return new URL(String(u).replace(/^udp:/, "http:")).hostname; } catch { return u; } };
 
 /* ---------------------------------------------------------------- buttons: temporary label, busy state */
@@ -307,11 +313,11 @@ const UI = {
         h("span", { class: "meter__s" }, h("b", null, fmtNum(s)), h("small", null, "seed")),
         h("span", { class: "meter__p" }, h("b", null, fmtNum(p)), h("small", null, "leech"))),
       h("div", { class: "meter__bar", "aria-hidden": "true" }, h("i", { style: `width:${s + p ? Math.max(share, 4).toFixed(1) : 0}%` })),
-      claim > s ? h("div", { class: "meter__claim" }, icon("warn", 12), `trackers say ${fmtCompact(claim)}`) : null);
+      claim > s ? h("div", { class: "meter__claim", title: "DHT estimate (BEP 33) or trackers: unverified" }, icon("warn", 12), `claimed ${fmtCompact(claim)}`) : null);
   },
   seedsInline(r) {                               // compact "Seeders ✓ 12 (trackers: 40)" for cards
     return h("span", { class: "seeds-inline" + (r.seeders ? " is-ok" : ""), title: claimTitle(r) }, "Seeders ", h("b", null, fmtNum(r.seeders)),
-      r.claimed_seeders > r.seeders ? h("span", { class: "muted" }, ` (trackers: ${fmtNum(r.claimed_seeders)})`) : null);
+      r.claimed_seeders > r.seeders ? h("span", { class: "muted", title: "DHT estimate (BEP 33) or trackers: unverified" }, ` (claimed: ${fmtNum(r.claimed_seeders)})`) : null);
   },
   bars(rows, fmt, opts = {}) {
     if (!rows.length) return UI.empty("No data yet");
@@ -323,14 +329,14 @@ const UI = {
   },
 };
 
-/* "Sources" of the latest health measurement: each tracker's claim, then what the crawler saw by connecting */
+/* "Sources" of the latest health measurement: what the crawler saw by connecting, the DHT estimate and each tracker's claim */
 function sourcesList(hd) {
   if (!hd) return null;
   const items = hd.tr.map(t => t.s != null
-    ? h("li", { class: "src", title: `${t.h}: reports ${t.s} seeders / ${t.l} leechers` + (t.r != null ? `; returned ${t.r} addresses on announce` : "") },
+    ? h("li", { class: "src", title: (t.h === DHT_ESTIMATE ? "DHT estimate (BEP 33, Bloom filters from the nodes that store the swarm)" : t.h) + `: reports ${t.s} seeders / ${t.l} leechers` + (t.r != null ? `; returned ${t.r} addresses on announce` : "") },
         h("span", { class: "src__name" }, trShort(t.h)), h("span", { class: "src__val" }, fmtNum(t.s), " / ", fmtNum(t.l)))
     : h("li", { class: "src src--bad", title: `${t.h}: ${t.e || "no response"}` }, h("span", { class: "src__name" }, trShort(t.h)), h("span", { class: "src__val" }, "no answer")));
-  items.unshift(h("li", { class: "src src--conn" + (hd.cs ? " is-ok" : ""), title: "What the crawler saw by CONNECTING in that probe: confirmed seeders (full bitfield) and leechers. It is the only verified figure; tracker figures are what they claim." },
+  items.unshift(h("li", { class: "src src--conn" + (hd.cs ? " is-ok" : ""), title: "What the crawler saw by CONNECTING in that probe: confirmed seeders (full bitfield) and leechers. It is the only verified figure; the DHT estimate and tracker figures are what they claim." },
     h("span", { class: "src__name" }, icon("check", 12), "connected"), h("span", { class: "src__val" }, fmtNum(hd.cs), " / ", fmtNum(hd.cp))));
   if (hd.dht) items.push(h("li", { class: "src", title: "Addresses returned by the DHT (unverified)" }, h("span", { class: "src__name" }, "DHT"), h("span", { class: "src__val" }, fmtNum(hd.dht) + " addr")));
   return h("div", { class: "sources" }, h("p", { class: "sources__head" }, "Seeders / leechers by source · measured ", fmtRel(hd.at)), h("ul", { class: "sources__list" }, items));

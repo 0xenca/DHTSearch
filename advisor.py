@@ -7,7 +7,7 @@ Everything is computed from a SNAPSHOT dict (pure functions, easy to test):
   guard       MemGuard.info()    (budget_mb, level, anon_mb, event_at)
   history     history points of the last 24 h (stats.py: t, torrents, chk, overdue, cpu, cpu_cores, mem_mb, rprobes…)
   settings    effective settings (settings.Manager.all_effective())
-  cores, mem_limit_mb (machine / container memory, without the service's own limit), disk {free, total, data}, trackers (crawler.tracker_report()), default_password, uptime, now
+  cores, mem_limit_mb (machine / container memory, without the service's own limit), disk {free, total, data}, trackers (trackers.report() rows: in_use, answering, silent…), default_password, uptime, now
 
 Sizing uses the SAME formulas as install.sh (suggest_sizing; tests/test_advisor.py checks they agree).
 A suggestion is `safe` when auto-tune may apply it: one bounded step on a knob the guards can undo.
@@ -282,11 +282,15 @@ def advice(snap, m):
         out.append(_sug(None, None, None, "warn", "The data store is the bottleneck",
                         f"Applying the workers' results takes {lv['dispatch_ms']:.0f} ms per round: more workers will not help; "
                         "probes handed out are slowed down automatically.", False))
-    bad = [t["url"] for t in (snap.get("trackers") or []) if t.get("configured") and
-           (t.get("scrape_ok", 0) + t.get("scrape_fail", 0)) >= 50 and (t.get("scrape_rate") or 0) < 0.2]
+    cn = (snap.get("analytics") or {}).get("counters") or {}
+    if (snap.get("uptime") or 0) > 3600 and (m.get("scans_1h") or 0) >= 100 and not cn.get("bep33_replies"):
+        out.append(_sug(None, None, None, "warn", "The DHT scrape (BEP 33) never answered",
+                        "Health scans ask the DHT nodes for a seeders estimate and none has answered: check that the DHT UDP "
+                        "port(s) can send and receive (firewall, router). Without it only the peers reached count.", False))
+    bad = [t["url"] for t in (snap.get("trackers") or []) if t.get("silent")]
     if bad:
-        out.append(_sug(None, None, None, "info", f"{len(bad)} tracker(s) almost never answer",
-                        "Consider removing them from data/trackers.txt: " + ", ".join(bad[:5]), False))
+        out.append(_sug(None, None, None, "info", f"{len(bad)} tracker(s) did not answer in a day",
+                        "Admin → Trackers → “Remove the silent ones”: " + ", ".join(bad[:5]), False))
     f = forecast(snap, m)
     if f["disk"]["days_left"] is not None and f["disk"]["days_left"] < 30:
         out.append(_sug(None, None, None, "bad", "Disk almost full",
@@ -405,8 +409,10 @@ class Advisor:
         live = cr.snapshot() if cr is not None and hasattr(cr, "snapshot") else {}
         trk = []
         if cr is not None and hasattr(cr, "tracker_report"):
+            from trackers import report
             try:
-                trk = cr.tracker_report()
+                trk = report((mgr.effective("trackers") if mgr is not None else None) or cr.cfg.get("trackers") or [],
+                             cr.tracker_report(), (live.get("batch_scrape") or {}).get("trackers") or [], now)
             except Exception:
                 trk = []
         return {"now": now, "analytics": st.analytics() if st is not None else {}, "live": live,

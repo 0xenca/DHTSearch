@@ -136,10 +136,7 @@
     const panes = {
       overview: buildOverview(),
       settings: buildSettings(),
-      trackers: [card({ title: "Trackers: do they really answer?", id: "adm-trackers" },
-        UI.help(null, "Answers the crawler has received since it started. If a tracker never answers, the \"verified\" figures depend on the others; ",
-          "if NONE answers, check that the server can get out over UDP (firewall/router). To check a specific torrent, open its page and click \"Verify live now\"."),
-        E.trBox = h("div", { class: "note" }, "Loading…"))],
+      trackers: buildTrackers(),
       rules: [card({ title: "Hide from search" },
         UI.help(null, "Torrents whose name or files match disappear from search, autocomplete, \"similar\" and their public page. ",
           h("b", null, "They are not deleted"), ": they stay indexed, keep being measured, and you can show them again by pausing or deleting the rule. Case and accents do not matter. ",
@@ -182,7 +179,7 @@
   }
   function loadSub(id) {
     if (id === "overview" || id === "settings") loadConfig();
-    else if (id === "trackers") loadStatus();
+    else if (id === "trackers") loadTrackers();
     else if (id === "rules") loadRules();
     else if (id === "hidden") loadHidden();
     else if (id === "peers") loadPeers();
@@ -193,7 +190,7 @@
   const CFG = { data: null, dirty: false, inputs: {} };
   const APPLY = { live: ["ok", "applies at once"], restart: ["warn", "applies when the service restarts"], installer: ["accent", "applied by install.sh (run it again)"] };
   const fmtH = x => x == null ? "—" : x < 1 ? "< 1 h" : x < 48 ? fmtDec(x) + " h" : fmtDec(x / 24) + " d";
-  const fmtVal = v => typeof v === "boolean" ? (v ? "on" : "off") : typeof v === "number" ? (Number.isInteger(v) ? fmtNum(v) : fmtDec(v)) : String(v);
+  const fmtVal = v => Array.isArray(v) ? `${v.length} URLs` : typeof v === "boolean" ? (v ? "on" : "off") : typeof v === "number" ? (Number.isInteger(v) ? fmtNum(v) : fmtDec(v)) : String(v);
 
   function buildOverview() {
     E.ovNotes = h("div", { class: "stack" });
@@ -216,9 +213,11 @@
         E.ovScale),
       card({ title: "Dead torrents and disk", id: "adm-disk" },
         UI.help(null, "Torrents with no sign of life for the days set in Settings → Maintenance (nobody reached, no DHT address or sighting, ",
-          "no tracker claiming a swarm, and the last 3 scans reached nobody) are deleted once a day. Deleted torrents keep their disk ",
-          "until a compaction rewrites the data without them: the service restarts, compacts (minutes with millions of torrents: the web ",
-          "is unavailable meanwhile) and rebuilds the search index in the background. Also: tools.py compact with the service stopped."),
+          "no tracker claiming a swarm, and the last 3 scans reached nobody) are deleted once a day; a tombstone keeps their name and ",
+          "dates, so their page says when they died instead of \"not found\". Deleted torrents keep their disk until a compaction rewrites ",
+          "the data without them: the service restarts, compacts (minutes with millions of torrents: the web is unavailable meanwhile) and ",
+          "rebuilds the search index in the background. It runs by itself (Settings → Maintenance: share deleted and hour, at most once a ",
+          "week, under systemd), with the button below, or with tools.py compact with the service stopped."),
         E.ovDisk)];
   }
 
@@ -241,8 +240,13 @@
         UI.figure("Deleted, still on disk", fmtNum(d.deleted), `of ${fmtNum(d.documents)} documents`, d.deleted ? "warn" : null),
         UI.figure("A compaction frees ≈", fmtBytes(d.reclaim_bytes), "metadata, names, health slots, index"),
         UI.figure("Dead torrents deleted", fmtNum(d.dead_purged), d.purge_dead_days ? `after ${fmtNum(d.purge_dead_days)} days without a sign of life` : "purge off (0 days)"),
-        UI.figure("Last compaction", last && last.at ? fmtRel(last.at) : "never", !last ? "" : last.result === "ok" ? `${fmtNum(last.deleted)} removed · ${fmtDec(last.freed_mb)} MB freed · ${fmtDec(last.seconds)} s`
-          : last.result === "failed" ? "failed: the data was left as it was (see the log)" : last.result)),
+        UI.figure("Tombstones", fmtNum(d.tombstones), `${fmtNum(d.revived)} came back and were indexed again`),
+        UI.figure("Automatic compaction", !d.auto || !d.auto.pct ? "off" : d.auto.next_at ? fmtRel(d.auto.next_at) : "waiting",
+          !d.auto || !d.auto.pct ? "Settings → Maintenance" : !d.systemd ? "only under systemd" :
+          d.auto.next_at ? `${fmtDateTime(d.auto.next_at)} · ≥ ${d.auto.pct} % deleted` : `when ≥ ${d.auto.pct} % is deleted, at ${String(d.auto.hour).padStart(2, "0")}:00`),
+        UI.figure("Last compaction", last && last.at ? fmtRel(last.at) : "never", !last ? "" : (last.by === "auto" ? "automatic · " : "") +
+          (last.result === "ok" ? `${fmtNum(last.deleted)} removed · ${fmtDec(last.freed_mb)} MB freed · ${fmtDec(last.seconds)} s`
+          : last.result === "failed" ? "failed: the data was left as it was (see the log)" : last.result))),
       h("div", { class: "toolbar toolbar--end" }, btn));
   }
 
@@ -357,6 +361,7 @@
     };
     const input = r => {
       let el;
+      if (r.type === "list") return h("button", { type: "button", class: "linkish", onclick: () => showSub("trackers") }, `${(r.value || []).length} in use · edit in Trackers`);
       if (r.type === "bool") el = h("input", { type: "checkbox", "aria-label": r.label, checked: !!r.value });
       else if (r.choices) { el = h("select", { "aria-label": r.label }, ...r.choices.map(c => h("option", { value: c }, c))); el.value = r.value == null ? r.choices[0] : String(r.value); }
       else if (r.type === "str") el = h("input", { type: "text", value: r.value == null ? "" : String(r.value), "aria-label": r.label, size: "14" });
@@ -630,23 +635,118 @@
       const s = await req("GET", "/api/admin/status");
       const p = s.peers || {};
       E.pwdWarn.hidden = !s.default_password;
-      renderTrackers(s.trackers || []);
       E.status.textContent = `${fmtNum(s.hidden)} of ${fmtNum(s.torrents)} torrents hidden · ` +
         (p.enabled ? `${fmtNum(p.entries)} peers stored (${fmtNum(p.ips)} distinct IPs in ${fmtNum(p.torrents)} torrents, retention ${p.ttl_days} d)` : "peer logging DISABLED (--no-peers)") +
         (s.forced_pending ? ` · ${fmtNum(s.forced_pending)} requested probes queued` : "") +
         (s.recompute && s.recompute.at ? ` · rules applied ${fmtRel(s.recompute.at)} (${s.recompute.took_s} s)` : "");
     } catch {}
   }
-  function renderTrackers(list) {
-    if (!list.length) { E.trBox.replaceChildren(UI.empty("No tracker answer yet", "Or the crawler is not running. If this lasts more than a few minutes, something is wrong.")); return; }
-    const pct = x => x == null ? "—" : Math.round(x * 100) + " %";
-    E.trBox.replaceChildren(UI.table([["Tracker", null, "is-left"], "Scrape OK", "Scrape failed", "Rate", "Announce OK / failed", "Last answer", ["Last error", null, "is-left"]],
-      list.slice(0, 30).map(t => h("tr", null,
-        h("td", { class: "is-left mono", title: t.url }, t.url + (t.configured ? "" : " (from the .torrent)")),
-        h("td", null, fmtNum(t.scrape_ok)), h("td", { class: t.scrape_fail > t.scrape_ok ? "is-bad" : "" }, fmtNum(t.scrape_fail)),
-        h("td", { class: t.scrape_rate != null && t.scrape_rate < 0.5 ? "is-bad" : "is-ok" }, pct(t.scrape_rate)),
-        h("td", null, `${fmtNum(t.announce_ok)} / ${fmtNum(t.announce_fail)}`),
-        h("td", null, fmtRel(t.last_ok)), h("td", { class: "is-left is-bad", title: t.last_error }, t.last_error ? `${t.last_error.slice(0, 50)} (${fmtRel(t.last_fail)})` : "—")))));
+  /* ---------------------------------------------------------------- trackers (setting "trackers", edited here) */
+  const TRK = { data: null, draft: [], dirty: false, tests: {} };
+  function buildTrackers() {
+    E.trNotes = h("div", { class: "stack" });
+    E.trBox = h("div", { class: "note" }, "Loading…");
+    E.trUrl = h("input", { type: "url", placeholder: "udp://tracker.example:1337/announce", "aria-label": "Tracker URL to add", size: "40", maxlength: "200" });
+    const addForm = h("form", { class: "inline-form" }, E.trUrl, UI.btn("Add", { kind: "ghost", type: "submit", icon: "plus" }));
+    addForm.onsubmit = e => {
+      e.preventDefault();
+      const u = E.trUrl.value.trim();
+      if (!/^(udp|https?):\/\/[^\s/]+/i.test(u)) { toast("A tracker URL starts with udp://, http:// or https://", true); return; }
+      if (TRK.draft.includes(u)) { toast("Already in the list", true); return; }
+      if (TRK.data && TRK.draft.length >= TRK.data.max) { toast(`At most ${TRK.data.max} trackers`, true); return; }
+      TRK.draft.push(u); E.trUrl.value = ""; trMark(); renderTrackers();
+    };
+    E.trSilent = UI.btn("Remove the silent ones", { kind: "ghost", sm: true, title: "Takes out of the list the trackers in use that gave no answer in the last 24 h", onclick: () => {
+      const silent = (TRK.data.rows || []).filter(r => r.silent && TRK.draft.includes(r.url)).map(r => r.url);
+      if (!silent.length) { toast("Every tracker in use answered in the last 24 h (or was added less than a day ago)"); return; }
+      if (TRK.draft.length - silent.length < 1) { toast("None of them answers: keep at least one (or set Batch scrape packets / s to 0)", true); return; }
+      if (!confirm(`Take ${silent.length} tracker(s) out of the list?\n\n${silent.join("\n")}\n\nNothing is saved until you click Save.`)) return;
+      TRK.draft = TRK.draft.filter(u => !silent.includes(u)); trMark(); renderTrackers();
+    } });
+    E.trSave = UI.btn("Save list", { kind: "primary", disabled: true, onclick: async () => {
+      busy(E.trSave, true, "Saving…");
+      try { await req("POST", "/api/admin/config", { changes: { trackers: TRK.draft } }); TRK.dirty = false; toast("Trackers saved · applied now"); await loadTrackers(); }
+      catch (e) { toast(e.message, true); } finally { busy(E.trSave, false); trMark(); }
+    } });
+    E.trUndo = UI.btn("Discard", { kind: "ghost", disabled: true, onclick: () => { TRK.draft = [...TRK.data.in_use]; trMark(); renderTrackers(); } });
+    E.trReset = UI.btn("Back to the unit's list", { kind: "quiet", sm: true, title: "Forget the list saved here: --tracker, data/trackers.txt or the built-in list", onclick: async () => {
+      if (!confirm("Forget the list saved in the panel and go back to the unit's (--tracker, data/trackers.txt or the built-in list)?")) return;
+      try { await req("POST", "/api/admin/config/reset", { keys: ["trackers"] }); TRK.dirty = false; toast("Trackers: back to the unit's list"); await loadTrackers(); }
+      catch (e) { toast(e.message, true); }
+    } });
+    E.trDirty = h("span", { class: "note" });
+    return [card({ title: "Trackers", id: "adm-trackers", tools: E.trSilent },
+      UI.help(null, "Health scans ask the DHT (BEP 33 estimate and the peers it gives). Trackers are used by the batch scrape ",
+        "(70 torrents per UDP packet) and in magnet links, and by every scan only with ", h("b", null, "Ask trackers in every scan"), " (Settings → Health scans). ",
+        "A tracker that fails rests 10 min, then 1 h, then 6 h, so the silent ones cost almost nothing; one answer brings it back. ",
+        h("b", null, "Answering"), " = an answer in the last 24 h. ", h("b", null, "Test"), " asks it about one indexed torrent now. ",
+        "Changes apply at once when saved; nothing changes until you click Save."),
+      E.trNotes, addForm, E.trBox,
+      h("div", { class: "savebar" }, E.trDirty, E.trReset, h("span", { class: "spacer" }), E.trUndo, E.trSave))];
+  }
+  function trMark() {
+    const cur = TRK.data ? TRK.data.in_use : [];
+    TRK.dirty = TRK.draft.join("\n") !== cur.join("\n");
+    E.trSave.disabled = E.trUndo.disabled = !TRK.dirty;
+    E.trDirty.textContent = TRK.dirty ? `${TRK.draft.length} trackers in the list · unsaved changes` : "";
+  }
+  async function loadTrackers() {
+    try {
+      TRK.data = await req("GET", "/api/admin/trackers");
+      if (!TRK.dirty) TRK.draft = [...TRK.data.in_use];
+      trMark(); renderTrackers();
+    } catch (e) { if (e.status !== 401) E.trBox.replaceChildren(errBox(e)); }
+  }
+  async function testTracker(url, btn) {
+    busy(btn, true, "…");
+    try { TRK.tests[url] = await req("POST", "/api/admin/trackers/test", { url }); }
+    catch (e) { TRK.tests[url] = { ok: false, error: e.message }; }
+    finally { busy(btn, false); renderTrackers(); }
+  }
+  function renderTrackers() {
+    const d = TRK.data;
+    if (!d) return;
+    E.trReset.hidden = d.source !== "panel";
+    E.trNotes.replaceChildren(...[
+      d.source === "panel" ? UI.note(`List saved in this panel (${d.in_use.length} trackers).`) : UI.note(`List of the service options (--tracker, data/trackers.txt or the built-in list): ${d.in_use.length} trackers. Saving here makes a panel list.`),
+      !d.batch_on ? UI.alert("warn", "The batch scrape is off (Batch scrape packets / s = 0, or --no-trackers): trackers are only used in magnet links", d.probe_trackers ? " and in every scan." : ".") : null,
+      d.batch_on && !d.batch_answering && (d.rows || []).some(r => r.batch && (r.batch.ok + r.batch.err) > 0)
+        ? UI.alert("bad", "No tracker answered the batch scrape in the last 24 h: check that the server can get out over UDP (firewall/router).") : null,
+    ].filter(Boolean));
+    const byUrl = Object.fromEntries((d.rows || []).map(r => [r.url, r]));
+    const urls = [...TRK.draft, ...(d.rows || []).map(r => r.url).filter(u => !TRK.draft.includes(u))];
+    if (!urls.length) { E.trBox.replaceChildren(UI.empty("No trackers", "Add one above.")); return; }
+    const status = (r, inUse) => {
+      if (!r) return UI.tag("new", "accent", "Not asked yet (saved lists are used within a minute)");
+      if (r.answering) return UI.tag("answering", "ok", "Answered " + fmtRel(r.last_ok));
+      if (r.batch && r.batch.resting) return UI.tag("resting", "warn", "Failed several times: resting until " + new Date(r.batch.rest_until * 1000).toLocaleTimeString());
+      if (r.silent) return UI.tag("silent", "bad", "No answer in the last 24 h");
+      return inUse ? UI.tag("waiting", "", "No answer yet") : UI.tag("not in use", "", "Seen in .torrent files asked by scans");
+    };
+    E.trBox.replaceChildren(UI.table([["In use", "Uncheck to take it out of the list (then Save)"], ["Tracker", null, "is-left"], "Status", "Last answer",
+      ["Batch OK / failed", "Batch scrape rounds (70 torrents each) that got an answer / did not"], ["Scans OK / failed", "Scrapes from health scans (only with Ask trackers in every scan)"],
+      ["Last error", null, "is-left"], ["Test", "One scrape now"]],
+      urls.slice(0, 80).map(u => {
+        const r = byUrl[u], inUse = TRK.draft.includes(u), b = (r && r.batch) || null, p = (r && r.probe) || null, t = TRK.tests[u];
+        const tg = h("input", { type: "checkbox", checked: inUse, "aria-label": "Use " + u });
+        tg.onchange = () => {
+          if (tg.checked) { if (!TRK.draft.includes(u)) TRK.draft.push(u); }
+          else TRK.draft = TRK.draft.filter(x => x !== u);
+          trMark(); renderTrackers();
+        };
+        const test = UI.btn("Test", { kind: "ghost", sm: true });
+        test.onclick = () => testTracker(u, test);
+        return h("tr", { class: inUse ? "" : "is-muted" },
+          h("td", null, h("label", { class: "toggle toggle--bare" }, tg, h("span", { class: "toggle__track", "aria-hidden": "true" }))),
+          h("td", { class: "is-left mono", title: u }, u),
+          h("td", null, status(r, inUse)),
+          h("td", null, r && r.last_ok ? fmtRel(r.last_ok) : "—"),
+          h("td", null, b ? `${fmtNum(b.ok)} / ${fmtNum(b.err)}` : "—"),
+          h("td", null, p ? `${fmtNum(p.scrape_ok)} / ${fmtNum(p.scrape_fail)}` : "—"),
+          h("td", { class: "is-left is-bad", title: (r && r.last_error) || "" }, r && r.last_error ? r.last_error.slice(0, 50) : "—"),
+          h("td", { class: "is-left" }, test, t ? h("span", { class: "note " + (t.ok ? "is-ok" : "is-bad") },
+            " " + (t.ok ? `ok · ${fmtNum(t.ms)} ms · ${fmtNum(t.seeders)} seeders` : (t.error || "failed").slice(0, 60))) : null));
+      }), "tbl--left"));
   }
 
   /* ---------------------------------------------------------------- rules */
@@ -852,7 +952,7 @@
   window.onAdminRefresh = () => {
     loadStatus();
     const sub = curSub();
-    if (sub === "settings" && CFG.dirty) return;
+    if ((sub === "settings" && CFG.dirty) || (sub === "trackers" && TRK.dirty)) return;
     if (sub === "overview" || sub === "settings" || sub === "trackers") loadSub(sub);
     else if (sub === "ai") loadAI();
   };

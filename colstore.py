@@ -42,7 +42,7 @@ COLUMNS = (
     # zeros and are backfilled (store.backfill_alive).
     ("alive_at", np.uint32),
 )
-F_PRIVATE, F_DELETED, F_DEAD = 1, 2, 4
+F_PRIVATE, F_DELETED = 1, 2                             # flags bits; 4 = "dead" of ≤ 5.1 (no longer written or read)
 AI_DONE, AI_ALLOW, AI_HIDE, AI_ERR = 1, 2, 4, 8        # analysed · shown by the admin · hidden by the admin · model error
 
 # Extensions as a BITMASK (the "exts" column): one bit per common extension, so the extension facet costs 4 B per torrent

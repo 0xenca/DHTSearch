@@ -4,7 +4,8 @@
 - DHT: an iterative get_peers through 3 nodes finds a stored peer;
 - peer connections: MSE refused -> plain, plain-only peer with "require", lazy bitfield + have = seeder, half bitfield = leecher;
 - OwnEngine in a thread with a worker's RemoteStore: fetch with a known peer (metadata, files, health breakdown, peers),
-  a UDP tracker (scrape + announce peers), a re-scan of a leecher, a probe without peers given up, an announce_peer and
+  a UDP tracker (scrape + announce peers, probe_trackers on), a re-scan without trackers (BEP 33 estimate), a re-scan
+  of a leecher, a probe without peers given up, an announce_peer and
   BEP 51 samples arriving from another DHT node, an incoming peer connection;
 - ShardedCrawler with engine "own" and a real Store: the seeder found through the DHT, the torrent indexed.
 """
@@ -278,7 +279,7 @@ def _engine(aux):
     port = free_port()
     st = RemoteStore(tmp, seed_nodes=[f"{other_addr[0]}:{other_addr[1]}"])
     eng = OwnEngine(st, {"port": port, "bootstrap": [], "allow_private": True, "use_trackers": True, "trackers": [turl],
-                         "nopeer_giveup": 2, "refresh_window": 4, "health_window": 3, "probe_timeout": 30,
+                         "probe_trackers": True, "nopeer_giveup": 2, "refresh_window": 4, "health_window": 3, "probe_timeout": 30,
                          "state_file": os.path.join(tmp, "dht_state-3.bin"), "sample_qps": 20})
     jobs = queue.Queue()
 
@@ -421,6 +422,32 @@ def _engine(aux):
         assert d6["ci"] == 1 and st.counters["incoming_utp"] == 1, (d6, st.counters["incoming_utp"])
         assert eng.snapshot()["incoming_utp"] >= 1
         print("engine: incoming uTP connection for a running probe: OK")
+
+        # 5.2 default: probes without trackers. The DHT scrape (BEP 33) of "other" is the claim; the tracker is not asked
+        eng.apply_setting("probe_trackers", False)
+        ih7_info, ih7_b, n7 = make_torrent(name="bep33")
+        ih7 = ih7_b.hex()
+        lee7 = aux.call(FakeSeeder(ih7_info, ih7_b, n7, seed=False).start())
+
+        async def store7():
+            now = time.time()
+            other._store(ih7_b, ("127.0.0.1", lee7.port), now)              # a DHT value: reached as a leecher
+            other._store(ih7_b, ("127.0.0.2", 6881), now, seed=True)        # announced as a seed (nobody listens)
+        aux.call(store7())
+        scrapes0, b33 = tracker.scrapes, st.counters["bep33_probes"]
+        jobs.put((ih7, "refresh"))
+        wait_for(lambda: any(e[1] == ih7 for e in evs("u")), 15, what="re-scan with the DHT scrape")
+        u7 = [e for e in evs("u") if e[1] == ih7][0]
+        d7 = u7[6]
+        est = [t for t in d7["tr"] if t["u"] == "dht:bep33"]
+        assert len(est) == 1 and len(d7["tr"]) == 1, d7["tr"]                    # no tracker entry at all
+        assert est[0]["s"] <= 1 and est[0]["l"] <= 1 and est[0]["s"] + est[0]["l"] >= 1, est
+        assert d7["cp"] == 1 and d7["dht"] == 2, d7
+        assert u7[4] == "scrape" and u7[5] == 1, u7                             # BEP 33 counts as a claiming source
+        assert tracker.scrapes == scrapes0, "probe_trackers off: the tracker is not asked"
+        assert st.counters["bep33_replies"] >= 1 and st.counters["bep33_probes"] == b33 + 1
+        lee7.close()
+        print("engine re-scan without trackers: DHT scrape (BEP 33) estimate stored as dht:bep33: OK")
 
         snap = eng.snapshot()
         assert snap["active_probes"] == 0 and snap["nodes_known_to_crawl"] >= 1

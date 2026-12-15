@@ -33,8 +33,8 @@ const MB = 2 ** 20, GB = 2 ** 30;
 const SIZE_FACETS = { "< 1 MB": [0, MB - 1], "1–100 MB": [MB, 100 * MB - 1], "100 MB–1 GB": [100 * MB, GB - 1],
                       "1–10 GB": [GB, 10 * GB - 1], "10–50 GB": [10 * GB, 50 * GB - 1], "> 50 GB": [50 * GB, 0] };
 const AGES = [["", "Any time"], ["24h", "Last 24 h"], ["7d", "Last 7 days"], ["30d", "Last 30 days"], ["90d", "Last 90 days"]];
-const HEALTHS = [["", "Any"], ["alive", "Alive (seeder reached)"], ["weak", "Leechers only"], ["claimed", "Unconfirmed (only trackers claim it)"],
-                 ["quiet", "No activity"], ["dead", "Dead (confirmed)"], ["unknown", "Not measured"], ["verified", "A tracker answered"]];
+const HEALTHS = [["", "Any"], ["alive", "Alive (seeder reached)"], ["weak", "Leechers only"], ["claimed", "Unconfirmed (only claimed)"],
+                 ["quiet", "No activity"], ["dead", "Dead (7+ days without life)"], ["unknown", "Not measured"], ["verified", "DHT estimate or tracker answered"]];
 const CHECKS = [["", "Any"], ["24h", "Last 24 h"], ["week", "1–7 days ago"], ["old", "More than 7 days ago"], ["never", "Never"], ["overdue", "Overdue"]];
 const SCOPES = [["", "Name and files"], ["name", "Name only"], ["files", "Files only"]];
 const SYNTAX = [
@@ -124,7 +124,7 @@ function buildHome() {
   const steps = [
     ["1", "Discover", "Worker processes join the DHT as ordinary nodes and listen for infohashes being announced and searched, and sample other nodes (BEP 51)."],
     ["2", "Index", "For each new infohash the crawler connects to the swarm and fetches the torrent's metadata: its name and the full list of files."],
-    ["3", "Verify", "Every torrent is re-scanned periodically: trackers are asked, and the crawler connects to the peers. Only peers that answer count as seeders."],
+    ["3", "Verify", "Every torrent is re-scanned periodically: the DHT is asked (peers and a seeders estimate) and the crawler connects to the peers. Only peers that answer count as seeders; after 60 days without any sign of life a torrent makes room for new ones."],
   ];
   $("#home").replaceChildren(
     h("section", { class: "hero" },
@@ -387,7 +387,7 @@ function detailBox(r) {
   return h("div", { class: "detail" },
     h("dl", { class: "detail__facts" },
       h("div", null, h("dt", null, "Reached by connecting"), h("dd", null, h("b", null, `${fmtNum(r.seeders)} seeders · ${fmtNum(r.peers)} leechers`), r.conf_at ? ` · ${fmtRel(r.conf_at)}` : " · never connected")),
-      h("div", null, h("dt", null, "Trackers claim"), h("dd", { class: r.state === "claimed" ? "warn-text" : null }, `${fmtNum(r.claimed_seeders)} seeders · ${fmtNum(r.claimed_peers)} leechers`)),
+      h("div", null, h("dt", null, "DHT / trackers claim"), h("dd", { class: r.state === "claimed" ? "warn-text" : null }, `${fmtNum(r.claimed_seeders)} seeders · ${fmtNum(r.claimed_peers)} leechers`)),
       h("div", null, h("dt", null, "Health scan"), h("dd", null, scanText(r).title))),
     sourcesList(r.hd),
     (r.matched_files || []).length ? h("div", { class: "detail__files" }, h("h4", null, "Matching files"),

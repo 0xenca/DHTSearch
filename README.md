@@ -38,14 +38,14 @@ category and health; facets with counts, autocomplete, "did you mean" and highli
 
 ### 💚 Seeders you can trust
 Trackers often claim swarms that don't exist. Each torrent is **re-scanned by connecting to its peers** (uTP and TCP, PEX, DHT);
-public figures are the peers that answered, with the trackers' claim shown apart.
+public figures are the peers that answered, with the DHT's own estimate (BEP 33) and the trackers' claims shown apart.
 
 </td>
 <td width="33%" valign="top">
 
 ### 🕸️ Its own DHT engine
-A pure-Python asyncio engine: DHT node with BEP 42/51 sampling, uTP with LEDBAT, encrypted peer wire (MSE), metadata and PEX,
-batched tracker scrapes. One process per core, no libtorrent.
+A pure-Python asyncio engine: DHT node with BEP 42/51 sampling and BEP 33 scrapes, uTP with LEDBAT, encrypted peer wire (MSE),
+metadata and PEX, batched tracker scrapes. One process per core, no libtorrent, and no need for trackers.
 
 </td>
 </tr>
@@ -68,7 +68,7 @@ container with a few hundred MB of RAM, flat for months.
 
 ### 🛡️ Moderation & control
 A hidden admin console: live settings with suggestions and auto-tune, hide rules, peers per torrent, optional local AI moderation,
-dead-torrent purge and compaction — and a one-command installer that updates and rolls back by itself.
+an editable tracker list with a test button, dead-torrent purge with tombstones and automatic compaction — and a one-command installer that updates and rolls back by itself.
 
 </td>
 </tr>
@@ -143,7 +143,10 @@ flowchart LR
 1. **Discover.** Each worker runs a DHT node: it hears `get_peers` and `announce_peer`, and samples infohashes from other nodes (BEP 51).
 2. **Fetch.** A probe looks the swarm up, connects over uTP or TCP (encrypted first) and downloads the `info` dictionary (BEP 9), checked by SHA-1.
 3. **Index.** Name and every file name go to an on-disk inverted index; hot fields live in memory-mapped columns.
-4. **Measure, again and again.** Every torrent is re-scanned on a schedule set by its state; a scan counts the peers that **answered**.
+4. **Measure, again and again.** Every torrent is re-scanned on a schedule set by its state; a scan counts the peers that **answered**
+   and reads the DHT's estimate of the swarm (BEP 33). Trackers are optional.
+5. **Let go.** A torrent with no sign of life for 60 days is removed to make room for new ones; a small tombstone keeps its name,
+   dates and best figure, so its page says when it died instead of "not found".
 
 ```mermaid
 stateDiagram-v2
@@ -151,11 +154,12 @@ stateDiagram-v2
     [*] --> Unknown
     Unknown --> Alive: a seeder reached
     Unknown --> Weak: only leechers reached
-    Unknown --> Claimed: trackers claim peers,<br>nobody answers
-    Unknown --> Quiet: trackers say 0/0
+    Unknown --> Claimed: DHT or trackers claim peers,<br>nobody answers
+    Unknown --> Quiet: nobody reached,<br>nothing claimed
     Claimed --> Alive
-    Quiet --> Dead: ≥ 3 verified 0/0<br>scans 12 h apart
+    Quiet --> Dead: no sign of life for 7 days,<br>≥ 3 empty scans
     Dead --> Alive: revives
+    Dead --> [*]: 60 days without life:<br>removed, tombstone kept
     Alive --> Weak
     Weak --> Alive
 ```
@@ -164,9 +168,9 @@ stateDiagram-v2
 |---|---|---|
 | 🟢 **Alive** | at least one seeder reached by connecting | every 6 h |
 | 🟡 **Leechers only** (`weak`) | peers reached, but no complete copy | every 12 h |
-| 🟠 **Unconfirmed** (`claimed`) | trackers claim a swarm nobody could reach | 12 h, backing off |
-| ⚪ **No activity** (`quiet`) | trackers report 0 / 0 | 6 h, backing off |
-| 🔴 **Dead** | confirmed empty several times | every 3 days |
+| 🟠 **Unconfirmed** (`claimed`) | the DHT or trackers claim a swarm nobody could reach | 12 h, backing off |
+| ⚪ **No activity** (`quiet`) | nobody reached and nothing claimed | 6 h, backing off |
+| 🔴 **Dead** | no sign of life for 7 days and ≥ 3 empty scans in a row | every 3 days |
 | ⚫ **Not measured** (`unknown`) | not scanned yet | 30 min, backing off |
 
 ## 📚 Documentation
@@ -226,7 +230,8 @@ python app.py --demo                   # synthetic data, no network (to preview 
 Options: `--dht-port 6881` (open UDP on the router; TCP is optional), `--max-probes 150` (simultaneous metadata downloads: the bottleneck),
 `--probe-timeout 90`, `--sample-qps 5` (BEP 51 queries/s), `--queue-max 5000`, `--refresh-share 0.15` (share of probes reserved for
 refreshing seeders/peers of what is already indexed), `--mem-budget MB` (see Memory), `--no-trackers`, `--no-refresh`,
-`--host 0.0.0.0` (local only by default), `--data-dir PATH`, `--workers N` (crawler processes, 0 = auto; see Multi-core).
+`--host 0.0.0.0` (local only by default), `--data-dir PATH`, `--workers N` (crawler processes, 0 = auto; see Multi-core),
+`--tracker URL` (repeatable: the tracker list, see Health), `--probe-trackers` (health probes also ask the trackers; off since 5.2).
 `--engine` (≤ 4.12) is still accepted so old units start, and ignored with a warning in the log.
 `python app.py --help` lists them all.
 
@@ -336,7 +341,9 @@ Other directories: `--src DIR --dst DIR`.
 | `admin_password.hash` | Admin password changed in the panel (PBKDF2 hash, 0600); wins over `TS_ADMIN_PASSWORD` |
 | `autotune.jsonl` | The last 200 auto-tune steps (what, from, to, why) |
 | `dht_own.bin`, `dht_own-<i>.bin` | DHT node id + routing table of worker 0 / worker *i*: a fast start after a restart (`dht_state*.bin` of ≤ 4.12 are removed by `tools.py upgrade`) |
-| `compact.request`, `compact.last.json` | Compaction asked from the admin panel (run at the next start, then removed) and the report of the last one (4.12) |
+| `compact.request`, `compact.last.json` | Compaction asked from the admin panel or by the automatic compaction (JSON `{at, by}`; run at the next start, then removed) and the report of the last one, failed attempts included (4.12, 5.2) |
+| `graves/` | Tombstones of the torrents removed as dead (5.2): immutable segments `seg-*.bin` sorted by infohash, 160 bytes per torrent (name, size, files, category, dates, most seeders reached). Kept by compactions |
+| `trackers.txt` | Optional tracker list, one URL per line (the panel's list wins) |
 | `.compact/`, `.precompact/` | Only while a compaction runs: the new files, and the old ones until the result is verified |
 
 **Do not commit `data/` to a repository.**
@@ -382,7 +389,10 @@ analytics, a torrent page (only its health cards) and the admin panel. Hidden br
 <details>
 <summary><b>Torrent page (`/torrent/<infohash>`)</b></summary>
 
-A standalone, shareable page. Header: category, state, name, size · files · indexed · last scan, and **Open magnet**, copy magnet / infohash, *Find similar*. **Health**: a verdict in plain words, seeders ✓ / leechers ✓ (reached), what trackers claim, last and next scan (or "overdue") and **its evolution over the last 30 days** (solid: reached; dashed: trackers). **Files**: a browsable folder tree or flat list with a text filter and extension chips. **Who reports what**: each tracker's claim next to the direct connection and the DHT. Side column: details (infohash, pieces, creator, comment, original trackers, how it was discovered), file types and similar torrents. With an admin session it adds *Verify live now* and the known peers. "Search" goes back to the search and its filters.
+A standalone, shareable page. Header: category, state, name, size · files · indexed · last scan, and **Open magnet**, copy magnet / infohash, *Find similar*. **Health**: a verdict in plain words, seeders ✓ / leechers ✓ (reached), what trackers claim, last and next scan (or "overdue") and **its evolution over the last 30 days** (solid: reached; dashed: trackers). **Files**: a browsable folder tree or flat list with a text filter and extension chips. **Who reports what**: the DHT estimate (BEP 33) and each tracker's claim next to the direct connection and the DHT addresses.
+A torrent removed as dead answers **410** (`{"gone": true, name, size, files, category, indexed_at, alive_at, purged_at,
+peak_seeders}`) and the page shows "Removed" with its dates and *Find similar*; a torrent indexed again after its removal shows
+"Back after N days". Hidden or blocked torrents never get a tombstone: they stay 404. Side column: details (infohash, pieces, creator, comment, original trackers, how it was discovered), file types and similar torrents. With an admin session it adds *Verify live now* and the known peers. "Search" goes back to the search and its filters.
 
 </details>
 <details>
@@ -410,8 +420,8 @@ remembered and only the visible one is loaded and refreshed. Long explanations a
   crawler loop < 200 ms and memory < 70 % of the budget; connection attempts and connections up to the suggested sizing; a larger
   maximum re-scan share when over 20 % has been overdue for 24 h with the share already at its maximum; batch scrape and give-up
   without peers when switched off; a larger memory budget when the guard slowed the crawler (never automatic). Warnings without a setting:
-  default password, no incoming connections (DHT port not forwarded), trackers that almost never answer, disk full in < 30 days,
-  memory reaching the budget in < 30 days.
+  default password, no incoming connections (DHT port not forwarded), trackers in use that did not answer in a day, the DHT scrape
+  (BEP 33) never answering, disk full in < 30 days, memory reaching the budget in < 30 days.
 - *Forecast*: health scans needed vs done per hour and the time to catch up (or how fast the backlog grows), torrents per day and
   the catalogue in 30 days, free disk and bytes per torrent, memory and its 24 h trend, CPU per core and crawler loop.
 - *Scaling*: worker processes, probes, attempts/s, connections, re-scan slots and scan capacity per hour (slots × measured scans per slot
@@ -428,6 +438,13 @@ saves nothing). Values are kept in `data/settings.json` and win over the unit's 
 unit's value. A web port saved in the panel that is busy at start falls back to the unit's port (noted in the panel) instead of a crash loop.
 "Restart service" appears for pending restart settings when running under systemd (the service flushes and exits; systemd starts it again).
 The memory budget can't exceed half of the container's memory limit.
+
+**Trackers (5.2).** The tracker list is a setting (`trackers`, live) edited in its own tab: every tracker with *in use* on/off,
+its batch-scrape answers and last error, whether it answered in the last 24 h, and a **Test** button (one scrape of a known hash,
+with the time it took or the error). Add a URL (`udp://`, `http://` or `https://`, host and port, no credentials, ≤ 40 trackers),
+**Remove the silent ones** (in use, no answer for a day), **Save** (validated like any setting), **Discard**, or **Back to the unit's
+list**. Where the list comes from: panel > `--tracker` > `data/trackers.txt` > the built-in list. Trackers are used by the batch
+scrape (healthy ones only) and in magnet links; health probes use them only with *Ask trackers in every scan* on (Settings → Health scans).
 
 **Auto-tune** (Settings → Automation, off by default): every 30 min at most it applies ONE safe suggestion (step downs first); if the CPU
 brake or the memory guard trips within 30 min of an increase, the step is undone and that setting is not raised again for 6 h. Every step is
@@ -495,22 +512,25 @@ indexed at all.
 <details>
 <summary><b>Health: what is measured and how "alive / dead" is decided</b></summary>
 
-For each torrent the crawler requests a **scrape from every configured tracker** (`--tracker URL`, repeatable, or `data/trackers.txt` with
-one URL per line; by default the 20 public ones in `trackers.py`) as soon as it is added, and also looks at how many peers it sees when
-connecting (about 18 s at most; it ends earlier if every tracker answers). Each tracker only sees *its* part of the swarm, so the maximum is
-taken. The source and the number of trackers that answered are stored. From that a **state** is decided:
+**DHT first (5.2).** Most public trackers rarely answer, so a health probe relies on the DHT and on connecting: it looks the
+swarm up with `get_peers` asking for a **DHT scrape** (BEP 33: each node answers two Bloom filters, the seeders and the other peers
+that announced to it; the union of all the answers estimates the swarm) and connects to the peers it finds. The estimate is
+stored as one more source, `dht:bep33`. The probe ends once the lookup is done and its connections settled (6 s at least).
+With *Ask trackers in every scan* on (`probe_trackers`, `--probe-trackers`) it also scrapes every configured tracker, as before 5.2.
+The claimed figures are the maximum of the sources (DHT estimate, trackers); the public ones are those reached. From that a
+**state** is decided:
 
 | State | Criterion | Rechecked |
 |---|---|---|
 | **Alive** | at least one seeder **reached by connecting** | every 6 h |
 | **Weak** | no seeder reached, but some leecher reached | every 12 h |
-| **Unconfirmed** (`claimed`) | trackers claim seeders/peers, but the crawler could reach none (inflated, stale, NAT…) | every 12 h; while nobody answers 24 h, 2 d, then 3 d |
-| **Quiet** | 0 seeders and 0 peers according to trackers, **unconfirmed** | every 6 h; while nobody answers 12 h, 24 h, then 2 d |
-| **Dead (confirmed)** | 0/0 in ≥ 3 measurements verified by ≥ 2 trackers each, spread ≥ 12 h apart, and no seeder reached meanwhile | every 3 days (in case it revives) |
-| **Unknown** | never measured, or no tracker answered | 30 min, with exponential backoff up to 3 days |
+| **Unconfirmed** (`claimed`) | the DHT estimate or trackers claim seeders/peers, but the crawler could reach none (inflated, stale, NAT…) | every 12 h; while nobody answers 24 h, 2 d, then 3 d |
+| **Quiet** | scanned, nobody reached and nothing claimed, not dead yet | every 6 h; while nobody answers 12 h, 24 h, then 2 d |
+| **Dead** | no sign of life (see *Dead torrents*) for **7 days**, scanned since, and ≥ 3 scans in a row reaching nobody | every 3 days (in case it revives) |
+| **Unknown** | never measured | 30 min, with exponential backoff up to 3 days |
 
-*A tracker that does not know the torrent answers "0" even if the swarm is alive on the DHT*, which is why "dead" requires repeated
-confirmation. More trackers = a more reliable verdict. Filter: `health:alive|weak|claimed|quiet|dead|unknown|verified`. Each torrent keeps its last
+Before 5.2 "dead" needed 0/0 confirmed by two trackers three times; with trackers that rarely answer almost nothing got there.
+Now it follows the same signs of life as the 60-day removal: a dead torrent is one that is on its way out. Filter: `health:alive|weak|claimed|quiet|dead|unknown|verified`. Each torrent keeps its last
 40 measurements (the API and its page show those of the last 30 days).
 
 **Which torrents were scanned?** Every result shows its last scan ("6 h", "never", or "overdue" when its next scan is past due), with the
@@ -540,6 +560,7 @@ reachable or not (NAT without a forwarded port, uTP/encryption only), stale or e
 
 | Source | What it is | Verified? |
 |---|---|---|
+| DHT estimate (`dht:bep33`, 5.2) | seeders / other peers estimated from the BEP 33 Bloom filters of the DHT nodes asked | no: what peers announced on the DHT |
 | each tracker | seeders / leechers from its scrape, addresses returned on announce, or the error | no: it is what the tracker claims |
 | direct connection | seeders and leechers that **accepted the crawler's connection** and sent their bitfield | **yes** |
 | DHT | addresses returned by `get_peers` | no |
@@ -572,14 +593,14 @@ Fixes behind the "fake-looking" figures:
 <summary><b>Health scans: what a scan does and how they keep up (4.6)</b></summary>
 
 **A health scan** is a probe of up to 20 s (`refresh_window`) that never announces us in the DHT:
-1. it asks **every configured tracker for a scrape** (what each one *claims*: seeders/leechers) and UDP trackers for peers (announce,
-   then `stopped`);
-2. it **looks the swarm up in the DHT** (`get_peers`): addresses of peers, not just "does it still exist";
+1. only with *Ask trackers in every scan* on (`probe_trackers`, off by default since 5.2): it asks **every configured tracker for a scrape** (what each one
+   *claims*: seeders/leechers) and UDP trackers for peers (announce, then `stopped`);
+2. it **looks the swarm up in the DHT** (`get_peers` with `scrape=1`): addresses of peers and the BEP 33 estimate of the swarm;
 3. it **connects** to those peers, to the ones that announced it or seeded it in the last 24 h (`known_connects`) and to the ones
    connected peers tell it about (PEX, 5.0), over uTP or TCP, and counts who accepts: a complete bitfield (checked against the
    torrent's number of pieces) or have_all = seeder ✓, the rest = leecher ✓.
 
-Since 5.0 the scan ends early only when the trackers have answered **and** the connections had their chance: nothing left to try or
+Since 5.0 the scan ends early only when the DHT lookup is done (5.2) or the trackers have answered, **and** the connections had their chance: nothing left to try or
 open, or 6 s since the start (`SETTLE_MIN_S`). Before, it ended 1 s after the last tracker answer, cutting connections that were
 still opening.
 
@@ -600,7 +621,8 @@ needed and ~20,000/h were done. 4.6 closes the gap from both sides:
   torrents. It refreshes what the trackers claim for dead, quiet and twice-unanswered torrents (`light_scans`; no history entry,
   confirmed figures and `checked_at` untouched; a torrent whose trackers go from 0 to a swarm is re-scanned with connection soon),
   and pre-scrapes the newest pending hashes of the `getpeers`/`other` queues: those some tracker knows jump to `prio`
-  (`prescrape_asked`, `prescrape_hits`, `probes_prescraped` / `metadata_ok_prescraped`). Only UDP trackers whose scrapes work.
+  (`prescrape_asked`, `prescrape_hits`, `probes_prescraped` / `metadata_ok_prescraped`). Only UDP trackers whose scrapes work: a
+  tracker that fails 3 times in a row rests 10 min, then 1 h, then 6 h each time, and one answer resets it (5.2).
 
 **Incoming connections.** UDP DHT queries are what discovery feeds on (`get_peers`, `announce_peer`), and the announces of indexed
 torrents are used as above. TCP/uTP peers connecting to us during a probe count in the confirmed figures (`incoming_tcp`,
@@ -627,7 +649,7 @@ minute, probes drop by 25 % steps (down to 25 %), like the memory guard; < 200 m
 
 </details>
 <details>
-<summary><b>Dead torrents: deletion and compaction (4.12)</b></summary>
+<summary><b>Dead torrents: deletion, tombstones and compaction (4.12, 5.2)</b></summary>
 
 A torrent that shows **no sign of life for 60 days** is deleted to leave disk for live ones. Signs of life (column `alive_at`):
 a seeder or leecher reached by connecting, peers found on the DHT, trackers claiming seeders/peers (also in a batch scrape),
@@ -639,13 +661,26 @@ service deletes, in batches of 5,000, the torrents that meet **all** of:
 
 N is the setting *Delete dead torrents after (days)* (Admin → Settings → Maintenance, applies at once; `--purge-dead-days`,
 `TS_PURGE_DEAD_DAYS`; default 60, 0 = never, otherwise at least 14). The count is the counter `dead_purged`. A deleted torrent
-leaves search at once; if it shows up again on the DHT it is fetched and indexed again as a new one.
+leaves search at once; if it shows up again on the DHT it is fetched and indexed again as a new one (counter `revived`).
+
+**Tombstones (5.2).** Before a batch is deleted, one 160-byte record per torrent goes to `data/graves/` (name up to 108 bytes,
+size, files, category, indexed / last sign of life / removed / last scan dates, most seeders reached): ~160 MB per million removed
+torrents, read with a binary search on memory-mapped files (no RAM per tombstone). If the write fails nothing is deleted. Torrents
+hidden by rules or AI and blocked ones get no tombstone. Analytics → Content charts the removals per day and the average life by
+category; Admin → Overview counts the tombstones and the torrents that came back.
 
 Deleting only marks the torrent: its disk space comes back with a **compaction**, which rewrites `meta.log`, `names.dat`,
 `state.bin`, `health.bin` and `health.strings` without the deleted torrents and rebuilds the search index after the start
 (searches are partial until it finishes). Admin → Overview → **Dead torrents and disk** shows the deleted torrents, how much a
 compaction would free and the last compaction; **Compact now** (only under systemd) restarts the service, compacts before serving
-and starts it again. By hand, with the service stopped:
+and starts it again.
+
+**Automatic compaction (5.2).** Under systemd the service asks for a compaction by itself when the deleted torrents reach
+*Compact automatically at (% deleted)* (`compact_auto_pct`, 10 %, 0 = off) during the hour *Automatic compaction hour*
+(`compact_hour`, 4 = 04:00 local time), at most once every 7 days (failed attempts count, so a failing compaction does not loop)
+and only with enough free disk; then it restarts, compacts and serves again. The Overview card shows the next window.
+
+By hand, with the service stopped:
 
 ```bash
 systemctl stop torrent-search
@@ -924,7 +959,7 @@ python tests/test_memory.py            # cold data on disk, history split, compa
 python tests/test_lowmem.py            # mapped columns, checkpoint adoption, 4.3 checkpoints, memory guard, packed history
 python tests/test_tools_upgrade.py     # tools.py upgrade on 4.4 data: confirmed figures, 30-day uptime, idempotent
 python tests/test_schedule.py          # 4.6 re-scan schedule: backoff, relative lateness, announce boost, demand, adaptive share
-python tests/test_scraper.py           # batch scrape against fake UDP trackers on 127.0.0.1 (pre-scrape, light scan)
+python tests/test_scraper.py           # batch scrape against fake UDP trackers on 127.0.0.1 (pre-scrape, light scan, rests, Test)
 python tests/test_sysload.py           # CPU meter, cgroup quota, loop brake
 python tests/test_install_sizing.py    # installer sizing by cores / memory, panel settings precedence (bash)
 python tests/test_install_files.py     # installer: required files list = repository, incomplete copy, roll-back by stage (bash)
@@ -932,8 +967,10 @@ python tests/test_settings.py          # 4.7 panel settings: validation, live ap
 python tests/test_advisor.py           # suggestions, forecast, scaling, auto-tune, sizing parity with install.sh
 python tests/test_pyengine.py          # crawler engine on 127.0.0.1: bencode, MSE, BEP 42, DHT lookups, peer wire, probes, PEX, uTP in/out, sharded
 python tests/test_utp.py               # 5.0 uTP: headers, transfers with loss and reordering, windows, FIN/linger, RESET, incoming limits, TCP race
-python tests/test_purge.py             # 4.12 signs of life, dead candidates, daily deletion, alive_at backfill, setting
-python tests/test_compact.py           # 4.12 compaction: every field kept, failures restore the data, admin request at the start
+python tests/test_purge.py             # 4.12 signs of life, dead candidates, daily deletion, alive_at backfill, setting; 5.2 tombstones, revived
+python tests/test_compact.py           # 4.12 compaction: every field kept, failures restore the data, admin request; 5.2 automatic compaction
+python tests/test_bep33.py             # 5.2 DHT scrape: Bloom filter spec vector, estimates, seed flag, lookup with scrape=1 on 127.0.0.1
+python tests/test_graves.py            # 5.2 tombstones: sorted segments, binary search, merge, truncated names, broken segment set aside
 python tests/test_shards.py            # 4.8 worker processes (3 real processes, fake engine): dispatch, kill/restart, telemetry, stop
 N=20000 python tests/test_migration_perf.py   # migration from the old format and performance
 ```

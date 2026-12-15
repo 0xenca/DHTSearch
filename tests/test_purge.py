@@ -59,10 +59,29 @@ assert sorted(int(x) for x in st.dead_candidates(100, now)) == [], "100 days: no
 assert st.purge_dead(0) == 0, "0 days = off"
 
 live0 = st.live_count
+st.hidden[H(2)] = ("rule1",)                                     # hidden by a rule: deleted, but no tombstone
 assert st.purge_dead(60, now) == 3
 assert st.live_count == live0 - 3 and st.counters["dead_purged"] == 3
 assert st.get(H(1)) is None and st.get(H(7)) is None and st.get(H(3)) is not None
 assert st.purge_dead(60, now) == 0, "idempotent"
+
+# ---- 5.2: tombstones (graves.py) are written before deleting
+g = st.grave(H(1))
+assert g and g["name"] == "purge test 1" and g["size"] == 1001 and g["files"] == 1 and g["purged_at"] == now, g
+assert g["alive_at"] == now - 90 * D and g["indexed_at"] == now - 120 * D and g["category"] in ("Other", "Data", "Software"), g
+assert st.grave(H(7)) and st.grave(H(2)) is None, "hidden by a rule: 404 like before"
+assert st.grave(H(3)) is None, "alive: no tombstone"
+assert st.graves.count() == 2 and st.analytics()["tombstones"] == 2
+assert sum(v for k, v in st.counters.items() if k.startswith("dead_n_")) == 3
+life = sum(v for k, v in st.counters.items() if k.startswith("dead_life_s_"))
+assert life == 30 * D + 30 * D + 59 * D, life                    # alive_at - indexed_at of the 3
+dead_like(10)                                                    # tombstones cannot be written: nothing deleted
+def broken(_recs): raise OSError("disk full")
+st.graves.add = broken
+assert st.purge_dead(60, now) == 0 and st.get(H(10)) is not None and st.live_count == live0 - 3
+del st.graves.add
+dead_like(10, alive_at=now)
+print("tombstones before deleting (none for hidden ones; nothing deleted if they cannot be written): OK")
 est = st.compact_estimate()
 assert est["deleted"] == 3 and est["live"] == live0 - 3 and est["reclaim_bytes"] > 0, est
 st.close()
@@ -110,4 +129,14 @@ mgr = SET.Manager(d, {}, {}, hooks={"store": lambda: st})
 mgr.apply_live("purge_dead_days", 30)
 assert st.purge_dead_days == 30
 print("setting purge_dead_days (0 = off, ≥ 14, live): OK")
+
+# ---- 5.2: a purged torrent indexed again: "revived", its tombstone stays (the page says it came back)
+st = Store(d, indexing=False, session=False)                     # tombstones survive a restart
+rev0 = st.counters.get("revived", 0)
+assert st.grave(H(1))
+st.save_torrent(H(1), {"name": "purge test 1", "size": 1001, "files": [("f1.bin", 1001)]})
+assert st.counters["revived"] == rev0 + 1 and st.get(H(1)) is not None
+assert st.grave(H(1)) is None and st.graves.get(H(1))["purged_at"] == now, "indexed again: no 410, the tombstone stays"
+st.close()
+print("revived: OK")
 print("ALL OK")

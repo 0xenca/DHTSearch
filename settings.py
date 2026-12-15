@@ -50,6 +50,12 @@ _S = [
      "Share reached when ≥ 20 % of the catalogue is overdue (linear in between)."),
     ("batch_scrape_pps", float, 0.0, 20.0, "Health scans", "live", None, "batch_scrape_pps", "Batch scrape packets / s",
      "UDP scrape packets (70 torrents each) per second to each tracker; 0 = off."),
+    ("probe_trackers", bool, None, None, "Health scans", "live", None, "probe_trackers", "Ask trackers in every scan",
+     "Off (default): scans ask the DHT (BEP 33 estimate + the peers it gives) and end when the DHT search ends. On: each "
+     "scan also scrapes and announces to the trackers in use (slower scans, more traffic)."),
+    ("trackers", list, None, None, "Trackers", "live", None, "tracker", "Trackers in use",
+     "Used by the batch scrape and in magnet links (and in scans with “Ask trackers in every scan”). Edit them in "
+     "Admin → Trackers. Without a panel list: --tracker, then data/trackers.txt, then the built-in list."),
     ("sample_qps", float, 0.0, 100.0, "Discovery", "live", None, "sample_qps", "BEP 51 queries / s",
      "DHT sampling queries per second (discovery of new infohashes)."),
     ("bep51_buffer", int, 0, 100000, "Discovery", "live", None, "bep51_buffer", "BEP 51 buffer",
@@ -60,7 +66,12 @@ _S = [
      "Program memory the service may use; the memory guard slows the crawler above 75 %. 0 = automatic."),
     ("purge_dead_days", int, 0, 3650, "Maintenance", "live", "TS_PURGE_DEAD_DAYS", "purge_dead_days", "Delete dead torrents after (days)",
      "Torrents with no sign of life for this many days (nobody reached, no DHT address or sighting, no tracker claiming a "
-     "swarm, the last 3 scans reached nobody) are deleted once a day. 0 = never. Compact (Admin → Overview) to free the disk."),
+     "swarm, the last 3 scans reached nobody) are deleted once a day; a tombstone keeps their name and dates. 0 = never."),
+    ("compact_auto_pct", int, 0, 90, "Maintenance", "live", None, None, "Compact automatically at (% deleted)",
+     "Compact the data (restart of a few minutes, under systemd) when this share of the catalogue is deleted, at most once "
+     "a week, at the hour below. 0 = only by hand (Admin → Overview)."),
+    ("compact_hour", int, 0, 23, "Maintenance", "live", None, None, "Automatic compaction hour",
+     "Local hour (0-23) when an automatic compaction may start."),
     ("autotune", bool, None, None, "Automation", "live", None, None, "Auto-tune",
      "Apply the safe suggestions by itself (one step at most every 30 min, undone if CPU or memory suffer)."),
     ("host", str, None, None, "Network", "restart", "TS_HOST", "host", "Listen on",
@@ -76,6 +87,7 @@ _S = [
 ]
 SPEC = {k: {"key": k, "type": t, "min": lo, "max": hi, "group": g, "apply": ap, "env": env, "dest": dest,
             "label": lab, "help": hlp} for k, t, lo, hi, g, ap, env, dest, lab, hlp in _S}
+TRACKERS_KEY = "trackers"      # the only list setting: tracker URLs (trackers.tracker_problem, ≤ trackers.TRACKERS_MAX)
 CHOICES = {}                   # str settings with a fixed list of values ({key: (values…)}: a <select> in the panel)
 OBSOLETE = ("engine",)          # settings of older versions, ignored without a warning (5.0: one engine)
 
@@ -100,6 +112,8 @@ def check(key, value, limits=None):
     if s is None:
         return None, f"unknown setting: {key}"
     t = s["type"]
+    if t is list:
+        return _check_list(key, value)
     if t is bool:
         if isinstance(value, bool):
             return value, None
@@ -138,6 +152,30 @@ def check(key, value, limits=None):
     if key == "purge_dead_days" and 0 < v < 14:
         return None, "purge_dead_days: 0 (never) or at least 14 days"
     return (round(v, 3) if t is float else v), None
+
+
+def _check_list(key, value):
+    """The tracker list: a list of URLs or one string separated by commas, spaces or new lines (tools.py settings set)."""
+    from trackers import TRACKERS_MAX, tracker_problem
+    items = value.replace(",", " ").split() if isinstance(value, str) else value
+    if not isinstance(items, (list, tuple)):
+        return None, f"{key}: a list of URLs expected"
+    urls = []
+    for u in items:
+        if not isinstance(u, str):
+            return None, f"{key}: a list of URLs expected"
+        u = u.strip()
+        err = tracker_problem(u)
+        if err:
+            return None, f"{key}: {err}"
+        if u in urls:
+            return None, f"{key}: {u} is twice in the list"
+        urls.append(u)
+    if not urls:
+        return None, f"{key}: keep at least one tracker (Batch scrape packets / s = 0 stops asking them)"
+    if len(urls) > TRACKERS_MAX:
+        return None, f"{key}: at most {TRACKERS_MAX} trackers"
+    return urls, None
 
 
 def validate(key, value, limits=None):
@@ -297,7 +335,7 @@ def read_autotune(data_dir, n=200):
 
 
 # ------------------------------------------------------------------ runtime (the running service)
-DEFAULTS = {"autotune": False, "ai_port": 8091, "ai_threads": 1}
+DEFAULTS = {"autotune": False, "ai_port": 8091, "ai_threads": 1, "compact_auto_pct": 10, "compact_hour": 4}
 AI_UNIT = "/etc/systemd/system/torrent-search-ai.service"
 
 
@@ -380,8 +418,17 @@ class Manager:
             fn = self.hooks.get("scraper_pps")
             if fn:
                 fn(float(value))
-        elif key == "autotune":
-            pass
+        elif key in ("autotune", "compact_auto_pct", "compact_hour"):
+            pass                                         # read where they are used (advisor, _flusher)
+        elif key == TRACKERS_KEY:
+            from textutil import set_magnet_trackers
+            set_magnet_trackers(configured=value)
+            cr = self._hook("crawler")
+            if cr is not None and hasattr(cr, "apply_setting"):
+                cr.apply_setting(key, list(value))
+            sc = self._hook("scraper")
+            if sc is not None:
+                sc.refresh_trackers()
         else:
             cr = self._hook("crawler")
             if cr is not None and hasattr(cr, "apply_setting"):

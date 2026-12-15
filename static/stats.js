@@ -141,7 +141,7 @@ const DEFS = [
   { sec: "index", id: "byqueue", kind: "bars", title: "Metadata success by queue", fmt: v => fmtDec(v) + " %", extraHead: "Found / probed", get: a => queueRows(a.counters || {}) },
   { sec: "index", id: "meta_t", kind: "bars", title: "Time until the metadata arrived", extraHead: "Share", get: a => metaTimeRows(a.counters || {}) },
   { sec: "index", id: "whyfail", kind: "bars", title: "Why probes end without metadata", extraHead: "Share", get: a => failRows(a.counters || {}) },
-  { sec: "index", id: "verified", kind: "line", title: "Torrents with a tracker answer", fmt: fmtNum, int: true, axis: "fit", series: [{ key: "verified", name: "Verified", c: C.c3 }] },
+  { sec: "index", id: "verified", kind: "line", title: "Torrents with a claimed swarm size (DHT estimate or tracker)", fmt: fmtNum, int: true, axis: "fit", series: [{ key: "verified", name: "Verified", c: C.c3 }] },
   { sec: "index", id: "queue", kind: "line", title: "Queued infohashes", fmt: fmtNum, int: true, axis: "fit", series: [{ key: "pending", name: "Queued", c: C.c1 }] },
   { sec: "net", id: "bw", kind: "line", title: "Bandwidth", fmt: fmtRate, bytes: true, series: [{ key: "rx_bps", name: "In", c: C.c1 }, { key: "tx_bps", name: "Out", c: C.c2 }] },
   { sec: "net", id: "peers", kind: "line", title: "Peers and connections", fmt: fmtNum, int: true,
@@ -156,9 +156,12 @@ const DEFS = [
   { sec: "content", id: "exts", kind: "bars", title: "Most frequent extensions", get: a => a.extensions.map(x => ({ name: "." + x.name, v: x.count })) },
   { sec: "content", id: "src", kind: "bars", title: "How infohashes are discovered", get: a => a.sources.map(x => ({ name: SRC_NAMES[x.name] || x.name, v: x.count })) },
   { sec: "content", id: "health", kind: "bars", title: "Evidence behind the figures", wideLabel: true,
-    get: a => [{ name: "Crawler connected", v: a.health_reached || 0 }, { name: "A tracker answered", v: a.health_verified }, { name: "No tracker answer", v: a.health_unverified }] },
+    get: a => [{ name: "Crawler connected", v: a.health_reached || 0 }, { name: "DHT estimate or tracker answered", v: a.health_verified }, { name: "Neither answered", v: a.health_unverified }] },
   { sec: "content", id: "ages", kind: "bars", title: "Age of indexed content", get: a => (a.age_buckets || []).map(x => ({ name: x.name, v: x.count })) },
   { sec: "content", id: "top", kind: "top", title: "Most seeded torrents", wide: true, get: a => a.top_seeded || [] },
+  { sec: "content", id: "deaths", kind: "line", title: "Dead torrents removed", fmt: fmtNum, cumulative: true, unit: "d", int: true, axis: "fit",
+    series: [{ key: "dpg", name: "Removed", c: C.c4 }] },
+  { sec: "content", id: "dead", kind: "dead", title: "Dead torrents: how long they lived", get: a => ({ c: a.counters || {}, tomb: a.tombstones || 0 }) },
   { sec: "system", id: "workers", kind: "workers", title: "Crawler processes", wide: true, get: (a, st) => (st && st.live) || {} },
   { sec: "system", id: "conns", kind: "conns", title: "Peer connections: transport, PEX and swarm reach", get: (a, st) => ({ c: (a && a.counters) || {}, lv: (st && st.live) || {} }) },
   { sec: "system", id: "cpu", kind: "line", title: "CPU of every process (% of one core)", fmt: v => fmtDec(v) + " %", series: [{ key: "cpu", name: "CPU", c: C.c1 }] },
@@ -247,6 +250,7 @@ function makeCard(def) {
     else if (def.kind === "matrix") node = scanMatrix(def.get(a));
     else if (def.kind === "workers") node = workersTable(def.get(a, st));
     else if (def.kind === "conns") node = connsTable(def.get(a, st));
+    else if (def.kind === "dead") node = deadTable(def.get(a));
     else node = topTable(def.get(a));
     if (card.tbBtn) card.tbBtn.textContent = asTable ? "Chart" : "Table";
     body.replaceChildren(node);
@@ -373,6 +377,8 @@ function connsTable(d) {
     ["Incoming uTP (total)", fmtNum(g("incoming_utp")), "Peers that connected to us over uTP (often behind NAT)"],
     ["PEX messages", fmtNum(g("pex_msgs")), "Peer exchange (BEP 11): connected peers telling us about other peers"],
     ["Peers learnt by PEX", `${fmtNum(g("pex_peers"))} · ${fmtNum(g("pex_connects"))} connected`],
+    ["DHT scrape answers (BEP 33)", fmtNum(g("bep33_replies")), "DHT nodes that answered a get_peers with Bloom filters of the seeders and leechers they store"],
+    ["Measurements with a DHT estimate", fmtPct(g("bep33_probes"), scans), "Health measurements whose lookup brought at least one BEP 33 answer (since 5.2)"],
     ["Health measurements (since 5.0)", fmtNum(scans)],
     ["…reaching some peer", fmtPct(g("scans_reached"), scans)],
     ["…reaching a seeder", fmtPct(g("scans_seeded"), scans)],
@@ -382,9 +388,21 @@ function connsTable(d) {
   ];
   return h("dl", { class: "facts" }, rows.map(([label, v, tip]) => [h("dt", { title: tip || null }, label), h("dd", null, v)]));
 }
+// 5.2: torrents removed after days without any sign of life (tombstones) and how long they lived, by category
+function deadTable(d) {
+  const c = d.c, cats = Object.keys(c).filter(k => k.startsWith("dead_n_") && c[k]).map(k => k.slice(7));
+  const rows = cats.map(cat => ({ name: cat, v: c["dead_life_s_" + cat] / c["dead_n_" + cat] / 86400, extra: `${fmtNum(c["dead_n_" + cat])} removed` }))
+    .sort((x, y) => y.v - x.v);
+  return h("div", { class: "stack" },
+    h("dl", { class: "facts" },
+      h("dt", { title: "Torrents removed by the dead-torrent purge since 4.12" }, "Removed as dead"), h("dd", null, fmtNum(c.dead_purged || 0)),
+      h("dt", { title: "What is left of them: name, size, dates (their page answers \"removed\")" }, "Tombstones"), h("dd", null, fmtNum(d.tomb)),
+      h("dt", { title: "Removed as dead, then found in the DHT again and indexed again" }, "Came back"), h("dd", null, fmtNum(c.revived || 0))),
+    rows.length ? UI.bars(rows, v => fmtDec(v) + " d", { wideLabel: false }) : UI.note("No dead torrent removed yet: the average life by category (from indexing to the last sign of life) appears here."));
+}
 function topTable(rows) {
   if (!rows.length) return UI.empty("No seeder reached yet");
-  return UI.table([["Torrent", null, "is-left"], "Seeders ✓", "Leechers ✓", ["Trackers claim", "What trackers claim (unverified)"], "Size"],
+  return UI.table([["Torrent", null, "is-left"], "Seeders ✓", "Leechers ✓", ["Claimed", "What the DHT estimate or trackers claim (unverified)"], "Size"],
     rows.map(r => h("tr", null,
       h("td", { class: "is-left is-wrap" }, h("a", { href: "/torrent/" + r.ih, class: "tlink" }, r.name)),
       h("td", { class: "is-ok" }, fmtNum(r.seeders)), h("td", null, fmtNum(r.peers)),
@@ -426,7 +444,7 @@ function coverage(c, lv) {
       (lv.refresh_target != null ? ` · ${fmtNum(lv.refresh_target)} of ${fmtNum(lv.max_probes_now)} probe slots re-scan now (${fmtDec((lv.refresh_share_now || 0) * 100)} %: the share grows while scans are overdue)` : "") +
       (c.light_scans ? ` · ${fmtNum(c.light_scans)} light tracker-only refreshes (batch scrape) of dead, quiet and unanswered torrents` : "")) : null,
     UI.note(`${fmtNum(c.last_24h)} torrents scanned in the last 24 h · ${fmtNum(c.done)} scans counted since 4.5. ` +
-      "A scan asks every tracker (scrape), looks the swarm up in the DHT and connects to the peers for ~20 s; only peers that accept the connection count. " +
+      "A scan looks the swarm up in the DHT (peers + a BEP 33 seeders estimate) and connects to the peers until the lookup ends (≥ 6 s); only peers that accept the connection count. " +
       "Torrents nobody answers are spaced out (12 h → 3 d)." + (c.backfilled ? "" : " Filling the confirmed figures of the existing catalogue…")));
 }
 function scanMatrix(c) {

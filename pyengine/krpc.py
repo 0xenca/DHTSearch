@@ -5,7 +5,9 @@
 - iterative lookups (find_node, get_peers) and single queries (sample_infohashes, BEP 51);
 - a Kademlia routing table with larger far buckets (like libtorrent's extended table: 128, 64, 32, 16, then 8);
 - BEP 42: once our external IP is known (the "ip" field of the answers), the node id is derived from it, as nodes that
-  enforce BEP 42 expect.
+  enforce BEP 42 expect;
+- BEP 33 (DHT scrape): get_peers with scrape=1 is answered with Bloom filters of the seeds (BFsd) and the other peers
+  (BFpe) we store, and our own lookups can ask for them (the union estimates the size of the swarm on the DHT).
 
 IPv4 only. Everything received is untrusted: malformed messages are dropped, sizes are bounded.
 """
@@ -14,6 +16,7 @@ import hashlib
 import heapq
 import hmac
 import ipaddress
+import math
 import os
 import random
 import socket
@@ -35,6 +38,8 @@ SAMPLE_INTERVAL = 21600           # seconds we ask others to wait before samplin
 IN_QPS_MAX = 3000                 # incoming queries answered per second (above: dropped)
 MAX_PENDING = 4096                # outstanding transactions
 VERSION = b"DS\x04\x09"
+BLOOM_BYTES = 256                 # BEP 33: 2048-bit Bloom filters, k = 2
+BLOOM_M, BLOOM_K = BLOOM_BYTES * 8, 2
 
 
 def _crc32c_table():
@@ -120,6 +125,28 @@ def unpack_peers(values):
             if port:
                 out.append((socket.inet_ntoa(v[:4]), port))
     return out
+
+
+def bloom_add(bf, ip):
+    """Inserts an IP address in a BEP 33 Bloom filter (bytearray of BLOOM_BYTES): two 16-bit little-endian indices
+    from the SHA-1 of the raw address bytes, bit i = 1 << (i % 8) of byte i // 8."""
+    h = hashlib.sha1(ipaddress.ip_address(ip).packed).digest()
+    for i in ((h[0] | h[1] << 8) % BLOOM_M, (h[2] | h[3] << 8) % BLOOM_M):
+        bf[i >> 3] |= 1 << (i & 7)
+
+
+def bloom_size(bf):
+    """BEP 33 size estimate of a filter (or of the OR of several), as the spec computes it: c = min(m - 1, zero bits),
+    log(c / m) / (k * log(1 - 1/m)). A saturated filter (c = 0) is taken as c = 1: the largest value it can express
+    (~7800; beyond ~6000 the estimate is unreliable)."""
+    zeros = BLOOM_M - sum(bin(b).count("1") for b in bf)
+    c = max(1, min(BLOOM_M - 1, zeros))
+    return math.log(c / BLOOM_M) / (BLOOM_K * math.log(1 - 1 / BLOOM_M))
+
+
+def bloom_estimate(bf):
+    """Distinct addresses in a filter as an integer (an empty filter is 0)."""
+    return 0 if not any(bf) else int(round(bloom_size(bf)))
 
 
 def pack_addr(addr):
@@ -225,7 +252,7 @@ class Node(asyncio.DatagramProtocol):
         self.transport = None
         self.pending = {}                       # tid -> (future, addr, timer)
         self._tid = random.randrange(65536)
-        self.peers = OrderedDict()              # ih -> OrderedDict((ip, port) -> t)
+        self.peers = OrderedDict()              # ih -> OrderedDict((ip, port) -> t); t < 0: announced as a seed (BEP 33)
         self._secret = [os.urandom(16), os.urandom(16)]
         self._secret_at = time.time()
         self._in_window = [0.0, 0]
@@ -419,6 +446,8 @@ class Node(asyncio.DatagramProtocol):
             vals = self._values(ih, now)
             if vals:
                 r[b"values"] = vals
+                if a.get(b"scrape") == 1:
+                    r[b"BFsd"], r[b"BFpe"] = self._filters(ih)
             r[b"nodes"] = pack_nodes(self.table.closest(ih, K))
             self._event("get_peers", ih.hex(), addr)
         elif q == b"announce_peer":
@@ -430,7 +459,7 @@ class Node(asyncio.DatagramProtocol):
             port = addr[1] if a.get(b"implied_port") else a.get(b"port")
             if not isinstance(port, int) or not 0 < port < 65536:
                 return self._error(tid, addr, 203, "bad port")
-            self._store(ih, (addr[0], port), now)
+            self._store(ih, (addr[0], port), now, seed=a.get(b"seed") == 1)
             self._event("announce", ih.hex(), addr[0], port, addr)
         elif q == b"sample_infohashes":
             t = a.get(b"target")
@@ -451,7 +480,7 @@ class Node(asyncio.DatagramProtocol):
     def _error(self, tid, addr, code, text):
         self._send({b"t": tid, b"y": b"e", b"e": [code, text]}, addr)
 
-    def _store(self, ih, peer, now):
+    def _store(self, ih, peer, now, seed=False):
         d = self.peers.get(ih)
         if d is None:
             d = self.peers[ih] = OrderedDict()
@@ -459,7 +488,7 @@ class Node(asyncio.DatagramProtocol):
                 self.peers.popitem(last=False)
         else:
             self.peers.move_to_end(ih)
-        d[peer] = now
+        d[peer] = -now if seed else now
         d.move_to_end(peer)
         if len(d) > PEERS_PER_TORRENT:
             d.popitem(last=False)
@@ -468,13 +497,20 @@ class Node(asyncio.DatagramProtocol):
         d = self.peers.get(ih)
         if not d:
             return None
-        for p in [p for p, t in d.items() if now - t > PEER_TTL]:
+        for p in [p for p, t in d.items() if now - abs(t) > PEER_TTL]:
             del d[p]
         if not d:
             del self.peers[ih]
             return None
         ps = list(d.keys())
         return [pack_addr(p) for p in random.sample(ps, min(len(ps), 50))]
+
+    def _filters(self, ih):
+        """BEP 33 filters of the peers stored for ih (after _values pruned the expired ones): seeds, other peers."""
+        sd, pe = bytearray(BLOOM_BYTES), bytearray(BLOOM_BYTES)
+        for (ip, _port), t in (self.peers.get(ih) or {}).items():
+            bloom_add(sd if t < 0 else pe, ip)
+        return bytes(sd), bytes(pe)
 
     def _event(self, name, *args):
         if self.events is not None:
@@ -484,9 +520,11 @@ class Node(asyncio.DatagramProtocol):
                 self.stats["event_errors"] += 1
 
     # -------------------------------------------------------------- iterative lookups
-    async def lookup(self, target, q="get_peers", alpha=8, max_queries=100, time_limit=20.0, seeds=(), on_values=None):
+    async def lookup(self, target, q="get_peers", alpha=8, max_queries=100, time_limit=20.0, seeds=(), on_values=None,
+                     on_scrape=None):
         """Iterative find_node / get_peers towards target: ends when the K closest nodes known have all been asked.
-        Calls on_values(list of (ip, port)) as peers arrive. Returns the number of queries sent."""
+        Calls on_values(list of (ip, port)) as peers arrive and, with on_scrape (get_peers asks scrape=1, BEP 33),
+        on_scrape(BFsd, BFpe) for every answer carrying both filters. Returns the number of queries sent."""
         loop = asyncio.get_running_loop()
         end = loop.time() + time_limit
         cand = {}                                   # addr -> node id (None: a seed whose id is unknown)
@@ -498,6 +536,7 @@ class Node(asyncio.DatagramProtocol):
         running = {}                                # future -> addr
         sent = 0
         key = b"info_hash" if q == "get_peers" else b"target"
+        extra = {b"scrape": 1} if on_scrape is not None and q == "get_peers" else {}
         far = 1 << 161
         try:
             while loop.time() < end:
@@ -511,7 +550,7 @@ class Node(asyncio.DatagramProtocol):
                         break
                     asked.add(a)
                     sent += 1
-                    running[self.query(a, q, {key: target})] = a
+                    running[self.query(a, q, {key: target, **extra})] = a
                 if not running:
                     break
                 done, _ = await asyncio.wait(list(running), timeout=max(end - loop.time(), 0.01),
@@ -530,6 +569,10 @@ class Node(asyncio.DatagramProtocol):
                         ps = [p for p in unpack_peers(r[b"values"]) if is_global(p[0], self.allow_private)]
                         if ps:
                             on_values(ps)
+                    if on_scrape is not None:
+                        sd, pe = r.get(b"BFsd"), r.get(b"BFpe")
+                        if isinstance(sd, bytes) and isinstance(pe, bytes) and len(sd) == len(pe) == BLOOM_BYTES:
+                            on_scrape(sd, pe)
                 if sent >= max_queries and not running:
                     break
         finally:

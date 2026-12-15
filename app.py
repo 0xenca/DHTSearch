@@ -54,15 +54,22 @@ def api_suggest():
 def api_torrent(ih):
     if not _HASH_RE.match(ih):
         return jsonify({"error": "invalid infohash"}), 400
-    rec = STATE["store"].get(ih)
+    st = STATE["store"]
+    rec = st.get(ih)
     if not rec:
+        g = st.grave(ih)                            # purged as dead (5.2): 410 with its tombstone instead of 404
+        if g:
+            return jsonify({"gone": True, **g}), 410
         return jsonify({"error": "not found"}), 404
+    g = st.graves.get(rec["ih"]) if st.graves.segs else None
+    if g:                                           # purged once and indexed again
+        rec["revived"] = {"purged_at": g["purged_at"], "first_indexed_at": g["indexed_at"], "alive_at": g["alive_at"]}
     hidden_by = rec.pop("hidden_by", [])
     cutoff = time.time() - TORRENT_HISTORY_DAYS * 86400
     rec["hh"] = [e for e in rec.get("hh") or [] if e[0] >= cutoff]
     if admin.is_admin():                            # the administrator also sees why it is hidden, and its peers
         rec["hidden_by"] = hidden_by
-        rec["peers_known"] = STATE["store"].peers.peers_of(rec["ih"], limit=300)
+        rec["peers_known"] = st.peers.peers_of(rec["ih"], limit=300)
     elif hidden_by:                                 # hidden by the panel: for the public it does not exist
         return jsonify({"error": "not found"}), 404
     return jsonify(rec)
@@ -150,7 +157,7 @@ def trim_memory():
     trim()
 
 
-def _flusher(store, stop):
+def _flusher(store, stop, every_10min=None):
     ticks = 0
     while not stop.wait(15):
         ticks += 1
@@ -165,6 +172,8 @@ def _flusher(store, stop):
                     logging.info("maintenance: %s (RSS %s MB: program %s MB; cgroup %s MB of which page cache %s MB)", res,
                                  m.get("rss_mb"), m.get("rss_anon_mb"), (m.get("cgroup") or {}).get("total_mb"),
                                  (m.get("cgroup") or {}).get("page_cache_mb"))
+                if every_10min:
+                    every_10min()
             if ticks % 5760 == 0:                   # every ~24 h
                 store.stats.compact_tiers()
         except Exception:
@@ -188,8 +197,9 @@ def main():
     p.add_argument("--refresh-share", type=float, default=0.15, help="share of probes reserved for health re-scans of what is already indexed (the base: it grows up to --refresh-share-max while re-scans are overdue)")
     p.add_argument("--refresh-share-max", type=float, default=0.40, help="largest share of probes for health re-scans when many are overdue (= --refresh-share disables the adaptive share)")
     p.add_argument("--batch-scrape-pps", type=float, default=2, help="batch scrape (70 hashes per UDP packet): packets per second to each tracker, used to pre-select pending hashes and refresh tracker figures of dead/quiet/unanswered torrents (0 = off)")
-    p.add_argument("--tracker", action="append", metavar="URL", help="tracker for the seeders/peers scrape (repeatable; replaces trackers.py and data/trackers.txt). More trackers = more reliable health verdict")
-    p.add_argument("--no-trackers", action="store_true", help="do not contact trackers (DHT only)")
+    p.add_argument("--tracker", action="append", metavar="URL", help="tracker for the batch scrape and magnet links (repeatable; replaces data/trackers.txt and the built-in list). The list saved in Admin -> Trackers wins")
+    p.add_argument("--no-trackers", action="store_true", help="do not contact trackers at all (no batch scrape either: DHT only)")
+    p.add_argument("--probe-trackers", action="store_true", help="every health scan also scrapes and announces to the trackers (by default scans ask the DHT, BEP 33)")
     p.add_argument("--no-refresh", action="store_true", help="do not refresh seeders/peers of already indexed torrents")
     p.add_argument("--admin-password", default=os.environ.get("TS_ADMIN_PASSWORD", "admin"),
                    help="admin panel password (Ctrl+Alt+A on the web). Also TS_ADMIN_PASSWORD. Default \"admin\": change it")
@@ -229,9 +239,14 @@ def main():
     data_dir = args.data_dir or os.path.join(ROOT, "data-demo" if args.demo else "data")
     os.makedirs(data_dir, exist_ok=True)
     import settings as SET
+    from trackers import DEFAULT_TRACKERS, load_trackers_file
+    args.tracker = (args.tracker or load_trackers_file(os.path.join(data_dir, "trackers.txt"))   # the unit's list: --tracker,
+                    or list(DEFAULT_TRACKERS))                                                   # trackers.txt, built-in
     unit = SET.unit_values(args)                       # the options of the systemd unit / command line…
     panel = SET.load(data_dir)                         # …and what was saved in the admin panel, which wins
     over = SET.apply_to_args(args, panel)
+    from textutil import set_magnet_trackers
+    set_magnet_trackers(configured=args.tracker)       # magnet links: answering trackers first, else the list in use
     if over:
         logging.info("admin panel settings over the unit's: %s", ", ".join(f"{k}={panel[k]} (unit {v})" for k, v in over.items()))
     import compact
@@ -256,17 +271,17 @@ def main():
 
     if args.demo:
         from demo import DemoCrawler
-        crawler = DemoCrawler(store, {k: getattr(args, k) for k in ("max_probes", "connection_speed", "connections_limit",
-                                                                     "probe_timeout", "nopeer_giveup", "refresh_share",
-                                                                     "refresh_share_max", "sample_qps", "bep51_buffer", "workers")})
+        dcfg = {k: getattr(args, k) for k in ("max_probes", "connection_speed", "connections_limit", "probe_timeout",
+                                              "nopeer_giveup", "refresh_share", "refresh_share_max", "sample_qps",
+                                              "bep51_buffer", "workers")}
+        crawler = DemoCrawler(store, dict(dcfg, trackers=list(args.tracker)))
         STATE["mode"] = "demo"
     else:
-        from trackers import load_trackers_file
         ccfg = {"port": args.dht_port, "max_probes": args.max_probes,
                 "probe_timeout": args.probe_timeout,
                 "connection_speed": args.connection_speed, "nopeer_giveup": args.nopeer_giveup, "bep51_buffer": args.bep51_buffer, "sample_qps": args.sample_qps,
-                "refresh_share": args.refresh_share, "refresh_share_max": args.refresh_share_max, "trackers": args.tracker or load_trackers_file(os.path.join(data_dir, "trackers.txt")),
-                "use_trackers": not args.no_trackers, "refresh": not args.no_refresh,
+                "refresh_share": args.refresh_share, "refresh_share_max": args.refresh_share_max, "trackers": list(args.tracker),
+                "use_trackers": not args.no_trackers, "probe_trackers": args.probe_trackers, "refresh": not args.no_refresh,
                 "connections_limit": args.connections_limit}
         from memguard import auto_budget_mb
         from shards import ShardedCrawler, resolve_workers
@@ -302,7 +317,8 @@ def main():
     mgr = STATE["settings"] = SET.Manager(data_dir, unit, {"host": args.host, "web_port": port, "dht_port": args.dht_port,
                                                      "workers": args.workers},
                                          {"crawler": lambda: STATE.get("crawler"), "store": lambda: STATE.get("store"),
-                                          "guard": lambda: STATE.get("guard"), "scraper_pps": scraper_pps})
+                                          "guard": lambda: STATE.get("guard"), "scraper_pps": scraper_pps,
+                                          "scraper": lambda: STATE.get("scraper")})
     if port != args.port:
         mgr.notes.append(f"The web port {args.port} saved in the panel was busy: listening on {port} (the unit's).")
     from advisor import Advisor
@@ -312,7 +328,17 @@ def main():
         "uptime": lambda: time.time() - STATE["started"]})
 
     stop = threading.Event()
-    threading.Thread(target=_flusher, args=(store, stop), daemon=True).start()
+    def auto_compact():
+        """5.2: compaction by itself (settings compact_auto_pct / compact_hour), under systemd only (it restarts)."""
+        if not os.environ.get("INVOCATION_ID") or args.demo:
+            return
+        ok, why = compact.auto_due(data_dir, store.compact_estimate(), int(mgr.effective("compact_auto_pct") or 0),
+                                   int(mgr.effective("compact_hour") or 0))
+        if ok:
+            logging.warning("automatic compaction: %s; restarting to compact (search answers again when it is done)", why)
+            compact.request(data_dir, by="auto")
+            admin.restart_soon()
+    threading.Thread(target=_flusher, args=(store, stop, auto_compact), daemon=True).start()
 
     def shutdown():
         stop.set()
