@@ -2,6 +2,23 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 5.4.0 — 2026-12-15
+
+BEP 51 sampling learns which DHT nodes answer it. In production the own engine got ~1 answer per 20 `sample_infohashes`
+queries (libtorrent's sampling, before 5.0 on that server, ~1 in 2): most DHT nodes do not implement BEP 51, and every new
+node was asked up to 3 times, before the nodes that had answered (a new node was always "due" first).
+- Nodes that answered are asked first, again when their `interval` is over (≤ 6 h); three queries in a row without an
+  answer forget them.
+- A new node gets **one** query: no answer or a KRPC error answer (e.g. 204 "method unknown") forgets it. A query that never
+  left the machine (too many pending, socket closed) keeps its turn (`krpc.KRPCLocalError`; error answers are `KRPCRemoteError`).
+- New nodes are taken by client (the `v` of their DHT answers, e.g. "LT 2.0"; nodes a BEP 51 answer points to form their own
+  group): the client with the best answer rate first, 10 % of the new-node queries to any client so the rates stay current.
+- The nodes that answered (≤ 5000 per worker) are saved with the DHT state (`dht_own*.bin`, key `bep51`; older files still
+  read) and asked again within 5 minutes after a restart.
+- Analytics → *BEP 51 sampling* adds the nodes that answer and the new ones to try (live `bep51_nodes_answering`,
+  `bep51_nodes_new`); counters `bep51_nodes_found`, `bep51_unsupported`, `bep51_queries_known`, `bep51_queries_new`; the
+  60 s summary log lists answers per client (e.g. `LT 2.0 120/300`).
+
 ## 5.3.0 — 2026-12-15
 
 Health re-scans could not pass ~500 at once, whatever the probe slots and the overdue backlog (seen in production: 7 workers,

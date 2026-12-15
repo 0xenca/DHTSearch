@@ -7,6 +7,8 @@
   a UDP tracker (scrape + announce peers, probe_trackers on), a re-scan without trackers (BEP 33 estimate), a re-scan
   of a leecher, a probe without peers given up, an announce_peer and
   BEP 51 samples arriving from another DHT node, an incoming peer connection;
+- BEP 51 sampling (5.4, no network): nodes that answered first when due, one query per new node, best client first,
+  KRPC error / timeout / local error handling, answering nodes saved across a restart;
 - ShardedCrawler with engine "own" and a real Store: the seeder found through the DHT, the torrent indexed.
 """
 import asyncio
@@ -168,6 +170,8 @@ def main():
     assert krpc.crc32c(b"123456789") == 0xE3069283
     print("BEP 42 node ids (spec vectors, crc32c): OK")
 
+    _bep51_sampling()
+
     aux = Aux()
     try:
         _protocols(aux)
@@ -279,6 +283,127 @@ def _protocols(aux):
         {b"length": 3, b"path": [b"a.mkv"]}, {b"length": 9, b"path": [b".pad", b"9"], b"attr": b"p"}]})
     assert padded["file_count"] == 1 and padded["size"] == 3
     print("metadata extraction (multi-file, single file, padding files): OK")
+
+
+def _bep51_sampling():
+    """5.4: BEP 51 sampling without network: nodes that answered first when due, one query per new node, new nodes by the
+    answer rate of their client, local errors keep the turn, three misses forget an answering node, saved across restarts;
+    a KRPC error answer is a KRPCRemoteError, too many pending queries a KRPCLocalError."""
+    import pyengine.engine as E
+    from shards import RemoteStore
+    loop = asyncio.new_event_loop()
+    try:
+        async def nodes():
+            a, b = krpc.Node(None, allow_private=True), krpc.Node(None, allow_private=True)
+            await loop.create_datagram_endpoint(lambda: a, local_addr=("127.0.0.1", 0))
+            tb, _ = await loop.create_datagram_endpoint(lambda: b, local_addr=("127.0.0.1", 0))
+            errs = []
+            for q in ("no_such_method", "ping"):
+                try:
+                    await a.query(tb.get_extra_info("sockname")[:2], q, timeout=2)
+                except krpc.KRPCError as e:
+                    errs.append(e)
+            full = {i.to_bytes(4, "big"): (loop.create_future(), None, loop.call_later(60, lambda: None))
+                    for i in range(krpc.MAX_PENDING)}             # as many queries waiting as allowed
+            a.pending.update(full)
+            try:
+                await a.query(tb.get_extra_info("sockname")[:2], "ping")
+            except krpc.KRPCError as e:
+                errs.append(e)
+            for _f, _a, tm in full.values():
+                tm.cancel()
+            a.pending.clear()
+            a.transport.close()
+            b.transport.close()
+            return errs
+        errs = loop.run_until_complete(nodes())
+        assert len(errs) == 2 and isinstance(errs[0], krpc.KRPCRemoteError) and isinstance(errs[1], krpc.KRPCLocalError), errs
+        assert E.client_tag(b"LT\x02\x00") == "LT 2.0" and E.client_tag(b"UT") == "UT" and E.client_tag(None) == "?"
+        assert E.client_tag(b"\xff\xfe\x01\x02") == "?" and E.client_tag(b"L") == "?"
+
+        tmp = tempfile.mkdtemp(prefix="bep51-")
+        st = RemoteStore(tmp)
+        cfg = {"port": 1, "allow_private": True, "sample_qps": 100, "bep51_buffer": 0,
+               "state_file": os.path.join(tmp, "dht_state.bin")}
+        eng = OwnEngine(st, dict(cfg))
+        sent = []
+
+        class N:                                         # the DHT node as far as sampling is concerned
+            id = b"i" * 20
+            table = type("T", (), {"nodes": staticmethod(lambda: [])})()
+
+            def query(self, addr, q, a):
+                f = loop.create_future()
+                sent.append((addr, f))
+                return f
+        eng.node = N()
+        explore, E.BEP51_EXPLORE = E.BEP51_EXPLORE, 0.0
+        try:
+            lt, ut = b"LT\x02\x00", b"UT\x01\x00"
+            for i in range(4):
+                eng.dht_node((f"10.0.0.{i + 1}", 6881), b"x" * 20, lt)
+                eng.dht_node((f"10.0.1.{i + 1}", 6881), b"x" * 20, ut)
+            eng.dht_node(("10.0.0.1", 6881), b"x" * 20, ut)            # already known
+            assert len(eng.known_nodes) == 8 and eng.snapshot()["bep51_nodes_new"] == 8
+
+            def ask(n, now):
+                del sent[:]
+                eng._tokens, eng._tok_t = float(n), now
+                eng._sample_nodes(now)
+                return [a for a, _f in sent]
+
+            def settle():
+                loop.run_until_complete(asyncio.sleep(0))
+            t0 = time.time()
+            # both clients unknown (1/2): LT first (first seen), then UT (LT fell to 1/3)
+            got = ask(2, t0)
+            assert got == [("10.0.0.1", 6881), ("10.0.1.1", 6881)], got
+            sent[0][1].set_result({b"samples": b"s" * 20, b"interval": 600, b"num": 7})
+            sent[1][1].set_exception(krpc.KRPCRemoteError("204"))
+            settle()
+            assert eng.known_nodes[("10.0.0.1", 6881)][3] is True and ("10.0.1.1", 6881) not in eng.known_nodes
+            assert st.counters["bep51_replies"] == 1 and st.counters["bep51_unsupported"] == 1
+            assert st.counters["bep51_nodes_found"] == 1 and st.counters["bep51_nodes_evicted"] == 1
+            assert any(e[0] == "h" and e[1] == ("73" * 20) and e[2] == "bep51" for e in st.ev)
+            assert eng.tag_stats == {"LT 2.0": [1, 1], "UT 1.0": [1, 0]}
+            # LT answers better (2/3 against 1/3): its new nodes go first; a timeout forgets a new node, "busy" keeps it
+            got = ask(2, t0 + 1)
+            assert got == [("10.0.0.2", 6881), ("10.0.0.3", 6881)], got
+            sent[0][1].set_exception(krpc.KRPCError("timeout"))
+            sent[1][1].set_exception(krpc.KRPCLocalError("busy"))
+            settle()
+            assert ("10.0.0.2", 6881) not in eng.known_nodes and eng.known_nodes[("10.0.0.3", 6881)][0] < 0
+            assert eng.tag_stats["LT 2.0"] == [2, 1] and list(eng.fresh["LT 2.0"])[0] == ("10.0.0.3", 6881)
+            # the answering node comes first once its interval (600 s × 1…1.3) is over
+            assert ask(1, t0 + 100) == [("10.0.0.3", 6881)]
+            sent[0][1].set_exception(krpc.KRPCError("timeout"))
+            settle()
+            now = t0 + 800
+            for k in range(3):                       # three queries in a row without answer: forgotten at the fourth turn
+                assert ask(1, now) == [("10.0.0.1", 6881)], (k, sent)
+                sent[0][1].set_exception(krpc.KRPCError("timeout"))
+                settle()
+                assert eng.known_nodes[("10.0.0.1", 6881)][1] == k + 1
+                now += 120 * 2 ** k * 1.3 + 1
+            got = ask(1, now)
+            assert ("10.0.0.1", 6881) not in eng.known_nodes and got and got[0] != ("10.0.0.1", 6881), got
+            # an answering node is saved with the DHT state and asked again (within 5 min) after a restart
+            sent[0][1].set_result({b"samples": b"", b"interval": 21600})
+            settle()
+            ok = [t for t, e in eng.known_nodes.items() if e[3]]
+            assert ok == [got[0]], ok
+            eng._save_state()
+            eng2 = OwnEngine(RemoteStore(tmp), dict(cfg))
+            state = eng2._load_state()
+            assert state["bep51"] == ok, state
+            eng2._restore_answering(state["bep51"], now)
+            e2 = eng2.known_nodes[ok[0]]
+            assert e2[3] is True and now <= e2[0] <= now + 300 and eng2.snapshot()["bep51_nodes_answering"] == 1
+        finally:
+            E.BEP51_EXPLORE = explore
+    finally:
+        loop.close()
+    print("BEP 51 sampling: answering nodes first, one query per new node, best client first, errors, restart: OK")
 
 
 def _engine(aux):

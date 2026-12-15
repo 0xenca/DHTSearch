@@ -731,10 +731,22 @@ practically never probed, it only took memory). `hashes.json` is saved every 5 m
 hashes only (pending ones expire within minutes); a full save happens when the service stops.
 
 **BEP 51 on demand.** Sampling (`dht_sample_infohashes`) only asks for more hashes while the `other` queue holds fewer than 2,000
-(`--bep51-buffer`, 0 = always): anything that will not be probed soon would be dropped anyway. Each node is queried again when it says so
-(`interval`, up to 6 h) with 0–30 % jitter so they do not all come back at once; a node that does not answer is retried after 2, 4 and
-8 min and then forgotten, making room (cap 50,000) for new nodes. In `live`: `bep51_paused`, `bep51_buffer`, `bep51_nodes_due`;
-in `counters`: `bep51_paused_ticks`, `bep51_nodes_evicted`.
+(`--bep51-buffer`, 0 = always): anything that will not be probed soon would be dropped anyway.
+
+**Asking the nodes that answer (5.4).** Most DHT nodes do not implement BEP 51 (about 1 in 20 answered when every node was
+asked alike), so the sampler learns who does:
+- a node that answered is asked again when it says so (`interval`, up to 6 h, 0–30 % jitter), **before any new node**; after 3
+  queries in a row without an answer (retries at 2, 4 and 8 min) it is forgotten;
+- a new node gets **one** query: no answer, or an error answer such as 204 "method unknown", and it is forgotten, making room
+  (30,000 nodes in all, split between workers) for others;
+- new nodes are taken by client (the `v` tag of their DHT answers, e.g. "LT 2.0"; nodes named in a BEP 51 answer form their own
+  group): the client that answers most often first, 10 % of the new-node queries to any client so the rates stay current;
+- the nodes that answered (≤ 5,000 per worker) are saved with the DHT state and asked again within 5 minutes of a restart.
+
+So raising `sample_qps` mostly finds more answering nodes; once found, each costs one query per interval. In `live`:
+`bep51_paused`, `bep51_buffer`, `bep51_nodes_due`, `bep51_nodes_answering`, `bep51_nodes_new`; in `counters`:
+`bep51_paused_ticks`, `bep51_nodes_evicted`, `bep51_nodes_found`, `bep51_unsupported`, `bep51_queries_known`,
+`bep51_queries_new`. Analytics → *BEP 51 sampling* shows the nodes that answer and the new ones to try.
 
 **Not announcing in the DHT.** A probe looks peers up with `get_peers` (which does not announce) and connects to up to 60 of them; it never
 sends `announce_peer`, so swarms do not keep connecting to a torrent we only probed for a few seconds (≤ 4.3 announced: ~364 ghost
@@ -938,8 +950,8 @@ lives in files (mapped, file cache the kernel frees); only the disk grows (Overv
 ```bash
 journalctl -u torrent-search -f | grep -E "store loaded|own engine|summary|external IP|memory:|maintenance|migrated"
 ```
-Every minute each worker logs a summary: routing table, known nodes, BEP 51 queries/replies, probes, connections and DHT queries
-received. Private IPs and our own external IP are never connected to or queried.
+Every minute each worker logs a summary: routing table, known nodes, BEP 51 queries/replies, the nodes that answer BEP 51 and the
+answers per client (new nodes answered/asked, e.g. `LT 2.0 120/300`), probes, connections and DHT queries received. Private IPs and our own external IP are never connected to or queried.
 
 Since 2.9 log lines and API error messages are in English: update any alert or script that matched the old Spanish text.
 
@@ -971,7 +983,7 @@ python tests/test_install_sizing.py    # installer sizing by cores / memory, pan
 python tests/test_install_files.py     # installer: required files list = repository, incomplete copy, roll-back by stage (bash)
 python tests/test_settings.py          # 4.7 panel settings: validation, live apply, admin API, password, tools.py settings
 python tests/test_advisor.py           # suggestions, forecast, scaling, auto-tune, sizing parity with install.sh
-python tests/test_pyengine.py          # crawler engine on 127.0.0.1: bencode, MSE, BEP 42, DHT lookups, peer wire, probes, PEX, uTP in/out, sharded
+python tests/test_pyengine.py          # crawler engine on 127.0.0.1: bencode, MSE, BEP 42, DHT lookups, peer wire, probes, PEX, uTP in/out, BEP 51 sampling, sharded
 python tests/test_utp.py               # 5.0 uTP: headers, transfers with loss and reordering, windows, FIN/linger, RESET, incoming limits, TCP race
 python tests/test_purge.py             # 4.12 signs of life, dead candidates, daily deletion, alive_at backfill, setting; 5.2 tombstones, revived
 python tests/test_compact.py           # 4.12 compaction: every field kept, failures restore the data, admin request; 5.2 automatic compaction

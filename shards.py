@@ -917,7 +917,8 @@ class ShardedCrawler(threading.Thread):
         alive = [w for w in self.workers if w.alive]
         sums = ("rx_bps", "tx_bps", "rx_total", "tx_total", "dht_rx_total", "dht_tx_total", "peers_connected", "peers_half_open",
                 "dht_torrents", "incoming_connections", "connection_attempts", "connect_timeouts", "dht_nodes", "dht_nodes_metric",
-                "dht_replacements", "dht_active_requests", "nodes_known_to_crawl")
+                "dht_replacements", "dht_active_requests", "nodes_known_to_crawl", "bep51_nodes_answering", "bep51_nodes_new",
+                "bep51_nodes_due")
         for k in sums:
             lv[k] = sum(w.live.get(k, 0) or 0 for w in alive)
         own = self.cpu.sample()

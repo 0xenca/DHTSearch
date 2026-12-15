@@ -106,7 +106,8 @@ function renderKpis(st, hist) {
     UI.figure("DHT nodes", fmtNum(lv.dht_nodes), `routing table · ≈ ${fmtNum(a.nodes_seen)} unique nodes seen (all-time)`),
     UI.figure("Connected peers", fmtNum(lv.peers_connected), `${fmtNum((lv.peers_connected || 0) + (lv.peers_half_open || 0))} connections (${fmtNum(lv.peers_half_open)} half-open) · ≈ ${fmtNum(a.peers_seen)} unique peers (all-time)`),
     UI.figure("Traffic ↓ / ↑", fmtBytes(life.rx_bytes), `↑ ${fmtBytes(life.tx_bytes)} · now ↓ ${fmtRate(lv.rx_bps)} ↑ ${fmtRate(lv.tx_bps)} · all sessions`),
-    UI.figure("BEP 51 sampling", lv.sampling === false ? "off" : fmtNum(cn.bep51_replies), lv.sampling === false ? "disabled (passive only)" : `replies to ${fmtNum(cn.bep51_queries)} queries (cumulative)`),
+    UI.figure("BEP 51 sampling", lv.sampling === false ? "off" : fmtNum(cn.bep51_replies), lv.sampling === false ? "disabled (passive only)" : `replies to ${fmtNum(cn.bep51_queries)} queries (cumulative)` +
+      (lv.bep51_nodes_answering != null ? ` · ${fmtNum(lv.bep51_nodes_answering)} nodes answer it · ${fmtNum(lv.bep51_nodes_new)} new ones to try` : "")),
     memFigure(st.memory),
     lv.cpu == null ? UI.figure("CPU", "—", "not measured yet") : UI.figure("CPU", fmtDec(lv.cpu_pct) + " %",
       `of ${fmtDec(lv.cpu_cores)} core${lv.cpu_cores === 1 ? "" : "s"} · ${fmtDec(lv.cpu)} % of one core · crawler loop ${fmtDec(lv.loop_ms)} ms` +

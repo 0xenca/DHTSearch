@@ -278,9 +278,17 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   PEX (`Job.on_pex`: ≤ `PEX_MAX` 200 per probe, `pex_msgs`/`pex_peers`/`pex_connects`, `P` src x; `peers.py` `_SRC_BITS` x = 8).
 - DHT node: answers queries (rate cap `IN_QPS_MAX`), stores announced peers (≤ 2000 torrents × 100), token = sha1(secret+ip)[:8]
   rotated 5 min (HMAC-SHA256 since 4.10.2; MSE keeps SHA-1: the protocol mandates it); events `dht_get_peers` → add_hash get_peers, `dht_announce` → add_hash announce + note_peer + `P` src a,
-  `dht_node` → `_add_node` (sharded with `node_shard`), `dht_query_in` (unsolicited = incoming), `dht_external_ip` (10 DISTINCT
-  voters; then BEP 42 id and table rebuild). `krpc.datagram_received`: non-"d" datagrams that `utp.is_utp` go to `node.utp`.
-  Incoming (`live.incoming_connections`) = TCP in + uTP in + unsolicited DHT queries.
+  `dht_node(addr, nid, v)` → `_add_node(addr, client_tag(v))` (sharded with `node_shard`), `dht_query_in` (unsolicited = incoming),
+  `dht_external_ip` (10 DISTINCT voters; then BEP 42 id and table rebuild). `krpc.datagram_received`: non-"d" datagrams that
+  `utp.is_utp` go to `node.utp`. Incoming (`live.incoming_connections`) = TCP in + uTP in + unsolicited DHT queries.
+  Query failures: `KRPCRemoteError` (error answer), `KRPCLocalError` (busy/closed: says nothing about the node), else `KRPCError` (timeout).
+- BEP 51 sampling (5.4, `_sample_nodes`/`_on_samples`): `known_nodes` addr → [due, fails, tag, answered]; answering nodes in
+  `node_heap` (asked first when due at their `interval`, forgotten after `NODE_MAX_FAILS` 3 misses); new nodes in `fresh` {tag: deque}
+  get ONE query (timeout or error answer → `_forget_node`; local error → back to the front); `_next_fresh` picks the tag with the best
+  `(answered+1)/(asked+2)` (`tag_stats`), `BEP51_EXPLORE` 10 % random; tags `client_tag(v)` ("LT 2.0", "?" none, "~" named by a BEP 51
+  answer, "*" beyond `BEP51_TAGS_MAX` 64). Answering nodes (≤ `BEP51_SAVED` 5000) saved in `dht_own*.bin` key `bep51` (6-byte addrs),
+  `_restore_answering` due within 5 min. Live `bep51_nodes_answering`, `bep51_nodes_new`, `bep51_nodes_due` (summed by the coordinator);
+  counters `bep51_nodes_found`, `bep51_unsupported`, `bep51_queries_known`/`_new`; the 60 s log lists `bep51_clients()`.
 - uTP (`utp.py`, 5.0): header `>BBHIIIHH`, initiator recv_id r / send_id r+1, SYN seq 1, acceptor random seq; STATE does not use a seq.
   `UtpConn` is its own reader/writer (`read`, `write`, `drain`, `close`, `abort`, `get_extra_info`, `kind = "utp"`). LEDBAT cwnd
   (100 ms target), RFC 6298 RTO, fast retransmit after dup acks (early retransmit with few packets), NewReno partial-ack resend while
@@ -299,7 +307,7 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   fail_noconnect share. Engine `_stats`: `incoming_utp`, `utp_conns`, `utp_half_open`, `utp_retransmits`, `utp_syn_rejected`.
 - Tests: `tests/test_utp.py` (two Muxes on 127.0.0.1, lossy/reordering sendto, windows, FIN/linger, RESET, incoming limits, SYN
   timeout, peerwire race), `tests/test_pyengine.py` (localhost only: fake seeders (TCP and/or uTP, PEX), fake UDP tracker, extra DHT
-  nodes, engine thread with a `RemoteStore` (fetch, re-scan, PEX over uTP with num_pieces, incoming TCP and uTP), and a
+  nodes, BEP 51 sampling without network (`_bep51_sampling`), engine thread with a `RemoteStore` (fetch, re-scan, PEX over uTP with num_pieces, incoming TCP and uTP), and a
   `ShardedCrawler` + real Store finding the seeder through the DHT). `--selftest` runs `pyengine.selftest.run()`.
 
 ## Dead-torrent purge, tombstones and compaction (4.12, 5.2)

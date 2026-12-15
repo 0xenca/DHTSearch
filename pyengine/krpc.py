@@ -158,7 +158,16 @@ def _dist(a, b):
 
 
 class KRPCError(Exception):
-    pass
+    """A query without an answer (timeout, bad answer) or with an error answer (KRPCRemoteError)."""
+
+
+class KRPCRemoteError(KRPCError):
+    """The node answered with a KRPC error (e.g. 204 "method unknown"): it is alive but refused the query."""
+
+
+class KRPCLocalError(KRPCError):
+    """The query was never sent or its answer can no longer arrive (too many pending, socket closed): says nothing
+    about the node."""
 
 
 class Table:
@@ -272,7 +281,7 @@ class Node(asyncio.DatagramProtocol):
         for fut, _a, timer in self.pending.values():
             timer.cancel()
             if not fut.done():
-                fut.set_exception(KRPCError("closed"))
+                fut.set_exception(KRPCLocalError("closed"))
         self.pending.clear()
 
     def error_received(self, exc):
@@ -326,7 +335,7 @@ class Node(asyncio.DatagramProtocol):
         loop = asyncio.get_running_loop()
         fut = loop.create_future()
         if len(self.pending) >= MAX_PENDING or self.closed:
-            fut.set_exception(KRPCError("busy"))
+            fut.set_exception(KRPCLocalError("busy"))
             return fut
         tid = self._next_tid()
         while tid in self.pending:
@@ -365,7 +374,7 @@ class Node(asyncio.DatagramProtocol):
         if fut.done():
             return
         if is_err:
-            fut.set_exception(KRPCError(repr(msg.get(b"e"))[:80]))
+            fut.set_exception(KRPCRemoteError(repr(msg.get(b"e"))[:80]))
             return
         r = msg.get(b"r")
         if not isinstance(r, dict) or not isinstance(r.get(b"id"), bytes) or len(r[b"id"]) != 20:
@@ -377,7 +386,7 @@ class Node(asyncio.DatagramProtocol):
             self._vote_ip(socket.inet_ntoa(ip[:4]), addr)
         nid = r[b"id"]
         self.table.add(nid, addr, time.time())
-        self._event("node", addr, nid)
+        self._event("node", addr, nid, msg.get(b"v"))       # v: the node's client and version (BEP 51 sampling learns by it)
         fut.set_result(r)
 
     def _vote_ip(self, ip, voter):

@@ -20,6 +20,7 @@ import logging
 import os
 import random
 import socket
+import struct
 import threading
 import time
 from collections import Counter, deque
@@ -38,7 +39,14 @@ TICK = 0.05
 BOOTSTRAP = [("router.bittorrent.com", 6881), ("router.utorrent.com", 6881), ("dht.transmissionbt.com", 6881),
              ("dht.libtorrent.org", 25401)]
 NODES_MAX = 30_000
-NODE_MAX_FAILS = 3
+NODE_MAX_FAILS = 3               # a node that answered BEP 51 before is forgotten after this many queries in a row unanswered
+# BEP 51 sampling (5.4): most DHT nodes do not implement sample_infohashes. A node that answers it is kept and asked again
+# when its `interval` is over, before any new node; a new node gets ONE query (no answer or an error answer = forgotten).
+# New nodes are taken by client ("v" of their DHT answers, e.g. "LT 2.0"): the client with the best answer rate first,
+# BEP51_EXPLORE of the queries to a random client so the rates stay current.
+BEP51_TAGS_MAX = 64              # clients whose answer rate is learnt (the rest share the tag "*")
+BEP51_EXPLORE = 0.1
+BEP51_SAVED = 5000               # nodes that answered, saved with the DHT state (asked again soon after a restart)
 DHT_CONNECT_MAX = 60
 META_T_BUCKETS = (10, 20, 30, 45, 60, 90)
 TIMEOUT_MIN, TIMEOUT_MARGIN, TIMEOUT_SAMPLES = 30, 1.5, 100
@@ -58,6 +66,14 @@ PEX_MAX = 200                    # PEX peers queued per probe
 
 def _now():
     return time.time()
+
+
+def client_tag(v):
+    """The client of a DHT node from the "v" of its messages (BEP 5: 2 letters + 2 version bytes), e.g. "LT 2.0";
+    "?" without one. Only ASCII letters and numbers come out of it (it is logged)."""
+    if not isinstance(v, bytes) or len(v) < 2 or not v[:2].isalpha() or not v[:2].isascii():
+        return "?"
+    return f"{v[:2].decode('ascii')} {v[2]}.{v[3]}" if len(v) >= 4 else v[:2].decode("ascii")
 
 
 class Job:
@@ -322,8 +338,10 @@ class OwnEngine(threading.Thread):
         self.stop_evt = threading.Event()
         self.jobs = {}
         self.by_bytes = {}
-        self.known_nodes = {}
-        self.node_heap = []
+        self.known_nodes = {}             # (ip, port) -> [due, fails, tag, answered]; see BEP51_*
+        self.node_heap = []               # (due, addr) of the nodes that answered sample_infohashes
+        self.fresh = {}                   # tag -> deque of new nodes not asked yet
+        self.tag_stats = {}               # tag -> [new nodes asked, of them answered]
         self.live = {}
         self.live_c = Counter()           # running totals: tcp_ok, utp_ok, handshakes, encrypted, connect_timeouts, incoming_*
         self.tracker_stats = {}
@@ -405,6 +423,7 @@ class OwnEngine(threading.Thread):
             log.warning("peer port %s/tcp not available (%s): no incoming peer connections", port, e)
         log.info("own engine: DHT node %s on port %s (%d nodes from the last run)", self.node.id.hex()[:12], port,
                  len(state.get("nodes", [])))
+        self._restore_answering(state.get("bep51", []), time.time())
         for addr in list(self.store.nodes)[:20000]:
             try:
                 ip, _, p = addr.rpartition(":")
@@ -483,8 +502,8 @@ class OwnEngine(threading.Thread):
         if peer is not None:
             self.store.peers.note(ih, ip, port, -1, "", "a")
 
-    def dht_node(self, addr, nid):
-        self._add_node(addr)
+    def dht_node(self, addr, nid, v=None):
+        self._add_node(addr, client_tag(v))
 
     def dht_query_in(self, addr, unsolicited):
         if unsolicited:
@@ -528,7 +547,8 @@ class OwnEngine(threading.Thread):
     def _nodes_max(self):
         return int(self.cfg.get("nodes_max") or NODES_MAX)
 
-    def _add_node(self, addr):
+    def _add_node(self, addr, tag="?"):
+        """A node for BEP 51 sampling, waiting for its one query among the new nodes of its client (`tag`)."""
         t = (addr[0], int(addr[1]))
         if t in self.known_nodes or t[0] in self.ext_ips or not krpc.is_global(t[0], self.cfg["allow_private"]):
             return
@@ -538,12 +558,51 @@ class OwnEngine(threading.Thread):
             from shards import node_shard
             if node_shard(f"{t[0]}:{t[1]}", self.worker_count) != self.worker_index:
                 return
-        self.known_nodes[t] = [0.0, 0]
-        heapq.heappush(self.node_heap, (0.0, t))
+        if tag not in self.tag_stats:
+            if len(self.tag_stats) >= BEP51_TAGS_MAX:
+                tag = "*"
+            self.tag_stats.setdefault(tag, [0, 0])
+        self.known_nodes[t] = [-1.0, 0, tag, False]
+        self.fresh.setdefault(tag, deque()).append(t)
         self.store.note_node(f"{t[0]}:{t[1]}")
 
+    def _restore_answering(self, addrs, now):
+        """Nodes that answered BEP 51 before the restart (saved with the DHT state): asked again within 5 minutes."""
+        for a in addrs:
+            t = (a[0], int(a[1]))
+            if (t in self.known_nodes or len(self.known_nodes) >= self._nodes_max() or not 0 < t[1] < 65536
+                    or not krpc.is_global(t[0], self.cfg["allow_private"])):
+                continue
+            due = now + random.uniform(0, 300)
+            self.known_nodes[t] = [due, 0, "?", True]
+            heapq.heappush(self.node_heap, (due, t))
+
+    def _forget_node(self, t):
+        if self.known_nodes.pop(t, None) is not None:
+            self.store.counters["bep51_nodes_evicted"] += 1
+
+    def _tag_rate(self, tag):
+        asked, ok = self.tag_stats.get(tag, (0, 0))
+        return (ok + 1) / (asked + 2)                 # an unknown client starts at 1/2: it gets tried
+
+    def _next_fresh(self):
+        """The next new node to ask: from the client with the best answer rate (BEP51_EXPLORE: any client)."""
+        while self.fresh:
+            tags = list(self.fresh)
+            tag = random.choice(tags) if len(tags) > 1 and random.random() < BEP51_EXPLORE else max(tags, key=self._tag_rate)
+            q = self.fresh[tag]
+            t = q.popleft()
+            if not q:
+                del self.fresh[tag]
+            e = self.known_nodes.get(t)
+            if e is not None and not e[3] and e[0] < 0:
+                return t, e
+        return None, None
+
     def _sample_nodes(self, now):
-        if not self.node_heap or self.node is None:
+        """BEP 51: spends this tick's sample_infohashes queries (sample_qps per second): first the nodes that answered
+        before and whose interval is over, then new nodes (one query each)."""
+        if self.node is None or not (self.node_heap or self.fresh):
             return
         qps = float(self.cfg["sample_qps"])
         buf = int(self.cfg.get("bep51_buffer") or 0)
@@ -556,27 +615,56 @@ class OwnEngine(threading.Thread):
             return
         self._tokens = min(self._tokens + (now - self._tok_t) * qps, qps * 2)
         self._tok_t = now
-        hp, known = self.node_heap, self.known_nodes
-        while self._tokens >= 1 and hp and hp[0][0] <= now:
-            due, t = heapq.heappop(hp)
-            e = known.get(t)
-            if e is None or e[0] != due:
-                continue
-            if e[1] >= NODE_MAX_FAILS:
-                del known[t]
-                self.store.counters["bep51_nodes_evicted"] += 1
-                continue
-            e[1] += 1
-            e[0] = now + 120 * (2 ** (e[1] - 1)) * random.uniform(1.0, 1.3)
-            heapq.heappush(hp, (e[0], t))
+        hp, known, c = self.node_heap, self.known_nodes, self.store.counters
+        while self._tokens >= 1:
+            t = None
+            while hp and hp[0][0] <= now:
+                due, a = heapq.heappop(hp)
+                e = known.get(a)
+                if e is None or e[0] != due:
+                    continue
+                if e[1] >= NODE_MAX_FAILS:
+                    self._forget_node(a)
+                    continue
+                e[1] += 1
+                e[0] = now + 120 * (2 ** (e[1] - 1)) * random.uniform(1.0, 1.3)     # asked again if it does not answer
+                heapq.heappush(hp, (e[0], a))
+                t = a
+                c["bep51_queries_known"] += 1
+                break
+            if t is None:
+                t, e = self._next_fresh()
+                if t is None:
+                    break
+                e[0], e[1] = now, 1
+                self.tag_stats[e[2]][0] += 1
+                c["bep51_queries_new"] += 1
             self._tokens -= 1
-            self.store.counters["bep51_queries"] += 1
+            c["bep51_queries"] += 1
             fut = self.node.query(t, "sample_infohashes", {b"target": os.urandom(20)})
             fut.add_done_callback(lambda f, t=t: self._on_samples(t, f))
 
     def _on_samples(self, t, fut):
-        if fut.cancelled() or fut.exception() is not None:
+        if fut.cancelled():
             return
+        e = self.known_nodes.get(t)
+        exc = fut.exception()
+        if exc is not None:
+            if e is None:
+                return
+            if isinstance(exc, krpc.KRPCLocalError):          # never left this machine: the node keeps its turn
+                if e[3]:
+                    e[1] = max(e[1] - 1, 0)
+                else:
+                    e[0], e[1] = -1.0, 0
+                    self.tag_stats[e[2]][0] -= 1
+                    self.fresh.setdefault(e[2], deque()).appendleft(t)
+                return
+            if isinstance(exc, krpc.KRPCRemoteError):
+                self.store.counters["bep51_unsupported"] += 1
+            if not e[3]:                                       # a new node has one chance
+                self._forget_node(t)
+            return                                             # an answering one: NODE_MAX_FAILS (see _sample_nodes)
         r = fut.result()
         st = self.store
         st.counters["bep51_replies"] += 1
@@ -586,13 +674,22 @@ class OwnEngine(threading.Thread):
                 st.counters["bep51_hashes"] += 1
                 st.add_hash(samples[i:i + 20].hex(), "bep51")
         for _nid, a in krpc.unpack_nodes(r.get(b"nodes"))[:16]:
-            self._add_node(a)
+            self._add_node(a, "~")                         # "~": nodes a BEP 51 answer pointed to
+        if e is None:
+            return
+        if not e[3]:
+            e[3] = True
+            self.tag_stats[e[2]][1] += 1
+            st.counters["bep51_nodes_found"] += 1
         interval = r.get(b"interval")
         interval = interval if isinstance(interval, int) and interval > 0 else 60
-        if t in self.known_nodes:
-            nxt = time.time() + min(max(interval, 60), 21600) * random.uniform(1.0, 1.3)
-            self.known_nodes[t] = [nxt, 0]
-            heapq.heappush(self.node_heap, (nxt, t))
+        nxt = time.time() + min(max(interval, 60), 21600) * random.uniform(1.0, 1.3)
+        e[0], e[1] = nxt, 0
+        heapq.heappush(self.node_heap, (nxt, t))
+
+    def bep51_clients(self, n=5):
+        """The clients with the most new nodes asked: [(tag, asked, answered)] (logs; tags are 2 letters + numbers)."""
+        return sorted(((g, a, o) for g, (a, o) in self.tag_stats.items() if a), key=lambda x: -x[1])[:n]
 
     # ------------------------------------------------------------------ probes
     def _start_job(self, ih, kind):
@@ -950,9 +1047,10 @@ class OwnEngine(threading.Thread):
 
     def _log_summary(self):
         c = self.store.counters
-        log.info("60s summary (own engine) | table %d nodes | known nodes %d | BEP51 %d queries %d replies | probes %d | "
-                 "connections %d | DHT in %s", len(self.node.table), len(self.known_nodes), c.get("bep51_queries", 0),
-                 c.get("bep51_replies", 0), len(self.jobs), self.conns,
+        log.info("60s summary (own engine) | table %d nodes | known nodes %d | BEP51 %d queries %d replies, %d nodes answer "
+                 "(new nodes by client: %s) | probes %d | connections %d | DHT in %s", len(self.node.table), len(self.known_nodes),
+                 c.get("bep51_queries", 0), c.get("bep51_replies", 0), sum(1 for e in self.known_nodes.values() if e[3]),
+                 ", ".join(f"{g} {o}/{a}" for g, a, o in self.bep51_clients()) or "-", len(self.jobs), self.conns,
                  {k[5:]: v for k, v in self.node.stats.items() if k.startswith("q_in_")})
 
     def mem_diag(self):
@@ -963,14 +1061,19 @@ class OwnEngine(threading.Thread):
                 "dht_pending": len(nd.pending) if nd else 0, "contacted": len(nd.contacted) if nd else 0,
                 "trk_pending": len(tk.pending) if tk else 0, "trk_urls": len(tk.t) if tk else 0,
                 "sessions": sum(len(j.sessions) for j in self.jobs.values()),
-                "utp_conns": len(self.utp.conns) if self.utp else 0}
+                "utp_conns": len(self.utp.conns) if self.utp else 0,
+                "bep51_new": sum(len(q) for q in self.fresh.values()), "bep51_tags": len(self.tag_stats)}
 
     def snapshot(self):
         lv = dict(self.live)
         lv["active_probes"] = len(self.jobs)
         lv["refresh_probes"] = sum(1 for j in self.jobs.values() if j.kind == "refresh")
         lv["nodes_known_to_crawl"] = len(self.known_nodes)
-        lv["bep51_nodes_due"] = sum(1 for e in self.known_nodes.values() if e[0] <= time.time())
+        now = time.time()
+        ans = [e for e in self.known_nodes.values() if e[3]]
+        fresh = sum(len(q) for q in self.fresh.values())
+        lv["bep51_nodes_answering"], lv["bep51_nodes_new"] = len(ans), fresh
+        lv["bep51_nodes_due"] = sum(1 for e in ans if e[0] <= now) + fresh
         q = getattr(self.store, "queues", {}).get("other")
         lv["bep51_buffer"] = [len(q) if q is not None else 0, int(self.cfg.get("bep51_buffer") or 0)]
         lv["sampling"] = True
@@ -984,7 +1087,10 @@ class OwnEngine(threading.Thread):
                 d = decode(f.read())
             nid = d.get(b"id")
             nodes = [a for _n, a in krpc.unpack_nodes(d.get(b"nodes", b""))]
-            return {"id": nid if isinstance(nid, bytes) and len(nid) == 20 else None, "nodes": nodes}
+            b51 = d.get(b"bep51", b"")                     # 5.4: nodes that answered BEP 51 (6 bytes each)
+            b51 = [(socket.inet_ntoa(b51[i:i + 4]), struct.unpack(">H", b51[i + 4:i + 6])[0])
+                   for i in range(0, min(len(b51), 6 * BEP51_SAVED) - 5, 6)] if isinstance(b51, bytes) else []
+            return {"id": nid if isinstance(nid, bytes) and len(nid) == 20 else None, "nodes": nodes, "bep51": b51}
         except (OSError, ValueError, AttributeError):
             return {}
 
@@ -994,7 +1100,9 @@ class OwnEngine(threading.Thread):
         try:
             tmp = self.state_file + ".tmp"
             with open(tmp, "wb") as f:
-                f.write(encode({"id": self.node.id, "nodes": krpc.pack_nodes(self.node.table.nodes()[:2000])}))
+                ans = [t for t, e in self.known_nodes.items() if e[3]][:BEP51_SAVED]
+                f.write(encode({"id": self.node.id, "nodes": krpc.pack_nodes(self.node.table.nodes()[:2000]),
+                                "bep51": b"".join(krpc.pack_addr(t) for t in ans)}))
             os.replace(tmp, self.state_file)
         except OSError as e:
             log.debug("could not save the DHT state: %s", e)

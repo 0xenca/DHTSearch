@@ -297,6 +297,7 @@ class DemoCrawler(threading.Thread):
                 "peers_connected": int(30 * wave + self.rng.randint(0, 10)),
                 "peers_half_open": self.rng.randint(0, 8),
                 "active_probes": len(self.pending), "sampling": True,
+                "bep51_nodes_answering": int(900 + 300 * wave), "bep51_nodes_new": self.rng.randint(2000, 4000),
             })
             if now - last_pt >= 10 or not last_pt:
                 last_pt = now
