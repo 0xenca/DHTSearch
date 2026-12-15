@@ -48,7 +48,7 @@ python app.py --selftest               # engine self-test on 127.0.0.1 (pyengine
 python tools.py info|upgrade --data DIR
 for t in tests/test_*.py; do python "$t" || echo "FAIL $t"; done   # no network (127.0.0.1 only); test_migration_perf ~3 min
 ```
-Chromium + Playwright are useful to screenshot `--demo` (search, `/#stats`, `/torrent/<ih>`, light/dark, mobile).
+Chromium + Playwright screenshot `--demo` (`node docs/screenshots.js`: home, results, torrent page, stats, dark, mobile, admin).
 CI (`.github/workflows/tests.yml`) installs `requirements.txt` and runs every `tests/test_*.py` except `test_migration_perf.py`.
 
 ## Modules
@@ -78,7 +78,8 @@ CI (`.github/workflows/tests.yml`) installs `requirements.txt` and runs every `t
 | `compact.py` | Compaction (4.12): rewrites meta.log/names.dat/state.bin/health.bin/health.strings without deleted docs (`compact`), admin request file run at start (`request`, `run_if_requested`), last report |
 | `migrate_es.py` | Import of ≤ 2.9 Spanish-format data |
 | `demo.py` | Synthetic activity for `--demo` (uses the real Store) |
-| `static/` | `common.js` (helpers `h()`, formatting, theme, version badge, **autoRefresh**, state labels), `app.js` (search + analytics), `torrent.js` (torrent page), `admin.js` (admin panel), `style.css` |
+| `static/` | Web interface (5.1, no build step): `core.js` (helpers, formats, icons, components `UI.*`, `Layers`, `plot`, `attachSuggest`, theme, version, **autoRefresh**), `search.js` (tab router + home + results + filters), `stats.js` (analytics), `torrent.js` (torrent page), `admin.js` (admin console), `ui.css` (the design system), `logo.svg`, `favicon.svg`, `index.html`, `torrent.html` |
+| `docs/` | README images (`docs/img/*.png`, `banner.svg`) and `screenshots.js` (Playwright on `--demo`); not copied by `install.sh` |
 
 ## Data directory (`data/`, never committed)
 
@@ -286,21 +287,39 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   `install.sh` offers it when ≥ 10 % deleted (`TS_COMPACT`, one-shot like `TS_BACKUP`: no SPEC row), STAGE converting → converted.
 - Tests: `tests/test_purge.py`, `tests/test_compact.py`.
 
-## Frontend conventions
+## Frontend conventions (5.1 interface)
 
+- **Files and load order.** `index.html`: `core.js`, `stats.js`, `search.js`, `admin.js`; `torrent.html`: `core.js`, `torrent.js`,
+  `admin.js`. Plain scripts sharing globals (no modules, no build). `core.js` must stay page-agnostic.
+- **Design system** = `ui.css` only, sections in order: tokens · base · primitives · components · chrome · home · results · stats ·
+  torrent · admin · responsive (960 px = rail/narrow switch, 640 px = phone, 1100 px = torrent side column). Tokens: `--paper --card
+  --sunk --rule --ink --ink-2..4 --accent --c1..c4` (chart series) `--st-<state>` (health colours) `--ok/warn/bad(-soft)`; the same
+  names for light and dark (`prefers-color-scheme` unless `html[data-theme]`; the dark block is repeated for both). BEM-like
+  classes (`block__elem`, `block--mod`), state classes `is-*`. Colour only for health and charts. System fonts (`--serif` headings
+  and figures, `--sans`, `--mono`): never load fonts or anything from a CDN. Base form rules use `:where()` so component rules win.
+  `[hidden]` is `display:none !important`.
+- **Components** (`UI` in core.js, return DOM nodes): `btn` (kinds primary/accent/ghost/quiet/danger/magnet, `sm`, `icon`, `href`),
+  `tag`, `state`, `role`, `panel`, `figure`, `field`, `select`, `toggle` (`.input`), `seg` (`.set`/`.btn`), `help` (`<details>`),
+  `alert`, `empty`, `note`, `table` (head items `string` or `[label, title, cls]`), `pager`, `toast`, `drawer`, `meter` (seeders
+  reached + "trackers say"), `seedsInline`, `bars`; plus `sourcesList`, `peerTable`, `plot` (SVG line/area chart with tooltip),
+  `legend`, `attachSuggest` (autocomplete on any input), `icon(name)` (inline SVG set `ICONS`, category icons by name).
+  `Layers` shows ONE drawer/rail at a time with the shared `.scrim` (Escape closes). Build new UI from these, not ad-hoc markup.
+- **Pages.** `body[data-tab]` (search/stats/admin, set by `setTab`) and `body[data-mode]` (home/results): the header search box is
+  hidden on home/stats/admin. Home (`buildHome`, `paintHome(st)` fed by the live pill's `/api/stats`) vs results (`isHome()`: no
+  query, no filter, no `browse`). URL params as before (incl. `LEGACY_CAT`) + `browse=1` (UI only, not sent to the API).
+  Results: `article.hit` cards, open ones in `openRows` (survive refreshes); refine rail `#facets` (off-canvas ≤ 960 px via
+  `Layers`); the rest of the filters in the drawer built by `buildFilters` (ids `f-*`) with the syntax list.
 - Auto-refresh is global and **off by default**: `<select id="auto-refresh">` + `#refresh-now` in the header of every page,
   stored in `localStorage.autoRefresh`; each page registers one handler with `autoRefresh.set(fn)` (search re-runs silently
-  keeping scroll and expanded rows and never while typing; analytics `loadStats`; torrent page repaints only the health cards;
+  keeping scroll and open cards and never while typing; analytics `loadStats`; torrent page repaints only the health cards;
   admin `window.onAdminRefresh`). Nothing else may poll on a timer.
-- Admin panel styles: `.adm-tabs`, `.adm-sg` + `.sev` (bad/warn/info), `.adm-fc`, `.adm-scale`, `.adm-set`, `.adm-help` (`<details>`).
-- Layout (4.11): full width (no `max-width` on `main`; `--pad`), one header bar with the search form inside (`#search-form` in
-  `.top`; hidden on the analytics/admin tabs via `body[data-tab]`, set by `setTab`; torrent.html has a plain GET form to `/?q=`),
-  `--top-h` = header height (ResizeObserver in common.js) for sticky table heads/toolbars. Search view: `.slayout` = `#facets`
-  side bar (≥ 1200 px, `:has()`) + `.smain` (summary, results, pager); ≤ 860 px the facets fold behind `#refine-toggle`.
-  One stylesheet, rules grouped by page; no override blocks at the end. Admin settings: one `table.adm-set` per group in `.adm-setgrid`.
+- Analytics: `SECTIONS` + `DEFS` in `stats.js`, cards built once (`makeCard`, `#card-<id>`) and repainted in place (not while
+  hovered); kinds: line, bars, top, life, coverage, matrix, workers, conns. Range in `#range`, prefs in `localStorage.prefs`.
+- Admin console (`admin.js`): `.console` = side nav (`SUBTABS`, `localStorage.admSub`, `aria-selected`) + one `.console__pane`
+  per section; only the visible one loads/refreshes; settings refresh is skipped while the form has unsaved edits (`CFG.dirty`).
+  Settings: one `fieldset.setgroup` per group in `.setgrid`, rows `.setting`.
 - Admin access: Ctrl+Alt+A or the URL `/#admin` (phones): `setTab("admin")` without a session calls `window.askAdmin` (= `openLogin`),
-  admin.js opens the dialog when `/api/admin/me` says no session and the hash was `#admin`; torrent.html sends `#admin` to `/#admin`.
-  Nothing visible advertises the panel.
-- Results are a dense table (`resultsTable`/`resultRows` in `app.js`); expanded rows survive refreshes (`openRows`).
-- Analytics cards are built once (`DEFS` in `app.js`) and repainted in place; kinds: line, bars, top, life, coverage, matrix.
-- Same CSS variables for light and dark themes; compact overrides live at the end of `style.css`.
+  admin.js opens the dialog when `/api/admin/me` says no session and the hash was `#admin` (`window.INITIAL_HASH`); torrent.html
+  sends `#admin` to `/#admin`. Nothing visible advertises the panel.
+- README screenshots: `node docs/screenshots.js [--python PY] [--wait N]` (Playwright + Chromium; starts `--demo` on 127.0.0.1:8090
+  with a temporary data dir, writes `docs/img/*.png`, fails on console errors). Regenerate them when the UI changes visibly.

@@ -96,7 +96,8 @@ REQUIRED_FILES=(
   sysload.py textutil.py tools.py trackers.py verify.py version.py compact.py
   pyengine/__init__.py pyengine/bencode.py pyengine/engine.py pyengine/krpc.py pyengine/mse.py pyengine/peerwire.py
   pyengine/selftest.py pyengine/trackers.py pyengine/utp.py
-  static/admin.js static/app.js static/common.js static/index.html static/style.css static/torrent.html static/torrent.js
+  static/admin.js static/core.js static/favicon.svg static/index.html static/logo.svg static/search.js static/stats.js
+  static/torrent.html static/torrent.js static/ui.css
 )
 missing_files() {   # missing_files DIR -> the required files DIR lacks, one per line
   local f
@@ -511,7 +512,7 @@ WAS_ACTIVE=0
 #   converted  -> start this version (the data is already in its format: the previous code must not read it)
 STAGE=stopped; PREV=""; KEEP=()
 RSYNC_EX=(--exclude 'data/' --exclude 'data-demo/' --exclude 'data.bak*' --exclude '.venv/' --exclude 'venv/'
-          --exclude '__pycache__/' --exclude '*.pyc' --exclude '.git/')
+          --exclude '__pycache__/' --exclude '*.pyc' --exclude '.git/' --exclude 'docs/')
 on_exit() {
   local rc=$?
   trap - EXIT

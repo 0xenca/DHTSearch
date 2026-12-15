@@ -2,6 +2,25 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 5.1.0 — 2026-12-15
+
+A new web interface, written from scratch (no change to the API, the data or the crawler):
+- **Design system** (`static/ui.css`): calm and editorial, light by default with a dark theme (system or header switch); colour is
+  kept for health states and charts. System fonts only (serif headings, sans text, mono hashes): nothing loaded from outside.
+- **Home**: a big search box with syntax examples, live figures of the index, a category mosaic, "Most seeded" and "Just indexed",
+  and how the measurement works. `?browse=1` lists the whole index without a query.
+- **Results**: cards with a health meter (seeders / leechers reached, "trackers say N" when they claim more), a refine rail on wide
+  screens (a sliding panel behind **Refine** on phones) and every other option in a **Filters** drawer with the search syntax. The
+  old "advanced options" toggle (`localStorage.advOpen`) is gone.
+- **Torrent page**: verdict, confirmed figures, 30-day chart, file tree with extension chips, "Who reports what", details and
+  similar torrents in a side column.
+- **Stats**: sections with a sticky table of contents, KPI cards and charts redrawn (total/rate, fitted axis, table view).
+- **Admin ("Control room")**: side navigation (a scrollable bar on phones), new login dialog, same features and API calls.
+- Files: `core.js` (helpers + components + charts), `search.js`, `stats.js`, `torrent.js`, `admin.js`, `ui.css`, `logo.svg`,
+  `favicon.svg`; `common.js`, `app.js` and `style.css` are removed (the installer's copy deletes them). `install.sh` does not copy
+  `docs/` (README images).
+- README: a public cover with screenshots, features and diagrams; every technical section kept, folded.
+
 ## 5.0.0 — 2026-12-14
 
 libtorrent is gone: the crawler always runs its own pure-Python engine (`pyengine/`) in worker processes, now with **uTP**

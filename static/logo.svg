@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="DHT Search">
+  <rect width="32" height="32" rx="9" fill="#1f1d1a"/>
+  <g fill="none" stroke="#f4f1ea" stroke-width="1.7" stroke-linecap="round" opacity=".9">
+    <path d="M16 8.5 L8.5 21.5 L23.5 21.5 Z"/>
+    <path d="M16 8.5 V17 M8.5 21.5 L16 17 L23.5 21.5"/>
+  </g>
+  <g fill="#f4f1ea">
+    <circle cx="16" cy="8.5" r="2.7"/><circle cx="8.5" cy="21.5" r="2.7"/><circle cx="23.5" cy="21.5" r="2.7"/>
+  </g>
+  <circle cx="16" cy="17" r="3.1" fill="#8f8cff"/>
+</svg>

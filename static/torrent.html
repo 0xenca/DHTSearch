@@ -2,35 +2,49 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Torrent · DHT Search</title>
-<link rel="stylesheet" href="/static/style.css">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/ui.css">
 </head>
-<body>
-<header class="top">
-  <a class="brand" href="/"><span class="logo" aria-hidden="true"></span>DHT&nbsp;Search</a>
-  <span class="ver" id="app-version" title="Running version"></span>
-  <nav class="tabs">
-    <a class="tabl" href="/">Search</a>
-    <a class="tabl" href="/#stats">Analytics</a>
-  </nav>
-  <form class="searchbar" action="/" method="get" role="search" autocomplete="off">
-    <div class="qwrap"><input name="q" type="search" placeholder="Search torrents and files…" aria-label="Search"></div>
-    <button type="submit">Search</button>
-  </form>
-  <div class="top-right">
-    <span class="autoref" title="Auto-refresh">
-      <select id="auto-refresh" aria-label="Auto-refresh">
-        <option value="0">Auto: off</option><option value="10">Auto: 10 s</option><option value="30">Auto: 30 s</option>
-        <option value="60">Auto: 1 min</option><option value="300">Auto: 5 min</option>
-      </select>
-      <button class="icon-btn" id="refresh-now" type="button" aria-label="Refresh now">↻</button>
-    </span>
-    <button class="icon-btn" id="theme-btn" title="Toggle theme" aria-label="Toggle theme">◐</button>
+<body data-tab="torrent">
+<a class="skip" href="#tmain">Skip to content</a>
+<header class="masthead">
+  <div class="masthead__inner">
+    <a class="wordmark" href="/" aria-label="DHT Search, home"><img src="/static/logo.svg" alt="" width="28" height="28"><span>DHT Search</span></a>
+    <nav class="sections" aria-label="Sections">
+      <a href="/">Search</a>
+      <a href="/#stats">Stats</a>
+    </nav>
+    <form class="qbar" id="search-form" action="/" method="get" role="search" autocomplete="off">
+      <label class="qbar__field">
+        <span class="qbar__icon" data-icon="search" aria-hidden="true"></span>
+        <input id="q" name="q" type="search" placeholder="Search torrents and files…" aria-label="Search" enterkeyhint="search">
+      </label>
+      <div id="ac" class="suggest" role="listbox" hidden></div>
+    </form>
+    <div class="masthead__tools">
+      <span class="refresher">
+        <select id="auto-refresh" aria-label="Auto-refresh">
+          <option value="0">Auto: off</option><option value="10">Auto: 10 s</option><option value="30">Auto: 30 s</option>
+          <option value="60">Auto: 1 min</option><option value="300">Auto: 5 min</option>
+        </select>
+        <button class="iconbtn" id="refresh-now" type="button" aria-label="Refresh now"></button>
+      </span>
+      <button class="iconbtn" id="theme-btn" type="button" aria-label="Toggle theme"></button>
+    </div>
   </div>
 </header>
-<main class="tmain" id="tmain"><div class="empty">Loading…</div></main>
-<script src="/static/common.js"></script>
+<main class="wrap torrent" id="tmain"><div class="loading" aria-busy="true"><span class="spinner"></span>Loading…</div></main>
+<footer class="colophon">
+  <div class="colophon__inner">
+    <span class="wordmark wordmark--small"><img src="/static/logo.svg" alt="" width="18" height="18"><span>DHT Search</span></span>
+    <span class="build" data-version></span>
+    <span class="colophon__text">Seeders and leechers are counted only when the crawler reaches them by connecting.</span>
+  </div>
+</footer>
+<script src="/static/core.js"></script>
 <script src="/static/torrent.js"></script>
 <script src="/static/admin.js"></script>
 </body>
