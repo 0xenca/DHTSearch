@@ -397,7 +397,7 @@ def _engine(aux):
         wait_for(lambda: any(e[1] == ih4 for e in evs("u")), 10, what="re-scan with an incoming seeder")
         d4 = [e for e in evs("u") if e[1] == ih4][0][6]
         assert d4["ci"] == 1, d4
-        assert eng.snapshot()["incoming_tcp"] >= 1 or eng.live_c["incoming_tcp"] >= 1
+        wait_for(lambda: eng.snapshot()["incoming_tcp"] >= 1, 5, what="incoming TCP in the live figures")
         print("engine: incoming peer connection for a running probe: OK")
 
         # re-scan with PEX: the known leecher tells us (ut_pex) about a seeder that only speaks uTP; num_pieces from the store
@@ -449,7 +449,8 @@ def _engine(aux):
         wait_for(lambda: any(e[1] == ih6 for e in evs("u")), 10, what="re-scan with an incoming uTP seeder")
         d6 = [e for e in evs("u") if e[1] == ih6][0][6]
         assert d6["ci"] == 1 and st.counters["incoming_utp"] == 1, (d6, st.counters["incoming_utp"])
-        assert eng.snapshot()["incoming_utp"] >= 1
+        # live figures are refreshed every 2 s (_stats); since 5.2 a re-scan can end ~1 s after the DHT lookup, before that
+        wait_for(lambda: eng.snapshot()["incoming_utp"] >= 1, 5, what="incoming uTP in the live figures")
         print("engine: incoming uTP connection for a running probe: OK")
 
         # 5.2 default: probes without trackers. The DHT scrape (BEP 33) of "other" is the claim; the tracker is not asked
