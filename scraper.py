@@ -2,7 +2,7 @@
 Batch scrape (BEP 15, UDP trackers): one packet asks a tracker about up to 70 infohashes at once.
 
 A health scan with connection (crawler.py) costs one probe slot for ~20 s. Asking the trackers what they claim costs one
-UDP packet per 70 torrents, so this thread does two cheap jobs with it, in its own thread and without libtorrent:
+UDP packet per 70 torrents, so this thread does two cheap jobs with it, in its own thread:
 
   A. Pre-scrape of the pending queue: the newest hashes of the getpeers/other queues (seen once, ~70 % never deliver
      metadata) are asked to the trackers first; those with seeders/leechers in some tracker jump to the prio queue

@@ -1,5 +1,5 @@
 """Admin panel tests: hide rules, peers and API. Run: python tests/test_admin.py"""
-import hashlib, ipaddress, os, sys, tempfile, time, types
+import hashlib, ipaddress, os, sys, tempfile, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from store import Store
 from hiderules import Matcher, RuleError, validate
@@ -104,31 +104,18 @@ assert set(st2.hidden) == {H(2), H(5), H(7)}, st2.hidden
 assert R(st2.peers, H(2), "203.0.113.6")["port"] == 6882 and R(st2.peers, H(2), "203.0.113.6")["client"] == "Transmission" and st2.peers.n == ps.n
 print("persistence of rules, hidden torrents and peers: OK")
 
-# ---------------------------------------------------------------- crawler: connected peers and forced refresh
-import crawler as C
-class PI:
-    def __init__(s, ip, flags=0, client=b"qBittorrent", progress=0.0): s.ip, s.flags, s.client, s.progress = ip, flags, client, progress
-C.lt = types.SimpleNamespace(peer_info=types.SimpleNamespace(seed=0x400), sha1_hash=lambda b: b)
-cr = C.Crawler(st2, {"state_file": os.path.join(d, "x.bin")})
-job = C.Job(H(3), types.SimpleNamespace(get_peer_info=lambda: [PI(("8.8.8.8", 1)), PI(("9.9.9.9", 2), 0x400), PI(("10.0.0.1", 3)),
-                                                              PI(("1.1.1.1", 4), 0, b"x", 1.0)]), "refresh", 20)
-cr._collect_peers(job)                                   # no metadata: unknown role unless the seeder flag is set
-got = st2.peers.ips_of(H(3))
-assert R(st2.peers, H(3), "8.8.8.8")["role"] == -1 and R(st2.peers, H(3), "9.9.9.9")["role"] == 1 and "10.0.0.1" not in got, got   # private IPs left out
-job.saved = True
-cr._collect_peers(job)
-assert R(st2.peers, H(3), "8.8.8.8")["role"] == 0 and R(st2.peers, H(3), "1.1.1.1")["role"] == 1
-cr._on_alert(type("dht_get_peers_reply_alert", (), {"info_hash": H(3), "peers": staticmethod(lambda: [("4.4.4.4", 6881), ("192.168.1.2", 1)])})())
-got = st2.peers.ips_of(H(3)); assert "4.4.4.4" in got and "192.168.1.2" not in got
-cr._on_alert(type("dht_announce_alert", (), {"info_hash": H(3), "ip": "5.5.5.5", "port": 7000})())
-assert R(st2.peers, H(3), "5.5.5.5")["src"] == "a"
-started = []
-cr._start_job = lambda ih, kind: (started.append((ih, kind)), cr.jobs.__setitem__(ih, object()))
+# ---------------------------------------------------------------- crawler: forced refresh first
+import shards as SH
+cr = SH.ShardedCrawler(st2, {"max_probes": 3, "refresh": True}, 1)      # not started: no worker process
+cr.workers[0].alive = True
+sent = []
+cr._send = lambda w, msg: sent.append(msg) or True
 assert st2.request_refresh([H(2), H(5), "0" * 40, H(2)]) == 2
-cr.cfg["max_probes"] = 3
-cr._fill_probes()
-assert started[:2] == [(H(2), "refresh"), (H(5), "refresh")], started
-print("crawler: connected/DHT/announce peers, private IP filter, forced refresh: OK")
+cr._fill()
+jobs = sent[0][1]
+assert sent[0][0] == "jobs" and [(ih, k) for ih, k, *_ in jobs[:2]] == [(H(2), "refresh"), (H(5), "refresh")], sent
+assert jobs[0][3] == st2.num_pieces(H(2)), "re-scans carry the number of pieces (seeders told by their bitfield)"
+print("crawler: forced refresh handed out first, with its number of pieces: OK")
 
 # ---------------------------------------------------------------- API
 import app as A

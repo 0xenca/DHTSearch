@@ -2,6 +2,50 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 5.0.0 — 2026-12-14
+
+libtorrent is gone: the crawler always runs its own pure-Python engine (`pyengine/`) in worker processes, now with **uTP**
+(BEP 29) and **peer exchange** (BEP 11). libtorrent leaked native memory on every probed torrent, and most of what it did better
+(reaching peers behind NAT or that only speak uTP) is now done here:
+- **uTP** shares the DHT port (nothing new to forward). Every connection starts with uTP; TCP joins after 1 s if uTP has not
+  connected, and the first to connect wins. Incoming uTP connections are accepted while a probe runs, with limits (≤ 256
+  half-open, ≤ 20 SYNs/s per address, no amplification).
+- **PEX**: peers tell us the peers they know; up to 200 per probe are tried.
+- **Re-scans** know the torrent's number of pieces, so seeders are told exactly by their bitfield and the metadata is not
+  downloaded again.
+- **Probes no longer end 1 s after the trackers answer**: they end early only when no connection is left to try or open, or
+  after 6 s. Before, a probe cut connections that were still opening, which made "reached nobody" far too common.
+- Analytics → System: the "Engines compared" card is replaced by **Peer connections** (uTP / TCP ok and failed, incoming TCP / uTP,
+  PEX, scans that reached somebody or a seeder).
+
+Install and upgrade: `install.sh` no longer asks for an engine nor installs python3-libtorrent; the virtualenv only needs
+`requirements.txt` (flask, numpy, regex). The `engine` setting is dropped (old `settings.json` files are read without error);
+`--engine` and `--dht-announce` in an old unit are accepted and ignored. `tools.py upgrade` deletes libtorrent's DHT state files
+(`dht_state*.bin`); the engine keeps `dht_own*.bin`. The data format does not change: 4.12 can read the data.
+
+## 4.12.0 — 2026-12-14
+
+Dead torrents are deleted to leave disk for live ones. Every torrent now remembers when it last showed any sign of life
+(new column `alive_at`: a seeder or leecher reached, DHT peers, trackers claiming peers, a DHT sighting or announce, indexing).
+Once a day the service deletes those with no sign of life for 60 days (setting "Delete dead torrents after (days)", 0 = never,
+at least 14; `--purge-dead-days`, `TS_PURGE_DEAD_DAYS`) that were also indexed that long ago, scanned again after their last sign
+of life and missed at least 3 scans in a row. Deleted torrents leave search at once; their disk space comes back with a
+**compaction**: Admin → Overview → "Dead torrents and disk" shows how many are deleted and how much compaction would free, and
+"Compact now" restarts the service, rewrites the data without them before serving and rebuilds the search index (systemd only).
+Also `tools.py compact --data DIR` (service stopped) and the installer, which offers it when ≥ 10 % are deleted (`TS_COMPACT=y`).
+Compaction checks the free disk first, verifies the result and puts the previous files back on any failure.
+Data: the new column is filled from what is already stored (`tools.py upgrade`, or in the background on the first start);
+nothing is deleted until that is done. 4.11 can still read the data (it ignores the column) until a compaction.
+
+## 4.11.0 — 2026-12-14
+
+Web redesign: the whole screen is used and everything is more compact, with every function kept. One header bar holds the
+brand, tabs, the search box (also on torrent pages, where it starts a new search), auto-refresh, status and theme. Search
+results take the full width with the refine groups in a side bar on wide screens (folded behind "Refine" on phones);
+analytics, torrent pages and the admin panel fill as many columns as fit (settings are one table per group, side by side);
+table heads and toolbars stay under the header while scrolling. The admin panel can be opened on a phone with the URL
+`/#admin` (password prompt, or the panel if the session is open); nothing visible advertises it. No data conversion.
+
 ## 4.10.2 — 2026-12-14
 
 Code-scanning and CI fixes. The own engine's DHT write tokens are now an HMAC-SHA256 of the asking IP with a rotating 16-byte

@@ -6,15 +6,16 @@
 #   sudo ./install.sh --uninstall  removes the service and the code; the data directory is KEPT
 #
 # Any setting can also be given as an environment variable (used as the default, or as the value with --yes):
-#   TS_DIR TS_DATA TS_USER TS_HOST TS_WEB_PORT TS_DHT_PORT TS_ENGINE TS_WORKERS TS_MAX_PROBES TS_CONNECTION_SPEED
-#   TS_CONNECTIONS_LIMIT TS_MEM_BUDGET TS_ADMIN_PASSWORD TS_FIREWALL TS_BACKUP
+#   TS_DIR TS_DATA TS_USER TS_HOST TS_WEB_PORT TS_DHT_PORT TS_WORKERS TS_MAX_PROBES TS_CONNECTION_SPEED
+#   TS_CONNECTIONS_LIMIT TS_MEM_BUDGET TS_PURGE_DEAD_DAYS TS_ADMIN_PASSWORD TS_FIREWALL TS_BACKUP
+#   TS_COMPACT (y/n: rewrite the data without the deleted torrents during this update; offered when ≥ 10 % are deleted)
 #   TS_AI (y/n: local AI moderation model) TS_AI_PORT TS_AI_THREADS TS_AI_LLAMA (llama.cpp .tar.gz file or URL)
 #   (TS_USER: lowercase letters, digits, - and _, not root; empty = torrentsearch)
 #
 # What it does: installs the system packages, creates a service user and a Python virtualenv with the dependencies,
 # copies the code, writes the systemd unit (listening on every network interface by default), stores the admin
 # password outside the unit (/etc/torrent-search/env, mode 600), opens the firewall if one is active, runs the
-# libtorrent self-test, starts the service and prints the addresses where it answers.
+# crawler self-test (127.0.0.1 only), starts the service and prints the addresses where it answers.
 # Run it again to update: the current settings become the defaults and the data is kept (backup offered first).
 # Copied through Windows (CRLF line endings)? Fixed here and restarted. The trailing '#' keeps this line working
 # even with a CR at its end.
@@ -90,11 +91,11 @@ unit_arg() {   # current value of --flag in the installed unit (for updates)
 # or package goes here too (the test fails until it does).
 REQUIRED_FILES=(
   requirements.txt
-  admin.py advisor.py aimod.py app.py colstore.py crawler.py demo.py hiderules.py jsonio.py memguard.py memstat.py metalog.py
+  admin.py advisor.py aimod.py app.py colstore.py demo.py hiderules.py jsonio.py memguard.py memstat.py metalog.py
   migrate_es.py packing.py peers.py records.py scraper.py search.py segindex.py settings.py shards.py slots.py stats.py store.py
-  sysload.py textutil.py tools.py trackers.py verify.py version.py
+  sysload.py textutil.py tools.py trackers.py verify.py version.py compact.py
   pyengine/__init__.py pyengine/bencode.py pyengine/engine.py pyengine/krpc.py pyengine/mse.py pyengine/peerwire.py
-  pyengine/selftest.py pyengine/trackers.py
+  pyengine/selftest.py pyengine/trackers.py pyengine/utp.py
   static/admin.js static/app.js static/common.js static/index.html static/style.css static/torrent.html static/torrent.js
 )
 missing_files() {   # missing_files DIR -> the required files DIR lacks, one per line
@@ -120,7 +121,7 @@ detect_cores() {  # cores this machine/container may use: nproc (affinity) limit
 }
 clamp() { local v=$1; [ $v -lt $2 ] && v=$2; [ $v -gt $3 ] && v=$3; echo $v; }
 suggest_sizing() {  # suggest_sizing CORES MEM_BUDGET_MB [WORKERS] -> "max_probes connection_speed connections_limit"
-  # Probe slots and connection attempts are what scale; one libtorrent session (1 network thread) handles up to
+  # Probe slots and connection attempts are what scale; one engine process (1 event loop) handles up to
   # ~600 probes, 300 attempts/s and 6000 connections, so the caps grow with the worker processes. Probes are also capped
   # by the memory budget (the memory guard still has the last word).
   local cores=$1 mem=$2 w=${3:-1} probes speed conns
@@ -151,7 +152,7 @@ max_budget() {      # max_budget MEM_TOTAL_MB [AI y/n] -> the largest memory bud
 # Settings saved in the admin panel (data/settings.json), read through `tools.py settings show --shell`: only known TS_*
 # keys, each validated here again; never eval'ed. Precedence for every default: TS_* > panel > installed unit > suggested.
 P_HOST=""; P_WEB_PORT=""; P_DHT_PORT=""; P_MAX_PROBES=""; P_CONN_SPEED=""; P_CONN_LIMIT=""; P_MEM_BUDGET=""
-P_AI_PORT=""; P_AI_THREADS=""; P_WORKERS=""; P_ENGINE=""; P_PASSWORD=0; P_LIST=""
+P_AI_PORT=""; P_AI_THREADS=""; P_WORKERS=""; P_PURGE_DAYS=""; P_PASSWORD=0; P_LIST=""
 parse_panel() {   # reads "TS_KEY=value" lines on stdin
   local k v
   while IFS='=' read -r k v; do
@@ -167,7 +168,7 @@ parse_panel() {   # reads "TS_KEY=value" lines on stdin
       TS_MEM_BUDGET)        in_range "$v" 128 65536 && P_MEM_BUDGET=$v ;;    # 0 (automatic) is the service's business
       TS_AI_THREADS)        in_range "$v" 1 64 && P_AI_THREADS=$v ;;
       TS_WORKERS)           in_range "$v" 0 16 && P_WORKERS=$v ;;
-      TS_ENGINE)            [[ "$v" =~ ^(libtorrent|own|mixed)$ ]] && P_ENGINE=$v ;;
+      TS_PURGE_DEAD_DAYS)   { [ "$v" = 0 ] || in_range "$v" 14 3650; } && P_PURGE_DAYS=$v ;;
       TS_PANEL_PASSWORD)    [ "$v" = 1 ] && P_PASSWORD=1 ;;
       *) continue ;;
     esac
@@ -395,26 +396,14 @@ while :; do
   warn "a number between 100 and 100000, please"
 done
 echo
-echo "  Crawler engine: libtorrent; own = the pure-Python engine of this program (DHT, metadata and encryption without"
-echo "  libtorrent; no uTP); mixed = both, alternating worker by worker (at least 2), compared in Analytics → Engines."
-while :; do
-  DEF=${TS_ENGINE:-${P_ENGINE:-$(unit_arg engine || true)}}
-  ask ENGINE "Crawler engine (libtorrent/own/mixed)" "${DEF:-libtorrent}"
-  ENGINE=$(trim "$ENGINE")
-  [[ "$ENGINE" =~ ^(libtorrent|own|mixed)$ ]] && break
-  [ $YES -eq 1 ] && die "invalid TS_ENGINE: $ENGINE (libtorrent, own or mixed)"
-  warn "libtorrent, own or mixed, please"
-done
-echo
-echo "  Worker processes: each one is a crawler with its own libtorrent session (one CPU core) and its own DHT port"
-echo "  (DHT port + i): more cores = more probes and more DHT traffic. 0 = auto ($AUTO_W for $CORES core(s) and"
-echo "  ${MEM_BUDGET} MB); 1 = everything in one process. Forward the whole UDP/TCP port range on the router."
+echo "  Worker processes: each one is a crawler with its own engine (one CPU core) and its own DHT port (DHT port + i,"
+echo "  UDP for the DHT and uTP, TCP for peers): more cores = more probes and more DHT traffic. 0 = auto ($AUTO_W for"
+echo "  $CORES core(s) and ${MEM_BUDGET} MB). Forward the whole UDP/TCP port range on the router."
 while :; do
   DEF=${TS_WORKERS:-${P_WORKERS:-$(unit_arg workers || true)}}
   ask WORKERS "Worker processes (0 = auto)" "${DEF:-0}"
   in_range "$WORKERS" 0 16 || { [ $YES -eq 1 ] && die "invalid TS_WORKERS: $WORKERS (0-16)"; warn "a number between 0 and 16"; continue; }
   W_EFF=$WORKERS; [ "$W_EFF" -eq 0 ] && W_EFF=$AUTO_W
-  [ "$ENGINE" = mixed ] && [ "$W_EFF" -lt 2 ] && W_EFF=2           # mixed: one worker of each engine at least
   DHT_END=$(( DHT_PORT + W_EFF - 1 ))
   bad=""
   [ $DHT_END -le 65535 ] || bad="the DHT ports would go past 65535"
@@ -431,6 +420,17 @@ while :; do
   warn "$bad: fewer workers, please (or run again with another DHT port)"
 done
 DHT_RANGE=$DHT_PORT; [ $DHT_END -gt $DHT_PORT ] && DHT_RANGE="$DHT_PORT-$DHT_END"
+echo
+echo "  Dead torrents: deleted after this many days with no sign of life at all (nobody reached, no DHT address or sighting,"
+echo "  no tracker claiming a swarm, the last 3 scans reached nobody). 0 = never. The disk comes back with a compaction."
+while :; do
+  DEF=${TS_PURGE_DEAD_DAYS:-${P_PURGE_DAYS:-$(unit_arg purge-dead-days || true)}}
+  ask PURGE_DAYS "Delete dead torrents after (days, 0 = never)" "${DEF:-60}"
+  PURGE_DAYS=$(trim "$PURGE_DAYS")
+  { [ "$PURGE_DAYS" = 0 ] || in_range "$PURGE_DAYS" 14 3650; } && break
+  [ $YES -eq 1 ] && die "invalid TS_PURGE_DEAD_DAYS: $PURGE_DAYS (0, or 14-3650)"
+  warn "0, or a number of days between 14 and 3650"
+done
 read -r SUG_PROBES SUG_SPEED SUG_CONNS <<< "$(suggest_sizing $CORES $MEM_BUDGET $W_EFF)"
 [ $MEM_MAX -gt $(( MEM_TOTAL * 85 / 100 )) ] && MEM_MAX=$(( MEM_TOTAL * 85 / 100 ))
 [ $MEM_HIGH -gt $(( MEM_MAX * 9 / 10 )) ] && MEM_HIGH=$(( MEM_MAX * 9 / 10 ))
@@ -453,11 +453,21 @@ if [ -d "$DATA" ] && [ -n "$(ls -A "$DATA" 2>/dev/null)" ]; then
   fi
 fi
 
+DO_COMPACT=n
+if [ -f "$DATA/state.bin" ] && command -v python3 >/dev/null; then
+  read -r DOCS LIVE <<< "$(python3 "$SRC/tools.py" info --data "$DATA" 2>/dev/null \
+    | sed -nE 's/^ *"(documents|live)": ([0-9]+).*/\2/p' | tr '\n' ' ')" || true
+  if [[ "${DOCS:-}" =~ ^[0-9]+$ ]] && [[ "${LIVE:-}" =~ ^[0-9]+$ ]] && [ "$DOCS" -gt 0 ] && [ $(( (DOCS - LIVE) * 10 )) -ge "$DOCS" ]; then
+    echo "  $(( DOCS - LIVE )) of $DOCS torrents in the data are deleted (dead ones, admin deletions) but still use disk."
+    ask_yn "Compact the data now (rewrites it without them; the search index is rebuilt after the start)" "${TS_COMPACT:-n}" && DO_COMPACT=y
+  fi
+fi
+
 echo
 say "Summary"
 echo "  version $VERSION -> $DIR  (data: $DATA, user: $SUSER)"
 echo "  web http://$HOST:$WEB_PORT   DHT UDP/TCP $DHT_RANGE   firewall: $([ $OPEN_FW = y ] && echo "open in $FW" || echo unchanged)"
-echo "  crawler engine: $ENGINE"
+echo "  dead torrents deleted after: $([ "$PURGE_DAYS" = 0 ] && echo never || echo "$PURGE_DAYS days")$([ $DO_COMPACT = y ] && echo "   (data compacted during the update)")"
 echo "  crawler processes: $W_EFF$([ "$WORKERS" -eq 0 ] && echo " (auto)" || true)$([ $W_EFF -gt 1 ] && echo " — forward UDP/TCP $DHT_RANGE on the router" || true)"
 echo "  crawler: $MAX_PROBES simultaneous probes, $CONN_SPEED connection attempts/s, $CONN_LIMIT connections at once"
 if [ "$MAX_PROBES" -lt "$SUG_PROBES" ] || [ "$CONN_SPEED" -lt "$SUG_SPEED" ]; then
@@ -471,23 +481,19 @@ if [ $INSTALL_AI = y ]; then echo "  AI moderation model: llama.cpp + Qwen3Guard
 
 # ------------------------------------------------------------------ system packages
 say "System packages"
-PY_PKGS=""
 if command -v apt-get >/dev/null; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
   apt-get install -y -qq python3 python3-venv python3-pip ca-certificates curl rsync >/dev/null
-  apt-get install -y -qq python3-libtorrent >/dev/null 2>&1 && PY_PKGS="python3-libtorrent" || warn "python3-libtorrent is not in the distribution: pip will be used"
 elif command -v dnf >/dev/null; then
   dnf install -y -q python3 python3-pip curl rsync >/dev/null
-  dnf install -y -q python3-libtorrent-rasterbar >/dev/null 2>&1 || dnf install -y -q rb_libtorrent-python3 >/dev/null 2>&1 \
-    && PY_PKGS="libtorrent (dnf)" || warn "libtorrent python bindings not packaged: pip will be used"
 else
-  die "unsupported package manager: install python3 (>= 3.9), python3-venv and libtorrent's Python bindings, then run this again."
+  die "unsupported package manager: install python3 (>= 3.9) and python3-venv, then run this again."
 fi
 python3 - <<'EOF' || die "Python 3.9 or newer is required"
 import sys; sys.exit(sys.version_info < (3, 9))
 EOF
-ok "python $(python3 -c 'import sys; print(".".join(map(str, sys.version_info[:3])))') ${PY_PKGS:+, $PY_PKGS}"
+ok "python $(python3 -c 'import sys; print(".".join(map(str, sys.version_info[:3])))')"
 
 # ------------------------------------------------------------------ user, directories, code
 say "User and files"
@@ -562,27 +568,14 @@ say "Python environment"
 VENV="$DIR/.venv"
 [ -x "$DIR/venv/bin/python" ] && [ ! -x "$VENV/bin/python" ] && VENV="$DIR/venv"    # keep an older layout working
 if [ ! -x "$VENV/bin/python" ]; then
-  python3 -m venv --system-site-packages "$VENV"      # system-site-packages: sees python3-libtorrent from apt
+  python3 -m venv "$VENV"
 fi
 "$VENV/bin/pip" install -q --upgrade pip >/dev/null
 # always (also when updating): new versions may need new or newer packages
-"$VENV/bin/pip" install -q --upgrade -r <(grep -viE '^\s*libtorrent' "$DIR/requirements.txt")
+"$VENV/bin/pip" install -q --upgrade -r "$DIR/requirements.txt"
 "$VENV/bin/python" -c 'import flask, numpy' 2>/dev/null || die "the Python dependencies did not install (flask/numpy cannot be imported from $VENV)"
-LT_OK=$("$VENV/bin/python" - <<'EOF' 2>/dev/null || echo none
-try:
-    import libtorrent as lt
-    v = tuple(int(x) for x in lt.__version__.split(".")[:3])
-    print("ok" if v >= (2, 0, 9) else "old " + lt.__version__)
-except Exception:
-    print("none")
-EOF
-)
-if [ "$LT_OK" != ok ]; then
-  echo "  libtorrent from the distribution: ${LT_OK#old }; installing a current one with pip…"
-  "$VENV/bin/pip" install -q "libtorrent>=2.0.9" || warn "pip could not install libtorrent (no wheel for this Python/CPU?)"
-fi
 "$VENV/bin/python" "$DIR/app.py" --selftest >/tmp/ts-selftest.log 2>&1 \
-  && ok "self-test passed: $(grep -oE 'libtorrent [0-9.]+' /tmp/ts-selftest.log | head -1) and the own engine" \
+  && ok "self-test passed (crawler engine on 127.0.0.1)" \
   || { cat /tmp/ts-selftest.log; die "self-test failed (see above). The web alone can be tried with: $VENV/bin/python $DIR/app.py --demo"; }
 ok "dependencies installed in $VENV"
 
@@ -607,10 +600,21 @@ else
   [ "${BK:-}" ] && warn "your data before this update is in $BK"
   die "the data conversion failed (log above, full log in /tmp/ts-upgrade.log). The service was left stopped."
 fi
+if [ $DO_COMPACT = y ]; then
+  STAGE=converting
+  if "${RUNAS[@]}" "$VENV/bin/python" "$DIR/tools.py" compact --data "$DATA" --force >/tmp/ts-compact.log 2>&1; then
+    FREED=$(sed -nE 's/^ *"freed_mb": ([0-9.]+).*/\1/p' /tmp/ts-compact.log | tail -1)
+    ok "data compacted: ${FREED:-0} MB freed (the search index is rebuilt in the background after the start)"
+  else
+    tail -n 20 /tmp/ts-compact.log
+    warn "the compaction failed and left the data as it was (full log in /tmp/ts-compact.log): continuing without it"
+  fi
+  STAGE=converted
+fi
 # Admin panel: the unit written below now carries the installer's settings, so their panel values are dropped (the
 # panel then shows these values as coming from the unit); the other panel settings stay. A password given now
 # replaces the one changed in the panel.
-PANEL_KEYS=(host web_port dht_port engine workers max_probes connection_speed connections_limit mem_budget)
+PANEL_KEYS=(host web_port dht_port workers max_probes connection_speed connections_limit mem_budget purge_dead_days)
 [ $INSTALL_AI = y ] && PANEL_KEYS+=(ai_port ai_threads)
 if "${RUNAS[@]}" "$VENV/bin/python" "$DIR/tools.py" settings reset "${PANEL_KEYS[@]}" --data "$DATA" >/tmp/ts-settings.log 2>&1; then
   [ -n "$P_LIST" ] && ok "admin panel settings applied to the service unit"
@@ -644,7 +648,7 @@ Type=simple
 User=$SUSER
 Group=$SUSER
 WorkingDirectory=$DIR
-ExecStart=$VENV/bin/python $DIR/app.py --host $HOST --port $WEB_PORT --dht-port $DHT_PORT --engine $ENGINE --workers $WORKERS --max-probes $MAX_PROBES --connection-speed $CONN_SPEED --connections-limit $CONN_LIMIT --mem-budget $MEM_BUDGET --data-dir $DATA
+ExecStart=$VENV/bin/python $DIR/app.py --host $HOST --port $WEB_PORT --dht-port $DHT_PORT --workers $WORKERS --max-probes $MAX_PROBES --connection-speed $CONN_SPEED --connections-limit $CONN_LIMIT --mem-budget $MEM_BUDGET --purge-dead-days $PURGE_DAYS --data-dir $DATA
 # Admin password (not visible in ps or in this file)
 EnvironmentFile=-$ENVFILE
 Environment=PYTHONUNBUFFERED=1

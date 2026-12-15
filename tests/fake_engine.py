@@ -40,7 +40,7 @@ class FakeEngine:
         self.live["memory_level"] = level
 
     def _start_job(self, ih, kind):
-        if ih.startswith("ee"):                 # cannot be started: reported like libtorrent's add_torrent failure
+        if ih.startswith("ee"):                 # cannot be started: reported like a failed start
             self.store.mark_failed(ih) if kind == "fetch" else self.store.defer_refresh(ih)
             return
         self.started.append((ih, kind))
@@ -79,5 +79,5 @@ class FakeEngine:
                     del self.jobs[ih]
             self._tick(now)
             time.sleep(0.02)
-        with open(self.cfg["state_file"], "w") as f:      # what libtorrent's _save_state does on stop
+        with open(self.cfg["state_file"], "w") as f:      # what an engine saves on stop (its DHT state)
             f.write(f"state of worker port {self.cfg['port']} pid {os.getpid()}")

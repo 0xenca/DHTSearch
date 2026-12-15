@@ -2,10 +2,11 @@
 Peers seen per torrent (for the admin panel).
 
 Where they come from (all while the crawler probes a torrent: when indexing it or refreshing its health):
-  c  connected: libtorrent connects to the swarm and get_peer_info() gives IP, port, client and whether it is a SEEDER
+  c  connected: the crawler connects to the swarm (TCP or uTP) and learns IP, port, client and whether it is a SEEDER
      (full bitfield / have_all). The only source that tells seeders from leechers.
   d  DHT get_peers replies to our own lookups (IP:port registered in the DHT; role unknown)
   a  announce_peer received from another node for an already indexed torrent (role unknown)
+  x  peer exchange (BEP 11): a connected peer told us about it (role unknown)
 
 Role: 1 = seeder (seen complete at least once), 0 = leecher (connected and incomplete), -1 = unknown.
 
@@ -32,10 +33,10 @@ from packing import _Table
 
 ROLE_UNKNOWN, ROLE_LEECH, ROLE_SEED = -1, 0, 1
 # Each entry is packed into 20 bytes (previously a list of 7 objects: ~250 B with its ints):
-#   port H · role b · first seen I · last seen I · last written I · client H (table) · sources B (bits c/d/a)
+#   port H · role b · first seen I · last seen I · last written I · client H (table) · sources B (bits c/d/a/x)
 _E = struct.Struct("<HbIIIHB")
 PORT, ROLE, FIRST, LAST, WLAST, CLIENT, SRC = range(7)
-_SRC_BITS = {"c": 1, "d": 2, "a": 4}
+_SRC_BITS = {"c": 1, "d": 2, "a": 4, "x": 8}       # new sources go at the end (stored bits)
 CLIENTS = _Table(20_000, "")
 
 
@@ -66,7 +67,8 @@ class PeerStore:
         self.enabled = enabled
         # peers known ONLY because the DHT returned their address (role unknown, never connected): most of the churn
         # (hundreds per second) and the weakest evidence. Not kept at all unless keep_dht (in memory) / persist_dht (also
-        # on disk); a peer that is also connected or announces keeps its "d" source bit as before.
+        # on disk); a peer that is also connected or announces keeps its "d" source bit as before. PEX peers ("x") are
+        # hearsay of the same kind and follow the same rule.
         self.persist_dht = persist_dht
         self.keep_dht = keep_dht or persist_dht
         self.ttl = ttl_days * 86400
@@ -136,7 +138,7 @@ class PeerStore:
             blob = self.by_ih.get(ih)
             off = _find(blob, ipb) if blob is not None else -1
             if off < 0:
-                if src == "d" and not self.keep_dht:
+                if src in ("d", "x") and not self.keep_dht:
                     return
                 if blob is not None and len(blob) >= self.per_torrent * REC:     # per-torrent cap: drop the oldest
                     oldest = min(range(0, len(blob), REC), key=lambda o: _E.unpack_from(blob, o + 16)[LAST])
@@ -255,7 +257,7 @@ class PeerStore:
             raise
 
     def _persisted(self, v):
-        return self.persist_dht or v[SRC] != _SRC_BITS["d"] or v[ROLE] != ROLE_UNKNOWN
+        return self.persist_dht or v[SRC] & (_SRC_BITS["c"] | _SRC_BITS["a"]) or v[ROLE] != ROLE_UNKNOWN
 
     def close(self):
         self.flush()

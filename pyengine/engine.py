@@ -1,17 +1,18 @@
-"""OwnEngine: the crawler engine without libtorrent (asyncio, one event loop per worker process).
+"""OwnEngine: the crawler engine (asyncio, one event loop per worker process).
 
-Same contract as crawler.Crawler inside a shards worker (see shards.py): Engine(store, cfg), run(), stop(),
-_start_job(ih, kind), jobs, live, tracker_stats, brake, apply_setting(), set_memory_pressure(), snapshot(), and
-self._tick(now) once per loop iteration. The store is the worker's RemoteStore.
+The worker contract (see shards.py): Engine(store, cfg), run(), stop(), _start_job(ih, kind), jobs, live, tracker_stats,
+brake, apply_setting(), set_memory_pressure(), snapshot(), and self._tick(now) once per loop iteration. The store is the
+worker's RemoteStore.
 
-A probe ("fetch": get the metadata; "refresh": re-measure the swarm) does what the libtorrent one does, with the same
-timeouts, the same per-source breakdown (trackers' scrapes, DHT addresses, peers reached by connecting: cs / cp / ci)
-and the same failure reasons, so the two engines can be compared:
-  1. scrape every tracker (batched per tick) and announce to the UDP ones (peers to connect to; "stopped" at the end);
+A probe ("fetch": get the metadata; "refresh": re-measure the swarm) records the per-source breakdown (trackers'
+scrapes, DHT addresses, peers reached by connecting: cs / cp / ci) and why it failed:
+  1. scrape every tracker (batched per tick) and announce to the UDP ones with our port (peers to connect to, and
+     peers behind NAT learn our address; "stopped" at the end);
   2. iterative get_peers in our own DHT node (nothing announced);
-  3. connect (MSE first, plain if refused) to: who announced it to us, who the main process knows, DHT and tracker
-     peers; read have_all / bitfield (seeder or not) and fetch the info dictionary with ut_metadata (SHA-1 checked).
-Counted differently: cp / ci are distinct peers reached during the probe (libtorrent: most connected at once).
+  3. connect (uTP first, TCP when uTP gets no answer; MSE first, plain if refused) to: who announced it to us, who the
+     main process knows, DHT, tracker and PEX peers; read have_all / bitfield (seeder or not) and fetch the info
+     dictionary with ut_metadata (SHA-1 checked).
+cp / ci are distinct peers reached during the probe. Incoming TCP and uTP connections for a running probe count too.
 """
 import asyncio
 import heapq
@@ -27,17 +28,15 @@ from sysload import CpuMeter, LoopBrake
 from textutil import summarize_files
 from trackers import DEFAULT_TRACKERS
 
-from . import krpc, peerwire
+from . import krpc, peerwire, utp
 from . import trackers as trk
 from .bencode import decode, encode
 
 log = logging.getLogger("pyengine")
 
-ENGINE_NAME = "own"
 TICK = 0.05
 BOOTSTRAP = [("router.bittorrent.com", 6881), ("router.utorrent.com", 6881), ("dht.transmissionbt.com", 6881),
              ("dht.libtorrent.org", 25401)]
-# the same rules as crawler.py (kept in step by hand: importing crawler would load libtorrent into this process)
 NODES_MAX = 30_000
 NODE_MAX_FAILS = 3
 DHT_CONNECT_MAX = 60
@@ -52,6 +51,9 @@ CONNECT_TIMEOUT = 7.0
 SESSION_MAX = 40.0
 RELOOKUP_S = 30                  # a fetch probe without candidates looks the DHT up again after this
 STATUS_WAIT = 4.0                # s a connected peer is kept to learn whether it is a seeder
+SETTLE_MIN_S = 6.0               # connecting time a probe keeps after the trackers answered (uTP head start + TCP)
+PEX_WAIT = 3.0                   # s a peer that speaks ut_pex is kept (its first PEX message comes ~1 s after the handshake)
+PEX_MAX = 200                    # PEX peers queued per probe
 
 
 def _now():
@@ -69,6 +71,7 @@ class Job:
         self.started = _now()
         self.deadline = self.started + timeout
         self.finish_at = None
+        self.settle_at = 0.0            # tracker answers / metadata in: may end once connections settle (SETTLE_MIN_S)
         self.finished = False
         self.saved = self.md = False
         self.seeds = self.peers = 0
@@ -93,6 +96,8 @@ class Job:
         self.lookups = 0
         self.lookup_task = None
         self.t_conn = {}                # session -> when its handshake finished
+        self.no_utp = set()             # (ip, port) that ignored a uTP SYN: TCP directly
+        self.pex_n = 0                  # PEX peers queued
 
     # ------------------------------------------------------------- candidates
     def add_peers(self, peers, front=False, counter=None):
@@ -112,8 +117,26 @@ class Job:
         return n
 
     # ------------------------------------------------------------- peerwire callbacks
-    def on_tcp(self, s):
-        self.eng.live_c["tcp_ok"] += 1
+    def on_transport(self, s, kind, ok):
+        if ok:
+            self.eng.live_c[kind + "_ok"] += 1
+        if not s.incoming:
+            self.eng.store.counters[f"conn_{kind}_{'ok' if ok else 'fail'}"] += 1
+
+    def on_pex(self, s, peers):
+        c = self.eng.store.counters
+        c["pex_msgs"] += 1
+        fresh = [p for p in peers if self.eng._peer_ok(p[0])]
+        c["pex_peers"] += len(fresh)
+        if self.finished or not fresh:
+            return
+        ps = self.eng.store.peers
+        if getattr(ps, "enabled", False):
+            for ip, port in fresh:
+                ps.note(self.ih, ip, port, -1, "", "x")
+        room = PEX_MAX - self.pex_n
+        if room > 0:
+            self.pex_n += self.add_peers(fresh[:room], counter="pex_connects")
 
     def on_connected(self, s):
         self.peer_ips.add((s.ip, s.port))
@@ -123,8 +146,12 @@ class Job:
         if s.encrypted:
             self.eng.live_c["encrypted"] += 1
 
+    def meta_known(self):
+        """Metadata in hand, or a re-scan that already knows the number of pieces (seeders told by their bitfield)."""
+        return self.info_bytes is not None or (self.kind == "refresh" and self.num_pieces > 0)
+
     def want_metadata(self, s):
-        if self.info_bytes is not None or self.finished:
+        if self.meta_known() or self.finished:
             return False
         if len(self.fetchers) >= META_FETCHERS and s not in self.fetchers:
             return False
@@ -163,7 +190,9 @@ class Job:
             return False
         age = now - self.t_conn.get(s, now)
         told = s.have_all or s.have_none or s.bits is not None
-        if self.info_bytes is not None:
+        if s.pex and not s.pex_msgs and age < PEX_WAIT and self.pex_n < PEX_MAX:
+            return False                                   # its peer list is on the way
+        if self.meta_known():
             return told or age > STATUS_WAIT
         if s.meta_bad or (not s.ut_id and age > STATUS_WAIT):
             return told or age > STATUS_WAIT
@@ -174,8 +203,9 @@ class Job:
         eng = self.eng
         if not connected and s.error.startswith("connect: Timeout"):
             eng.live_c["connect_timeouts"] += 1
-        eng.traffic_rx += s.stream.rx if s.stream is not None else 0
-        eng.traffic_tx += s.stream.tx if s.stream is not None else 0
+        if s.stream is not None and s.transport != "utp":   # uTP datagrams are counted by the Mux
+            eng.traffic_rx += s.stream.rx
+            eng.traffic_tx += s.stream.tx
 
     # ------------------------------------------------------------- result
     def roles(self):
@@ -247,7 +277,7 @@ def _files(info):
 
 
 def extract(info):
-    """The torrent's searchable fields from its info dictionary (same shape as crawler.Crawler._extract)."""
+    """The torrent's searchable fields from its info dictionary (what Store.save_torrent takes)."""
     name = _s(info.get(b"name.utf-8") or info.get(b"name")) or "?"
     total = [0]
 
@@ -270,19 +300,20 @@ class OwnEngine(threading.Thread):
         c = {"port": 6881, "max_probes": 60, "probe_timeout": 90, "adaptive_timeout": True, "health_window": 18,
              "refresh_window": 20, "sample_qps": 10, "connection_speed": 30, "connections_limit": 3000,
              "nopeer_giveup": 30, "bep51_buffer": 2000, "use_trackers": True, "refresh": True, "encryption": "prefer",
+             "utp": True,
              "bootstrap": None, "allow_private": False, "state_file": os.path.join(store.dir, "dht_state.bin")}
         c.update(cfg or {})
         c["trackers"] = list(c.get("trackers") or DEFAULT_TRACKERS)
         self.cfg, self.store = c, store
         base, fname = os.path.split(c["state_file"])
-        self.state_file = os.path.join(base, fname.replace("dht_state", "dht_own", 1))   # not libtorrent's format
+        self.state_file = os.path.join(base, fname.replace("dht_state", "dht_own", 1))
         self.stop_evt = threading.Event()
         self.jobs = {}
         self.by_bytes = {}
         self.known_nodes = {}
         self.node_heap = []
-        self.live = {"engine": ENGINE_NAME}
-        self.live_c = Counter()           # running totals: tcp_ok, handshakes, encrypted, connect_timeouts, incoming_*
+        self.live = {}
+        self.live_c = Counter()           # running totals: tcp_ok, utp_ok, handshakes, encrypted, connect_timeouts, incoming_*
         self.tracker_stats = {}
         self.error = None
         self.ext_ips = set()
@@ -296,7 +327,7 @@ class OwnEngine(threading.Thread):
         self._ctokens = 0.0
         self._ctok_t = time.time()
         self.peer_id = peerwire.make_peer_id()
-        self.node = self.trk = None
+        self.node = self.trk = self.utp = None
         self.loop = None
         self.conns = 0                    # connections open or opening (all probes)
         self.traffic_rx = self.traffic_tx = 0
@@ -351,6 +382,8 @@ class OwnEngine(threading.Thread):
             self.error = f"DHT port {port}/udp: {e}"
             log.error(self.error)
             return
+        self.utp = self.node.utp = utp.Mux(self.node.send_raw, self._on_incoming_utp)   # uTP on the DHT socket
+        self.utp.start()
         self.trk = trk.Client(self.peer_id, port, self.cfg["allow_private"])
         await loop.create_datagram_endpoint(lambda: self.trk, local_addr=("0.0.0.0", 0))
         server = None
@@ -407,6 +440,7 @@ class OwnEngine(threading.Thread):
                 t.cancel()
             if server is not None:
                 server.close()
+            self.utp.close()
             self.trk.close()
             if self.node.transport is not None:
                 self.node.transport.close()
@@ -562,6 +596,8 @@ class OwnEngine(threading.Thread):
         self.by_bytes[job.ih_bytes] = job
         if kind == "refresh":
             job.finish_at = job.started + self.cfg["refresh_window"]
+            num_pieces = getattr(self.store, "num_pieces", None)
+            job.num_pieces = int(num_pieces(ih) or 0) if num_pieces else 0     # seeders by their bitfield, exactly
             job.add_peers([(r["ip"], r["port"]) for r in self.store.peers.peers_of(ih, 8)], front=True,
                           counter="known_connects")
         else:
@@ -645,7 +681,8 @@ class OwnEngine(threading.Thread):
             job.seeds, job.peers = max(job.seeds, s), max(job.peers, l)
             if job.finish_at:
                 allin = job.scrape_asked and job.scrape_n >= job.scrape_asked
-                job.finish_at = min(job.finish_at, now + (1 if allin else 4))
+                x = now + (1 if allin else 4)
+                job.settle_at = min(job.settle_at or x, x)
 
     def _tr_stat(self, url, key, err=""):
         s = self.tracker_stats.get(url)
@@ -684,7 +721,8 @@ class OwnEngine(threading.Thread):
                 self._ctokens -= 1
                 self.live_c["connection_attempts"] += 1
                 t = self.loop.create_task(peerwire.connect(job, a[0], a[1], self.peer_id, self.cfg["encryption"],
-                                                           CONNECT_TIMEOUT, SESSION_MAX))
+                                                           CONNECT_TIMEOUT, SESSION_MAX,
+                                                           self.utp if self.cfg.get("utp", True) else None))
                 job.tasks.add(t)
                 t.add_done_callback(lambda t, job=job: self._conn_done(job, t))
                 if job.queue and job.open < JOB_CONNS and job.attempts < JOB_ATTEMPTS:
@@ -709,6 +747,22 @@ class OwnEngine(threading.Thread):
         finally:
             self.conns -= 1
 
+    def _on_incoming_utp(self, conn):
+        """A uTP SYN (utp.Mux): taken while a probe runs and there is room; the handshake decides which probe."""
+        if self.conns >= self._conn_limit() or not self.jobs:
+            return False
+        self.live_c["incoming_utp"] += 1
+        self.store.counters["incoming_utp"] += 1
+        self.conns += 1
+        self._spawn(self._serve_utp(conn))
+        return True
+
+    async def _serve_utp(self, conn):
+        try:
+            await peerwire.accept(conn, conn, self.by_bytes.get, lambda: list(self.by_bytes), self.peer_id)
+        finally:
+            self.conns -= 1
+
     def _on_metadata(self, job, info):
         if job.saved:
             return
@@ -724,14 +778,18 @@ class OwnEngine(threading.Thread):
                 self.store.counters["metadata_ok"] += 1
             except Exception:
                 log.exception("could not read the metadata of %s", job.ih)
+        if job.kind != "fetch":
+            return
         allin = job.scrape_asked and job.scrape_n >= job.scrape_asked
         fin = now + (1 if allin else 4 if job.scrape_ok else self.cfg["health_window"])
-        job.finish_at = min(job.finish_at, fin) if job.finish_at else fin
+        job.settle_at = min(job.settle_at or fin, fin)
+        cap = now + self.cfg["health_window"]
+        job.finish_at = min(job.finish_at, cap) if job.finish_at else cap
 
     def _service_jobs(self, now):
         for ih, job in list(self.jobs.items()):
             done = False
-            if job.finish_at and now >= job.finish_at:
+            if job.finish_at and (now >= job.finish_at or self._settled(job, now)):
                 done = True
                 self._report(job, now)
             elif not job.saved and now >= job.deadline:
@@ -751,6 +809,16 @@ class OwnEngine(threading.Thread):
                 self._lookup(job)                        # nothing left to try: look the DHT up once more
             if done:
                 self._close_job(job)
+
+    @staticmethod
+    def _settled(job, now):
+        """Early end: the trackers answered (or the metadata came) and the connections had their chance: nothing queued
+        or open (PEX and role waits included) and no DHT lookup running, or SETTLE_MIN_S since the start."""
+        if not job.settle_at or now < job.settle_at:
+            return False
+        if now - job.started >= SETTLE_MIN_S:
+            return True
+        return not job.queue and not job.open and (job.lookup_task is None or job.lookup_task.done())
 
     def _report(self, job, now):
         roles = job.roles()
@@ -802,9 +870,9 @@ class OwnEngine(threading.Thread):
             self.live["cpu_brake"] = f
 
     def _stats(self, now):
-        node, tc = self.node, self.trk
-        rx = node.stats["bytes_in"] + tc.rx + self.traffic_rx
-        tx = node.stats["bytes_out"] + tc.tx + self.traffic_tx
+        node, tc, ux = self.node, self.trk, self.utp.stats
+        rx = node.stats["bytes_in"] + tc.rx + ux["bytes_in"] + self.traffic_rx
+        tx = node.stats["bytes_out"] + tc.tx + ux["bytes_out"] + self.traffic_tx
         rx_all, tx_all = rx, tx                          # peer traffic is counted when each connection closes
         rx_bps = tx_bps = 0.0
         if self._prev:
@@ -822,8 +890,10 @@ class OwnEngine(threading.Thread):
             "peers_connected": connected,
             "peers_half_open": max(self.conns - connected, 0),
             # the port is reachable if strangers reach it: TCP peers, or DHT queries from nodes we never wrote to
-            "incoming_connections": lc["incoming_tcp"] + lc["incoming_dht"],
-            "incoming_tcp": lc["incoming_tcp"], "incoming_dht": lc["incoming_dht"],
+            "incoming_connections": lc["incoming_tcp"] + lc["incoming_dht"] + lc["incoming_utp"],
+            "incoming_tcp": lc["incoming_tcp"], "incoming_dht": lc["incoming_dht"], "incoming_utp": lc["incoming_utp"],
+            "utp_conns": len(self.utp.conns), "utp_half_open": self.utp.half_open,
+            "utp_retransmits": ux["retransmits"], "utp_syn_rejected": ux["syn_rejected"],
             "connection_attempts": lc["connection_attempts"], "connect_timeouts": lc["connect_timeouts"],
             "handshakes": lc["handshakes"], "encrypted": lc["encrypted"],
             "dht_queries_in": sum(v for k, v in node.stats.items() if k.startswith("q_in_")),
@@ -854,7 +924,8 @@ class OwnEngine(threading.Thread):
                 "dht_store": len(nd.peers) if nd else 0, "dht_table": len(nd.table) if nd else 0,
                 "dht_pending": len(nd.pending) if nd else 0, "contacted": len(nd.contacted) if nd else 0,
                 "trk_pending": len(tk.pending) if tk else 0, "trk_urls": len(tk.t) if tk else 0,
-                "sessions": sum(len(j.sessions) for j in self.jobs.values())}
+                "sessions": sum(len(j.sessions) for j in self.jobs.values()),
+                "utp_conns": len(self.utp.conns) if self.utp else 0}
 
     def snapshot(self):
         lv = dict(self.live)
@@ -866,7 +937,6 @@ class OwnEngine(threading.Thread):
         lv["bep51_buffer"] = [len(q) if q is not None else 0, int(self.cfg.get("bep51_buffer") or 0)]
         lv["sampling"] = True
         lv["error"] = self.error
-        lv["engine"] = ENGINE_NAME
         return lv
 
     # ------------------------------------------------------------------ state

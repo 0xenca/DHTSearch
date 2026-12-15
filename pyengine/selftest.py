@@ -2,15 +2,15 @@
 reuses its pieces (FakeSeeder, SimpleJob, make_torrent).
 
 Checks: bencoding, an MSE handshake both ways, two DHT nodes answering each other (ping, find_node, get_peers + token,
-announce_peer, sample_infohashes), and metadata fetched from a local seeder in plain and encrypted connections, with
-its SHA-1 checked and the seeder recognised (have_all).
+announce_peer, sample_infohashes), metadata fetched from a local seeder in plain and encrypted connections, with
+its SHA-1 checked and the seeder recognised (have_all), and the same over uTP with the peers it sends by PEX.
 """
 import asyncio
 import hashlib
 import os
 import struct
 
-from . import krpc, mse, peerwire
+from . import krpc, mse, peerwire, utp
 from .bencode import decode, decode_prefix, encode
 
 
@@ -25,23 +25,39 @@ def make_torrent(n_files=3, piece_length=16384, size=40000, name="selftest"):
 
 
 class FakeSeeder:
-    """A minimal peer on 127.0.0.1 that has one torrent: plain or MSE, have_all or a bitfield, ut_metadata."""
+    """A minimal peer on 127.0.0.1 that has one torrent: plain or MSE, have_all or a bitfield, ut_metadata, over TCP and/or
+    uTP (`transports`), optionally telling the peers in `pex` through ut_pex."""
 
-    def __init__(self, info, ih, num_pieces, mode="any", seed=True, corrupt=False, partial=False):
+    def __init__(self, info, ih, num_pieces, mode="any", seed=True, corrupt=False, partial=False, transports=("tcp",),
+                 pex=()):
         self.info, self.ih, self.n = info, ih, num_pieces
         self.mode, self.seed, self.corrupt, self.partial = mode, seed, corrupt, partial
-        self.server = None
+        self.transports, self.pex = tuple(transports), list(pex)
+        self.server = self.mux = self.udp = None
         self.port = 0
-        self.connections = self.encrypted = self.plain = self.requests = 0
+        self.connections = self.encrypted = self.plain = self.requests = self.utp_connections = self.pex_sent = 0
 
     async def start(self):
         self.server = await asyncio.start_server(self._serve, "127.0.0.1", 0)
         self.port = self.server.sockets[0].getsockname()[1]
+        if "utp" in self.transports:
+            self.mux, self.udp = await utp.listen("127.0.0.1", self.port, self._accept_utp)
+        if "tcp" not in self.transports:
+            self.server.close()                               # the port number is kept for uTP only
+            self.server = None
         return self
+
+    def _accept_utp(self, conn):
+        self.utp_connections += 1
+        asyncio.get_running_loop().create_task(self._serve(conn, conn))
+        return True
 
     def close(self):
         if self.server is not None:
             self.server.close()
+        if self.mux is not None:
+            self.mux.close()
+            self.udp.close()
 
     async def _serve(self, reader, writer):
         self.connections += 1
@@ -63,7 +79,8 @@ class FakeSeeder:
             if hs[28:48] != self.ih:
                 return
             stream.write(peerwire.PROTOCOL + peerwire.RESERVED + self.ih + b"-FS0001-" + os.urandom(6).hex().encode())
-            ext = encode({"m": {"ut_metadata": 2}, "metadata_size": len(self.info), "v": "FakeSeeder 1.0"})
+            m = {"ut_metadata": 2, "ut_pex": 1} if self.pex else {"ut_metadata": 2}
+            ext = encode({"m": m, "metadata_size": len(self.info), "v": "FakeSeeder 1.0"})
             stream.write(struct.pack(">IB", 2 + len(ext), 20) + b"\x00" + ext)
             if self.seed and not self.partial:
                 stream.write(struct.pack(">IB", 1, 0x0E))    # have_all
@@ -89,6 +106,13 @@ class FakeSeeder:
                 d, _ = decode_prefix(body[2:])
                 if body[1] == 0:                             # their extension handshake: the id they want for ut_metadata
                     their = d.get(b"m", {}).get(b"ut_metadata", 0)
+                    pex_id = d.get(b"m", {}).get(b"ut_pex", 0)
+                    if self.pex and pex_id:
+                        added = b"".join(bytes(int(x) for x in ip.split(".")) + struct.pack(">H", port) for ip, port in self.pex)
+                        msg = encode({"added": added, "added.f": bytes(len(self.pex)), "dropped": b""})
+                        stream.write(struct.pack(">IB", 2 + len(msg), 20) + bytes([pex_id]) + msg)
+                        await stream.drain()
+                        self.pex_sent += 1
                     continue
                 if body[1] != 2:
                     continue
@@ -118,9 +142,15 @@ class SimpleJob:
         self.num_pieces = 0
         self.sessions, self.fetchers = [], set()
         self.bad = 0
+        self.no_utp = set()
+        self.transports = []
+        self.pex_peers = []
 
-    def on_tcp(self, s):
-        pass
+    def on_transport(self, s, kind, ok):
+        self.transports.append((kind, ok))
+
+    def on_pex(self, s, peers):
+        self.pex_peers += peers
 
     def on_connected(self, s):
         self.sessions.append(s)
@@ -227,6 +257,20 @@ async def _checks():
     await peerwire.connect(job, "127.0.0.1", seeder.port, peerwire.make_peer_id(), "plain", 5, 6)
     seeder.close()
     out.append(("corrupt metadata rejected", job.info_bytes is None and job.bad == 1))
+
+    # uTP (BEP 29) to a seeder that only listens on uTP, encrypted, and the peers it tells us through PEX (BEP 11)
+    seeder = await FakeSeeder(info, mih, n, transports=("utp",), pex=[("10.1.2.3", 6881)]).start()
+    mux, udp = await utp.listen("127.0.0.1", 0)
+    job = SimpleJob(mih)
+    try:
+        s = await peerwire.connect(job, "127.0.0.1", seeder.port, peerwire.make_peer_id(), "prefer", 5, 15, mux=mux)
+    finally:
+        seeder.close()
+        mux.close()
+        udp.close()
+    out.append(("ut_metadata over uTP (MSE), seeder seen, PEX peers received",
+                job.info_bytes == info and s.transport == "utp" and s.encrypted and s.seeder(job.num_pieces) is True
+                and job.pex_peers == [("10.1.2.3", 6881)] and ("utp", True) in job.transports))
     return out
 
 

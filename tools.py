@@ -7,6 +7,10 @@ Maintenance tools for the data directory (stop the service first for anything th
   python tools.py export-v3  [--data DIR] [--apply]       ROLL BACK to 3.x: writes torrents.jsonl (3.x format) and moves the
                                                           4.x files to DIR/v4-moved-<date>/ (nothing is deleted)
   python tools.py export-v3 --legacy-categories --apply   the same for 2.x (Spanish category names)
+  python tools.py compact    [--data DIR] [--keep]         rewrites the data without the deleted torrents (dead ones purged
+                                                          after purge_dead_days, admin deletions…): their disk comes back;
+                                                          the search index is rebuilt at the next start. --keep: the old
+                                                          files stay in DIR/.precompact/
   python tools.py settings show [--shell] [--data DIR]    settings saved in the admin panel (data/settings.json);
                                                           --shell: TS_*=value lines for install.sh (validated)
   python tools.py settings set KEY=VALUE… [--data DIR]    writes settings (install.sh, with the final answers)
@@ -93,7 +97,7 @@ def info(dst):
             f.read(10)
             hl = int.from_bytes(f.read(8), "little")
             hdr = json.loads(f.read(hl))
-        out["checkpoint"] = {"documents": hdr["n"], "saved_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(hdr.get("saved_at", 0)))}
+        out["checkpoint"] = {"documents": hdr["n"], "live": int((hdr.get("index") or [0, 0, hdr["n"]])[2]), "saved_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(hdr.get("saved_at", 0)))}
     return out
 
 
@@ -138,6 +142,8 @@ def export_v3(dst, apply, legacy_categories=False):
 def upgrade(dst, quiet=False):
     """Brings a data directory up to this version, offline (service stopped). Everything is idempotent:
       · <= 3.x journal -> 4.x files (as on the first start)
+      · 5.0: libtorrent's DHT state files (dht_state.bin, dht_state-<i>.bin) removed: the engine keeps dht_own[-<i>].bin
+      · 4.12: last sign of life of every torrent (alive_at, for the dead-torrent purge; header alive_backfill = 1)
       · 4.5: confirmed seeders/peers of every torrent from its latest breakdown in health.bin (state.bin header gets
         conf_backfill = 1); uptime runs of the last 30 days rebuilt from the 5-min history; history_h1.jsonl removed."""
     rep = {"dir": dst, "format_before": info(dst)["format"] if os.path.isdir(dst) else "empty"}
@@ -145,6 +151,10 @@ def upgrade(dst, quiet=False):
         rep["result"] = "nothing to convert (no data yet)"
         return rep
     rep["h1_history_removed"] = os.path.exists(os.path.join(dst, "history_h1.jsonl"))
+    old_lt = [n for n in os.listdir(dst) if n == "dht_state.bin" or (n.startswith("dht_state-") and n.endswith(".bin"))]
+    for n in old_lt:
+        os.remove(os.path.join(dst, n))
+    rep["libtorrent_state_removed"] = len(old_lt)
     from store import Store
     t0 = time.time()
     st = Store(dst, index_background=False, indexing=False, session=False)
@@ -159,6 +169,12 @@ def upgrade(dst, quiet=False):
                 last[0] = time.time()
                 print(f"  confirmed figures: {done:,}/{total:,} torrents read, {filled:,} filled", file=sys.stderr, flush=True)
         rep["confirmed_filled"] = st.backfill_confirmed(progress=progress)
+
+        def progress2(done, total, filled):
+            if not quiet and (time.time() - last[0] >= 2 or done >= total):
+                last[0] = time.time()
+                print(f"  last sign of life: {done:,}/{total:,} torrents read, {filled:,} updated", file=sys.stderr, flush=True)
+        rep["alive_filled"] = st.backfill_alive(progress=progress2)
         up = st.stats.uptime_30d()
         rep["uptime_runs"] = len(st.stats.life["runs"])
         rep["availability_30d"] = up["availability_30d"]
@@ -238,13 +254,14 @@ def settings_cmd(dst, args, shell=False):
 def main(argv=None):
     ap = argparse.ArgumentParser(description="DHT Search data tools", formatter_class=argparse.RawDescriptionHelpFormatter,
                                  epilog=__doc__)
-    ap.add_argument("command", choices=["info", "export-v3", "upgrade", "settings"])
+    ap.add_argument("command", choices=["info", "export-v3", "upgrade", "settings", "compact"])
     ap.add_argument("args", nargs="*", help="settings: show | set KEY=VALUE… | reset KEY… | clear-password")
     ap.add_argument("--shell", action="store_true", help="settings show: TS_*=value lines")
     ap.add_argument("--data", default=os.path.join(ROOT, "data"))
     ap.add_argument("--apply", action="store_true", help="write (without it: dry run)")
     ap.add_argument("--legacy-categories", action="store_true", help="Spanish category names (for 2.x)")
     ap.add_argument("--force", action="store_true", help="skip the 'service is running' check")
+    ap.add_argument("--keep", action="store_true", help="compact: keep the previous files in DIR/.precompact/")
     a = ap.parse_args(argv)
     dst = os.path.abspath(a.data)
     if a.command == "settings":
@@ -255,6 +272,12 @@ def main(argv=None):
         if not a.force:
             refuse_if_running(dst)
         rep = upgrade(dst)
+    elif a.command == "compact":
+        if not a.force:
+            refuse_if_running(dst)
+        import compact
+        rep = compact.compact(dst, keep=a.keep, progress=lambda m: print("  " + m, file=sys.stderr, flush=True))
+        match_owner([os.path.join(dst, n) for n in os.listdir(dst)], dst)
     else:
         if a.apply and not a.force:
             refuse_if_running(dst)

@@ -38,11 +38,8 @@ _S = [
     ("connections_limit", int, 100, 100000, "Crawler", "live", "TS_CONNECTIONS_LIMIT", "connections_limit", "Connections at once",
      "Peer connections open at once (each costs some memory; the memory guard lowers it under pressure)."),
     ("workers", int, 0, 16, "Crawler", "restart", "TS_WORKERS", "workers", "Worker processes",
-     "Crawler processes, one libtorrent session (one core) and one DHT port each (DHT port + i: forward the whole range). "
-     "0 = auto (cores - 1, up to 8, ~150 MB each); 1 = one process."),
-    ("engine", str, None, None, "Crawler", "restart", "TS_ENGINE", "engine", "Crawler engine",
-     "libtorrent; own = the pure-Python engine (pyengine: DHT, ut_metadata, MSE; no uTP); mixed = both, alternating "
-     "worker by worker (at least 2 workers) to compare them in Analytics → Engines."),
+     "Crawler processes, one engine (one core) and one DHT port each (DHT port + i: forward the whole range, UDP and TCP). "
+     "0 = auto (cores - 1, up to 8, ~150 MB each)."),
     ("probe_timeout", int, 20, 600, "Crawler", "live", None, "probe_timeout", "Max metadata wait (s)",
      "Longest wait for metadata; the effective timeout adapts to recent successes (≥ 30 s)."),
     ("nopeer_giveup", int, 0, 600, "Crawler", "live", None, "nopeer_giveup", "Give up without peers (s)",
@@ -61,6 +58,9 @@ _S = [
      "Pending infohashes kept per queue (4 queues); the oldest are dropped when full."),
     ("mem_budget", int, 0, 65536, "Memory", "live", "TS_MEM_BUDGET", "mem_budget", "Memory budget (MB)",
      "Program memory the service may use; the memory guard slows the crawler above 75 %. 0 = automatic."),
+    ("purge_dead_days", int, 0, 3650, "Maintenance", "live", "TS_PURGE_DEAD_DAYS", "purge_dead_days", "Delete dead torrents after (days)",
+     "Torrents with no sign of life for this many days (nobody reached, no DHT address or sighting, no tracker claiming a "
+     "swarm, the last 3 scans reached nobody) are deleted once a day. 0 = never. Compact (Admin → Overview) to free the disk."),
     ("autotune", bool, None, None, "Automation", "live", None, None, "Auto-tune",
      "Apply the safe suggestions by itself (one step at most every 30 min, undone if CPU or memory suffer)."),
     ("host", str, None, None, "Network", "restart", "TS_HOST", "host", "Listen on",
@@ -76,7 +76,8 @@ _S = [
 ]
 SPEC = {k: {"key": k, "type": t, "min": lo, "max": hi, "group": g, "apply": ap, "env": env, "dest": dest,
             "label": lab, "help": hlp} for k, t, lo, hi, g, ap, env, dest, lab, hlp in _S}
-CHOICES = {"engine": ("libtorrent", "own", "mixed")}
+CHOICES = {}                   # str settings with a fixed list of values ({key: (values…)}: a <select> in the panel)
+OBSOLETE = ("engine",)          # settings of older versions, ignored without a warning (5.0: one engine)
 
 
 def max_budget(container_mb, ai=False):
@@ -134,6 +135,8 @@ def check(key, value, limits=None):
         return None, f"{key}: between {s['min']} and {hi}"
     if key == "mem_budget" and 0 < v < 128:
         return None, "mem_budget: 0 (automatic) or at least 128 MB"
+    if key == "purge_dead_days" and 0 < v < 14:
+        return None, "purge_dead_days: 0 (never) or at least 14 days"
     return (round(v, 3) if t is float else v), None
 
 
@@ -170,6 +173,8 @@ def load(data_dir):
     raw = load_json(os.path.join(data_dir, FILE), {})
     out = {}
     for k, v in (raw.get("values", {}) if isinstance(raw, dict) else {}).items():
+        if k in OBSOLETE:
+            continue
         try:
             out[k] = validate(k, v)
         except SettingError as e:
@@ -367,6 +372,10 @@ class Manager:
                 from memguard import auto_budget_mb
                 g.auto = not value
                 g.budget = int(value) if value else auto_budget_mb()
+        elif key == "purge_dead_days":
+            st = self._hook("store")
+            if st is not None:
+                st.purge_dead_days = int(value)
         elif key == "batch_scrape_pps":
             fn = self.hooks.get("scraper_pps")
             if fn:

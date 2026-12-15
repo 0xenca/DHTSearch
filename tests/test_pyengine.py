@@ -9,7 +9,6 @@
 - ShardedCrawler with engine "own" and a real Store: the seeder found through the DHT, the torrent indexed.
 """
 import asyncio
-import hashlib
 import os
 import queue
 import shutil
@@ -22,7 +21,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from pyengine import krpc, mse, peerwire  # noqa: E402
+from pyengine import krpc, mse, peerwire, utp  # noqa: E402
 from pyengine.bencode import BencodeError, decode, decode_prefix, encode  # noqa: E402
 from pyengine.engine import OwnEngine, extract  # noqa: E402
 from pyengine.selftest import FakeSeeder, SimpleJob, make_torrent, run as selftest  # noqa: E402
@@ -116,14 +115,17 @@ def main():
     print("bencoding (strict, bounded): OK")
 
     import settings as SET
-    assert SET.validate("engine", " own ") == "own"
-    try:
-        SET.validate("engine", "lt")
-        raise AssertionError("engine accepts anything")
-    except SET.SettingError:
-        pass
-    assert SET.CHOICES["engine"] == ("libtorrent", "own", "mixed") and SET.SPEC["engine"]["env"] == "TS_ENGINE"
-    print("engine setting (choices, TS_ENGINE): OK")
+    assert "engine" not in SET.SPEC and "engine" in SET.OBSOLETE, "5.0: one engine"
+    d0 = tempfile.mkdtemp()
+    SET.save(d0, {"max_probes": 50})
+    import json as _json
+    with open(os.path.join(d0, SET.FILE)) as f:
+        raw = _json.load(f)
+    raw["values"]["engine"] = "mixed"                   # written by ≤ 4.12
+    with open(os.path.join(d0, SET.FILE), "w") as f:
+        _json.dump(raw, f)
+    assert SET.load(d0) == {"max_probes": 50}
+    print("old engine setting ignored: OK")
 
     # ------------------------------------------------------------------ BEP 42 (vectors from the specification)
     for ip, r, prefix in (("124.31.75.21", 1, "5fbfbf"), ("21.75.31.124", 86, "5a3ce9"), ("65.23.51.170", 22, "a5d432"),
@@ -368,8 +370,60 @@ def _engine(aux):
         assert eng.snapshot()["incoming_tcp"] >= 1 or eng.live_c["incoming_tcp"] >= 1
         print("engine: incoming peer connection for a running probe: OK")
 
+        # re-scan with PEX: the known leecher tells us (ut_pex) about a seeder that only speaks uTP; num_pieces from the store
+        ih5_info, ih5_b, n5 = make_torrent(name="pex")
+        ih5 = ih5_b.hex()
+        utp_seed = aux.call(FakeSeeder(ih5_info, ih5_b, n5, transports=("utp",)).start())
+        lee5 = aux.call(FakeSeeder(ih5_info, ih5_b, n5, seed=False, pex=[("127.0.0.1", utp_seed.port)]).start())
+        st.peers.known[ih5] = [("127.0.0.1", lee5.port)]
+        st.np[ih5] = n5
+        jobs.put((ih5, "refresh"))
+        wait_for(lambda: ih5 in eng.jobs, 5, what="PEX probe running")
+        assert eng.jobs[ih5].num_pieces == n5 and ih5 not in st.np
+        wait_for(lambda: any(e[1] == ih5 for e in evs("u")), 15, what="re-scan through PEX")
+        d5 = [e for e in evs("u") if e[1] == ih5][0][6]
+        assert d5["cs"] == 1 and d5["cp"] == 1 and d5["ci"] == 2, (d5, dict(st.counters))
+        assert lee5.pex_sent >= 1 and utp_seed.utp_connections >= 1
+        c = st.counters
+        assert c["pex_msgs"] >= 1 and c["pex_peers"] >= 1 and c["pex_connects"] >= 1 and c["conn_utp_ok"] >= 1, dict(c)
+        assert not any(e[0] == "P" and e[6] == "x" for e in st.ev), "PEX peers are not kept without keep_dht"
+        for x in (utp_seed, lee5):
+            x.close()
+        print("engine re-scan: PEX peer reached over uTP, seeder told by num_pieces: OK")
+
+        # incoming uTP (on the DHT port) for a running probe
+        ih6_info, ih6_b, n6 = make_torrent(name="incoming utp")
+        ih6 = ih6_b.hex()
+        jobs.put((ih6, "refresh"))
+        wait_for(lambda: ih6 in eng.jobs, 5, what="incoming uTP probe running")
+
+        async def dial_utp():
+            mux, t = await utp.listen("127.0.0.1", 0)
+            try:
+                c = mux.connect(("127.0.0.1", port))
+                await asyncio.wait_for(c.wait_connected(), 5)
+                c.write(peerwire.PROTOCOL + peerwire.RESERVED + ih6_b + b"-XX0001-" + b"1" * 12)
+                c.write(struct.pack(">IB", 1, 0x0E))       # have_all
+                hs = await asyncio.wait_for(c.read(68), 5)
+                while len(hs) < 68:
+                    hs += await asyncio.wait_for(c.read(68 - len(hs)), 5)
+                await asyncio.sleep(0.5)
+                c.close()
+                await asyncio.sleep(0.3)
+                return hs
+            finally:
+                mux.close()
+                t.close()
+        hs = aux.call(dial_utp())
+        assert hs[28:48] == ih6_b
+        wait_for(lambda: any(e[1] == ih6 for e in evs("u")), 10, what="re-scan with an incoming uTP seeder")
+        d6 = [e for e in evs("u") if e[1] == ih6][0][6]
+        assert d6["ci"] == 1 and st.counters["incoming_utp"] == 1, (d6, st.counters["incoming_utp"])
+        assert eng.snapshot()["incoming_utp"] >= 1
+        print("engine: incoming uTP connection for a running probe: OK")
+
         snap = eng.snapshot()
-        assert snap["engine"] == "own" and snap["active_probes"] == 0 and snap["nodes_known_to_crawl"] >= 1
+        assert snap["active_probes"] == 0 and snap["nodes_known_to_crawl"] >= 1
     finally:
         eng.stop()
         eng.join(10)
@@ -400,22 +454,24 @@ def _sharded():
         _nd, naddr = aux.call(mk_node())
         st = Store(tmp)
         port = free_port()
-        cr = ShardedCrawler(st, {"engine": "own", "port": port, "bootstrap": [list(naddr)], "allow_private": True,
-                                 "use_trackers": False, "max_probes": 4, "refresh": False}, 1)
+        cr = ShardedCrawler(st, {"port": port, "bootstrap": [list(naddr)], "allow_private": True,
+                                 "use_trackers": False, "max_probes": 4, "refresh": False, "health_window": 3}, 1)
         st.add_hash(ih_b.hex(), "get_peers", prio=True)
         cr.start()
         try:
             wait_for(lambda: ih_b.hex() in st.torrents, 60, what="torrent indexed through the own engine worker")
-            wait_for(lambda: st.counters.get("eng_own_metadata_ok", 0) == 1, 10, what="per-engine counter")
-            assert st.counters.get("eng_own_probes_fetch", 0) >= 1
-            wait_for(lambda: (cr.live.get("engines") or {}).get("own", {}).get("workers") == 1, 10, what="live per engine")
+            wait_for(lambda: st.counters.get("metadata_ok", 0) == 1, 10, what="metadata counter")
+            wait_for(lambda: cr.live.get("workers_alive") == 1, 10, what="live figures")
+            wait_for(lambda: st.counters.get("scans", 0) >= 1, 15, what="health measurement counted by the coordinator")
+            assert st.counters["scans_reached"] >= 1 and st.counters["scans_seeded"] >= 1 and st.counters["seeds_reached"] >= 1, \
+                {k: st.counters[k] for k in ("scans", "scans_reached", "scans_seeded", "seeds_reached")}
             ws = cr.workers_report()
-            assert ws[0]["engine"] == "own", ws
+            assert ws[0]["alive"] and ws[0]["port"] == port, ws
         finally:
             cr.stop()
             cr.join(10)
             st.close() if hasattr(st, "close") else None
-        print("ShardedCrawler engine=own: DHT lookup -> seeder -> indexed, per-engine counters and live: OK")
+        print("ShardedCrawler: DHT lookup -> seeder -> indexed, counters and live: OK")
     finally:
         aux.close()
         shutil.rmtree(tmp, ignore_errors=True)

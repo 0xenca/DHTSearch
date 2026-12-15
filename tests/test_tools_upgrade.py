@@ -2,7 +2,6 @@
 Also the background backfill the service does by itself when it starts on 4.4 data without the tool."""
 import hashlib, json, os, sys, tempfile, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-import numpy as np
 import tools
 from store import Store
 

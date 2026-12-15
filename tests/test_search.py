@@ -1,5 +1,5 @@
 """Search engine and store tests (indexes, journal, migration, retries)."""
-import json, os, random, sys, tempfile, time
+import json, os, sys, tempfile, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from store import Store
 

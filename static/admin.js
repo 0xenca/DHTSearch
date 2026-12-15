@@ -1,6 +1,6 @@
 "use strict";
 /* admin.js — admin panel.
-   Shortcut: Ctrl+Alt+A (on Mac ⌃⌥A). Opens the password dialog; the password is checked ON THE SERVER,
+   Shortcut: Ctrl+Alt+A (on Mac ⌃⌥A), or the URL /#admin (phones). Opens the password dialog; the password is checked ON THE SERVER,
    which returns a session cookie. This file only renders: without a session, the /api/admin/* API answers 401. */
 (function () {
   const HAS_PANEL = !!document.getElementById("view-admin");
@@ -68,10 +68,15 @@
     if (e.ctrlKey && e.altKey && !e.shiftKey && !e.metaKey && e.code === "KeyA") { e.preventDefault(); openLogin(); }
   });
 
+  // The URL /#admin is the way in on a phone (no keyboard shortcut there): it opens the panel with a session, else the
+  // password dialog. Nothing visible advertises the panel. The torrent page sends /torrent/…#admin to /#admin.
+  window.askAdmin = openLogin;
+  if (!HAS_PANEL && location.hash === "#admin") { location.replace("/#admin"); return; }
+  const wantsAdmin = () => window.INITIAL_HASH === "#admin" || location.hash === "#admin";
   req("GET", "/api/admin/me").then(r => {
-    if (!r.admin) return;
+    if (!r.admin) { if (HAS_PANEL && wantsAdmin()) openLogin(); return; }
     unlock();
-    if (HAS_PANEL && (window.INITIAL_HASH === "#admin" || location.hash === "#admin")) setTab("admin");
+    if (HAS_PANEL && wantsAdmin()) setTab("admin");
   }).catch(() => {});
 
   if (!HAS_PANEL) return;
@@ -248,6 +253,7 @@
     E.ovSugg = h("div", { class: "adm-sugg" }, "Loading…");
     E.ovFc = h("div", { class: "adm-fc" });
     E.ovScale = h("div");
+    E.ovDisk = h("div", null, "Loading…");
     return [
       h("section", { class: "tcard wide" },
         h("div", { class: "adm-row tight" }, h("h2", null, "Suggestions"), h("span", { class: "grow" }), E.ovAuto, E.ovApplyAll),
@@ -258,7 +264,44 @@
         help("Suggested sizing for each number of cores (same formulas as install.sh: probes 125 × cores, attempts 40 × cores, ",
           "connections 3 × memory budget) and the re-scan capacity it would give, from the scans per re-scan slot and hour measured on this machine. ",
           "The crawler is limited by the network, not the CPU: more cores mostly allow more probes and connection attempts without the CPU brake."),
-        E.ovScale)];
+        E.ovScale),
+      h("section", { class: "tcard wide", id: "adm-disk" },
+        h("h2", null, "Dead torrents and disk"),
+        help("Torrents with no sign of life for the days set in Settings → Maintenance (nobody reached, no DHT address or sighting, ",
+          "no tracker claiming a swarm, and the last 3 scans reached nobody) are deleted once a day. Deleted torrents keep their disk ",
+          "until a compaction rewrites the data without them: the service restarts, compacts (minutes with millions of torrents: the web ",
+          "is unavailable meanwhile) and rebuilds the search index in the background. Also: tools.py compact with the service stopped."),
+        E.ovDisk)];
+  }
+
+  async function loadDisk() {
+    let d;
+    try { d = await req("GET", "/api/admin/compact"); }
+    catch (e) { if (e.status !== 401) E.ovDisk.replaceChildren(h("div", { class: "bad small" }, e.message)); return; }
+    const mb = x => fmtBytes(x || 0);
+    const last = d.last;
+    const btn = h("button", { type: "button", class: "btn-s primary", disabled: !d.systemd || !d.deleted || d.requested,
+      title: !d.systemd ? "Not running under systemd: stop the service and run tools.py compact" : !d.deleted ? "Nothing deleted to remove" : "Restarts and compacts" },
+      d.requested ? "Compaction pending" : "Compact now");
+    btn.onclick = async () => {
+      if (!confirm(`Compact now? The service restarts and rewrites its data without ${fmtNum(d.deleted)} deleted torrents ` +
+                   `(≈ ${mb(d.reclaim_bytes)} back). The web is unavailable while it runs; the search index is rebuilt afterwards.`)) return;
+      busy(btn, true, "Restarting…");
+      try { await req("POST", "/api/admin/compact"); toast("Compacting… the page reloads in 60 s."); setTimeout(() => location.reload(), 60000); }
+      catch (e) { toast(e.message, true); busy(btn, false); }
+    };
+    E.ovDisk.replaceChildren(
+      h("div", { class: "adm-fc" },
+        h("div", { class: "kpi" }, h("div", { class: "l" }, "Deleted, still on disk"), h("div", { class: "v" + (d.deleted ? " warnv" : "") }, fmtNum(d.deleted)),
+          h("div", { class: "s" }, `of ${fmtNum(d.documents)} documents`)),
+        h("div", { class: "kpi" }, h("div", { class: "l" }, "A compaction frees ≈"), h("div", { class: "v" }, mb(d.reclaim_bytes)),
+          h("div", { class: "s" }, "metadata, names, health slots, index")),
+        h("div", { class: "kpi" }, h("div", { class: "l" }, "Dead torrents deleted"), h("div", { class: "v" }, fmtNum(d.dead_purged)),
+          h("div", { class: "s" }, d.purge_dead_days ? `after ${fmtNum(d.purge_dead_days)} days without a sign of life` : "purge off (0 days)")),
+        h("div", { class: "kpi" }, h("div", { class: "l" }, "Last compaction"), h("div", { class: "v" }, last && last.at ? fmtRel(last.at) : "never"),
+          h("div", { class: "s" }, !last ? "" : last.result === "ok" ? `${fmtNum(last.deleted)} removed · ${fmtDec(last.freed_mb)} MB freed · ${fmtDec(last.seconds)} s`
+            : last.result === "failed" ? "failed: the data was left as it was (see the log)" : last.result))),
+      h("div", { class: "adm-row" }, h("span", { class: "grow" }), btn));
   }
 
   function renderOverview(d) {
@@ -413,8 +456,10 @@
     const infoBody = h("tbody", null, h("tr", { class: "grp" }, h("th", { colspan: "5" }, "Installer only (run install.sh to change)")),
       [["Install directory", info.install_dir], ["Data directory", info.data_dir], ["Service user", info.service_user], ["Version", info.version],
        ["Firewall · backup", "asked by install.sh"]].map(([l, v]) => h("tr", null, h("td", null, l), h("td", { class: "mono small", colspan: "4" }, v || "—"))));
-    E.setBox.replaceChildren(h("div", { class: "tscroll" }, h("table", { class: "data adm-set" },
-      h("thead", null, h("tr", null, ["Setting", "Value", "Applies", "Source", "Suggestion"].map(x => h("th", null, x)))), ...groups, infoBody)));
+    // one table per group, laid out side by side on wide screens (4.11)
+    const head = () => h("thead", null, h("tr", null, ["Setting", "Value", "Applies", "Source", "Suggestion"].map(x => h("th", null, x))));
+    E.setBox.replaceChildren(h("div", { class: "adm-setgrid" },
+      [...groups, infoBody].map(body => h("div", { class: "tscroll" }, h("table", { class: "data adm-set" }, head(), body)))));
     mark();
     const log = d.autotune_log || [];
     E.autoLog.replaceChildren(log.length ? h("div", { class: "tscroll" }, h("table", { class: "data" },
@@ -431,6 +476,7 @@
     if (!CFG.dirty) renderSettings(d);
   }
   async function loadConfig() {
+    loadDisk();
     try { renderConfig(await req("GET", "/api/admin/config")); }
     catch (e) { if (e.status !== 401) E.ovSugg.replaceChildren(h("div", { class: "bad small" }, e.message)); }
   }

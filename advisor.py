@@ -32,7 +32,7 @@ def clamp(v, lo, hi):
 
 def suggest_sizing(cores, budget_mb, workers=1):
     """= install.sh suggest_sizing: probes 125×cores (150-600×workers, ≤ budget MB), attempts/s 40×cores (30-300×workers),
-    connections 3×budget (3000-6000×workers). One libtorrent session handles ~600 probes: the caps grow per worker."""
+    connections 3×budget (3000-6000×workers). One engine process handles ~600 probes: the caps grow per worker."""
     cores, budget_mb, w = max(int(cores), 1), int(budget_mb), max(int(workers or 1), 1)
     probes = clamp(125 * cores, 150, 600 * w)
     if probes > budget_mb:
@@ -258,27 +258,6 @@ def memory_verdict(snap, m=None):
     return {"kind": "ok", "need_mb": need, "title": "", "text": ""}
 
 
-ENGINE_MIN_PROBES = 500        # finished metadata probes per engine before comparing them
-
-
-def engine_comparison(c):
-    """(title, text) when "mixed" ran long enough to tell which engine finds more metadata (≥ 10 points apart)."""
-    rate = {}
-    for k in ("lt", "own"):
-        ok = c.get(f"eng_{k}_metadata_ok", 0)
-        n = ok + sum(c.get(f"eng_{k}_fail_{r}", 0) for r in ("nopeers", "noconnect", "nometa"))
-        if n < ENGINE_MIN_PROBES:
-            return None
-        rate[k] = 100.0 * ok / n
-    diff = rate["own"] - rate["lt"]
-    if abs(diff) < 10:
-        return None
-    best = "own" if diff > 0 else "libtorrent"
-    return (f"The {best} engine finds more metadata",
-            f"libtorrent {rate['lt']:.0f} % · own {rate['own']:.0f} % of the metadata probes (Analytics → Engines): "
-            f"consider Crawler engine = {best} instead of mixed (Admin → Settings, applied on restart).")
-
-
 def advice(snap, m):
     """Warnings without a setting to change."""
     out, lv = [], snap.get("live") or {}
@@ -303,9 +282,6 @@ def advice(snap, m):
         out.append(_sug(None, None, None, "warn", "The data store is the bottleneck",
                         f"Applying the workers' results takes {lv['dispatch_ms']:.0f} ms per round: more workers will not help; "
                         "probes handed out are slowed down automatically.", False))
-    cmp_ = engine_comparison((snap.get("analytics") or {}).get("counters") or {})
-    if cmp_:
-        out.append(_sug(None, None, None, "info", cmp_[0], cmp_[1], False))
     bad = [t["url"] for t in (snap.get("trackers") or []) if t.get("configured") and
            (t.get("scrape_ok", 0) + t.get("scrape_fail", 0)) >= 50 and (t.get("scrape_rate") or 0) < 0.2]
     if bad:

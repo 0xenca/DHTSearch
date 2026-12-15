@@ -259,13 +259,40 @@ def restart():
     which systemd's Restart=on-failure turns into a restart. Only under systemd: otherwise nobody would start it again."""
     if not os.environ.get("INVOCATION_ID"):
         return jsonify({"error": "not running under systemd: restart it yourself"}), 409
+    _restart_soon()
+    log.warning("restart requested from the admin panel")
+    return jsonify({"ok": True})
+
+
+def _restart_soon():
     import signal
 
     def later():
         time.sleep(1.0)
         os.kill(os.getpid(), signal.SIGUSR1)          # app.py: SIGUSR1 -> flush and exit(75)
     threading.Thread(target=later, daemon=True).start()
-    log.warning("restart requested from the admin panel")
+
+
+@bp.get("/compact")
+def compact_get():
+    """Deleted torrents still on disk, the space a compaction would give back, the last compaction (4.12)."""
+    import compact
+    st = _CFG["get_store"]()
+    return jsonify({**st.compact_estimate(), "dead_purged": int(st.counters.get("dead_purged", 0)),
+                    "requested": compact.requested(_CFG["dir"]), "last": compact.last_report(_CFG["dir"]),
+                    "systemd": bool(os.environ.get("INVOCATION_ID"))})
+
+
+@bp.post("/compact")
+def compact_post():
+    """"Compact": the data is rewritten without the deleted torrents at the next start, so the service restarts now
+    (only under systemd, like /restart). Search and crawling stop for the time it takes."""
+    if not os.environ.get("INVOCATION_ID"):
+        return jsonify({"error": "not running under systemd: stop the service and run tools.py compact"}), 409
+    import compact
+    compact.request(_CFG["dir"])
+    _restart_soon()
+    log.warning("compaction requested from the admin panel: restarting")
     return jsonify({"ok": True})
 
 
@@ -277,7 +304,7 @@ VERIFY_MAX_RUNNING, VERIFY_KEEP = 2, 30
 
 @bp.post("/verify")
 def verify_start():
-    """INDEPENDENT check (verify.py, no libtorrent): scrape + announce to every tracker, DHT, and a handshake with every peer."""
+    """INDEPENDENT check (verify.py, independent of the crawler): scrape + announce to every tracker, DHT, and a handshake with every peer."""
     import verify as V
     st = _store()
     ih = str((request.get_json(silent=True) or {}).get("ih", "")).lower()

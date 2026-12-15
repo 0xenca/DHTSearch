@@ -1,8 +1,14 @@
 """BitTorrent peer connections for probes: handshake (plain or MSE), BEP 10 extension handshake, BEP 9 ut_metadata
-(the info dictionary, SHA-1 checked against the info hash) and who is a seeder (have_all / full bitfield, BEP 6).
+(the info dictionary, SHA-1 checked against the info hash), BEP 11 peer exchange (peers the peer tells us about) and who
+is a seeder (have_all / full bitfield, BEP 6).
 
-Nothing is downloaded or uploaded: we say "have none" and never send pieces. A session reports to its probe (`job`,
-see engine.Job) through a few callbacks: on_connected, on_metadata, on_closed; the job reads the bitfield it kept.
+Transport: uTP first (BEP 29, utp.py, on the DHT socket) when the probe has a uTP socket; TCP joins the race when uTP has
+not connected after UTP_HEADSTART and the first to connect wins (an address where uTP lost goes to job.no_utp for the
+rest of the probe).
+
+Nothing is downloaded or uploaded: we say "have none" and never send pieces or PEX. A session reports to its probe
+(`job`, see engine.Job) through a few callbacks: on_transport, on_connected, on_metadata, on_pex, on_closed; the job reads
+the bitfield it kept.
 """
 import asyncio
 import hashlib
@@ -10,16 +16,19 @@ import os
 import re
 import struct
 
-from . import mse
+from . import mse, utp
 from .bencode import decode_prefix, encode
 
 PROTOCOL = b"\x13BitTorrent protocol"
 RESERVED = bytes([0, 0, 0, 0, 0, 0x10, 0, 0x04])      # extension protocol (BEP 10) + fast extension (BEP 6)
 UT_METADATA_ID = 3                                   # the id we ask peers to use for ut_metadata messages to us
+UT_PEX_ID = 1                                        # … and for ut_pex messages
+UTP_HEADSTART = 1.0                                  # s uTP has alone before TCP joins
+PEX_PER_MSG = 50                                     # "added" peers read from one PEX message
 PIECE = 16384
 MAX_METADATA = 32 * 1024 * 1024
 MAX_MSG = 2 * 1024 * 1024 + 64
-CLIENT_VERSION = "DHTSearch 4.9"
+CLIENT_VERSION = "DHTSearch 5.0"
 _CLIENTS = {"qB": "qBittorrent", "UT": "µTorrent", "UM": "µTorrent Mac", "TR": "Transmission", "DE": "Deluge",
             "LT": "libtorrent", "lt": "libTorrent (rakshasa)", "BC": "BitComet", "AZ": "Vuze", "BI": "BiglyBT",
             "KT": "KTorrent", "BT": "BitTorrent", "FD": "Free Download Manager", "XL": "Xunlei", "TL": "Tribler",
@@ -28,7 +37,7 @@ _SAFE = re.compile(r"[^\w .,()/+:#@\-µ]")
 
 
 def make_peer_id():
-    return b"-DS0490-" + os.urandom(6).hex().encode()
+    return b"-DS0500-" + os.urandom(6).hex().encode()
 
 
 def handshake_msg(ih, peer_id):
@@ -88,6 +97,9 @@ class Session:
         self.client = ""
         self.ext = False
         self.ut_id = None                    # the peer's id for ut_metadata
+        self.pex = False                     # the peer speaks ut_pex (it may send us peers)
+        self.pex_msgs = 0
+        self.transport = ""                  # "utp" or "tcp"
         self.meta_size = 0
         self.bits = None                     # bytearray bitfield
         self.have_all = False
@@ -133,7 +145,7 @@ class Session:
     def _after_handshake(self):
         self.handshaken = True
         if self.ext:
-            self._send_ext(0, {"m": {"ut_metadata": UT_METADATA_ID}, "v": CLIENT_VERSION, "reqq": 250})
+            self._send_ext(0, {"m": {"ut_metadata": UT_METADATA_ID, "ut_pex": UT_PEX_ID}, "v": CLIENT_VERSION, "reqq": 250})
         self._send(0x0F)                     # have_none (BEP 6): we have nothing to offer
         self.job.on_connected(self)
 
@@ -191,6 +203,8 @@ class Session:
             m = d.get(b"m")
             if isinstance(m, dict) and isinstance(m.get(b"ut_metadata"), int) and 0 < m[b"ut_metadata"] < 256:
                 self.ut_id = m[b"ut_metadata"]
+            if isinstance(m, dict) and isinstance(m.get(b"ut_pex"), int) and 0 < m[b"ut_pex"] < 256:
+                self.pex = True
             ms = d.get(b"metadata_size")
             if isinstance(ms, int) and 0 < ms <= MAX_METADATA:
                 self.meta_size = ms
@@ -210,6 +224,17 @@ class Session:
             elif t == 2:
                 self.meta_bad = True                     # rejected: ask someone else
                 self._stop_fetch()
+        elif eid == UT_PEX_ID:
+            self.pex_msgs += 1
+            added = d.get(b"added")
+            peers = []
+            if isinstance(added, bytes):
+                for i in range(0, min(len(added), 6 * PEX_PER_MSG) - 5, 6):
+                    ip = ".".join(str(b) for b in added[i:i + 4])
+                    port = struct.unpack(">H", added[i + 4:i + 6])[0]
+                    if port:
+                        peers.append((ip, port))
+            self.job.on_pex(self, peers)
 
     def _maybe_fetch(self):
         if self.fetching or self.meta_bad or not self.ut_id or not self.meta_size or not self.job.want_metadata(self):
@@ -254,9 +279,71 @@ class Session:
         self._stop_fetch()
 
 
-async def connect(job, ip, port, peer_id, encryption="prefer", connect_timeout=7.0, max_s=30.0):
-    """Outgoing session. encryption: "prefer" (MSE, plain again if refused), "plain", "require".
-    Always closes its socket and calls job.on_closed, also when cancelled (the probe ended)."""
+async def _tcp(job, s, ip, port, connect_timeout):
+    try:
+        rw = await asyncio.wait_for(asyncio.open_connection(ip, port), connect_timeout)
+    except (OSError, asyncio.TimeoutError):
+        job.on_transport(s, "tcp", False)
+        raise
+    s.transport = "tcp"
+    job.on_transport(s, "tcp", True)
+    return rw
+
+
+def _ok(t):
+    return t is not None and t.done() and not t.cancelled() and t.exception() is None
+
+
+async def _open(job, s, ip, port, mux, connect_timeout):
+    """(reader, writer). uTP first when the probe has a uTP socket and this address did not ignore it before; TCP starts
+    too when uTP has not connected after UTP_HEADSTART s (or failed): the first to connect wins, the other is dropped.
+    uTP that did not win counts as a uTP failure and the address goes to job.no_utp (TCP directly next time)."""
+    a = (ip, port)
+    no_utp = getattr(job, "no_utp", None)
+    conn = None
+    if mux is not None and no_utp is not None and a not in no_utp:
+        try:
+            conn = mux.connect(a)
+        except ConnectionError:
+            conn = None                                  # too many uTP connections: TCP this time
+    if conn is None:
+        return await _tcp(job, s, ip, port, connect_timeout)
+    ut = asyncio.ensure_future(asyncio.wait_for(conn.wait_connected(), utp.UTP_TIMEOUT))
+    tcp = None
+    won = False
+    try:
+        await asyncio.wait({ut}, timeout=UTP_HEADSTART)
+        if not _ok(ut):
+            tcp = asyncio.ensure_future(asyncio.wait_for(asyncio.open_connection(ip, port), connect_timeout))
+            pending = {ut, tcp}
+            while pending and not _ok(ut) and not _ok(tcp):
+                _, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        if _ok(ut):
+            won = True
+            s.transport = "utp"
+            job.on_transport(s, "utp", True)
+            return conn, conn
+        no_utp.add(a)
+        job.on_transport(s, "utp", False)
+        if not _ok(tcp):
+            job.on_transport(s, "tcp", False)
+            raise tcp.exception() if tcp.done() and not tcp.cancelled() else asyncio.TimeoutError()
+        s.transport = "tcp"
+        job.on_transport(s, "tcp", True)
+        return tcp.result()
+    finally:
+        if not won:
+            conn.abort()
+        ut.cancel()
+        if tcp is not None:
+            if won and _ok(tcp):
+                tcp.result()[1].close()                  # both connected: keep uTP
+            tcp.cancel()
+
+
+async def connect(job, ip, port, peer_id, encryption="prefer", connect_timeout=7.0, max_s=30.0, mux=None):
+    """Outgoing session. encryption: "prefer" (MSE, plain again if refused), "plain", "require". mux: utp.Mux (uTP first).
+    Always closes its connection and calls job.on_closed, also when cancelled (the probe ended)."""
     modes = {"prefer": ("mse", "plain"), "plain": ("plain",), "require": ("mse",)}.get(encryption, ("mse", "plain"))
     s = Session(job, ip, port, peer_id)
     writer = None
@@ -265,11 +352,10 @@ async def connect(job, ip, port, peer_id, encryption="prefer", connect_timeout=7
             if job.finished:
                 break
             try:
-                reader, writer = await asyncio.wait_for(asyncio.open_connection(ip, port), connect_timeout)
+                reader, writer = await _open(job, s, ip, port, mux, connect_timeout)
             except (OSError, asyncio.TimeoutError) as e:
                 s.error = "connect: " + (type(e).__name__ if isinstance(e, asyncio.TimeoutError) else str(e))[:60]
                 break
-            job.on_tcp(s)
             try:
                 ia = handshake_msg(job.ih_bytes, peer_id)
                 if mode == "mse":
@@ -305,7 +391,8 @@ def _close(writer):
 
 
 async def accept(reader, writer, find_job, skeys, peer_id, timeout=10.0, max_s=30.0):
-    """Incoming connection: plain or MSE handshake for one of our probes (`find_job(ih_bytes)`), else closed."""
+    """Incoming connection (TCP, or a utp.UtpConn as reader and writer): plain or MSE handshake for one of our probes
+    (`find_job(ih_bytes)`), else closed."""
     peer = writer.get_extra_info("peername") or ("?", 0)
     job = s = None
     try:
@@ -331,10 +418,11 @@ async def accept(reader, writer, find_job, skeys, peer_id, timeout=10.0, max_s=3
         s = Session(job, peer[0], peer[1], peer_id, incoming=True)
         s.stream = stream
         s.encrypted = stream.encrypted
+        s.transport = getattr(writer, "kind", "tcp")
         s.ext = bool(rest[25] & 0x10)
         s.remote_id = rest[48:68]
         s.client = client_name(s.remote_id)
-        job.on_tcp(s)
+        job.on_transport(s, s.transport, True)
         stream.write(handshake_msg(job.ih_bytes, peer_id))
         s._after_handshake()
         await s.loop(max_s)

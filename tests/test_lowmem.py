@@ -2,7 +2,7 @@
 catalogue), sorted infohash index, adopting changes made while a checkpoint is written, 4.0-4.3 checkpoints, the memory
 guard, packed history tiers, bounded summaries of huge file lists, DHT-only peers not kept.
 Run: python tests/test_lowmem.py"""
-import gc, hashlib, json, os, sys, tempfile, time
+import gc, hashlib, json, os, sys, tempfile
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from memstat import process_memory, trim, tune_malloc
 tune_malloc()

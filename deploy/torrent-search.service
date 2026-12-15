@@ -20,7 +20,7 @@ RestartSec=5
 # millions of torrents on a slow disk. If it is killed anyway nothing is lost (WAL replay + re-index on the next start).
 TimeoutStopSec=120
 KillSignal=SIGTERM
-# Memory: fewer malloc arenas (many threads: Flask + libtorrent). Without this glibc creates up to 8×cores arenas
+# Memory: fewer malloc arenas (many threads: Flask, the store, the coordinator). Without this glibc creates up to 8×cores arenas
 # and RSS grows by hundreds of MB without the program holding more data. Big blocks always mapped and returned at once.
 Environment=MALLOC_ARENA_MAX=2
 Environment=MALLOC_MMAP_THRESHOLD_=131072

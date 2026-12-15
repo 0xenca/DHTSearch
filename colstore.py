@@ -37,6 +37,10 @@ COLUMNS = (
     # 4.6: consecutive scans that reached nobody (back-off of claimed/quiet re-scans) and the last announce_peer seen for
     # this torrent in the DHT (someone is in its swarm right now: re-scanned sooner). Older checkpoints load zeros.
     ("miss", np.uint8), ("ann_at", np.uint32),
+    # 4.12: last sign of life of any kind (a peer reached, DHT addresses, a tracker claiming a swarm, a DHT sighting of
+    # the infohash). Torrents without one for `purge_dead_days` are deleted (store.purge_dead). Older checkpoints load
+    # zeros and are backfilled (store.backfill_alive).
+    ("alive_at", np.uint32),
 )
 F_PRIVATE, F_DELETED, F_DEAD = 1, 2, 4
 AI_DONE, AI_ALLOW, AI_HIDE, AI_ERR = 1, 2, 4, 8        # analysed · shown by the admin · hidden by the admin · model error

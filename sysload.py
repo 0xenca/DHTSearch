@@ -3,7 +3,7 @@ CPU telemetry and the crawler's CPU brake.
 
 - CpuMeter: CPU used by this process (all threads) between two samples, as % of ONE core and as % of the cores this
   process may really use (CPU affinity and the cgroup quota, `cpu.max` v2 or `cpu.cfs_quota_us` v1).
-- LoopBrake: the crawler's main loop does all of libtorrent's alert handling in Python; when one iteration takes more than
+- LoopBrake: the crawler's main loop (each worker's event loop) does all the protocol work in Python; when one iteration takes more than
   SLOW_MS for a whole minute (CPU saturated, or the GIL held by the web), the probes are cut by 25 % (like the memory guard
   does) so a configuration sized for 8 cores does not choke a 2-core machine. Below FAST_MS for a minute they come back.
 
