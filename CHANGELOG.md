@@ -2,6 +2,16 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 5.2.1 — 2026-12-15
+
+- **Fix: the service did not start** (5.2.0): `compact.requested()` and `compact.last_report()` had been deleted by mistake, so
+  the compaction check at every start raised `NameError` (also the admin "Dead torrents and disk" card).
+- **Fix: bursts of "socket.send() raised exception."** in the log: after a peer reset a TCP connection, every later write of the
+  session (a burst of `ut_metadata` requests, or rejections of a peer's requests) made asyncio log a warning. `mse.Stream.write`
+  now drops writes to a connection that is closing; the session ends at its next read.
+- New `tests/test_static.py` (no dependency, runs in CI): every global name read by a function or a module body is defined,
+  and imports/attributes of the project's own modules exist, without importing anything.
+
 ## 5.2.0 — 2026-12-15
 
 Health measured **DHT first**: most public trackers rarely answer, so probes no longer wait for them, and the dead torrents

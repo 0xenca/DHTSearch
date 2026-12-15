@@ -971,6 +971,7 @@ python tests/test_purge.py             # 4.12 signs of life, dead candidates, da
 python tests/test_compact.py           # 4.12 compaction: every field kept, failures restore the data, admin request; 5.2 automatic compaction
 python tests/test_bep33.py             # 5.2 DHT scrape: Bloom filter spec vector, estimates, seed flag, lookup with scrape=1 on 127.0.0.1
 python tests/test_graves.py            # 5.2 tombstones: sorted segments, binary search, merge, truncated names, broken segment set aside
+python tests/test_static.py            # 5.2.1 static checks, nothing imported: undefined globals, missing imports/attributes of own modules
 python tests/test_shards.py            # 4.8 worker processes (3 real processes, fake engine): dispatch, kill/restart, telemetry, stop
 N=20000 python tests/test_migration_perf.py   # migration from the old format and performance
 ```

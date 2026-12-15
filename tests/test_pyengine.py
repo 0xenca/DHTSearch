@@ -115,6 +115,35 @@ def main():
     assert encode({"b": 1, "a": [b"\x00", "ñ"]}) == b"d1:al1:\x002:\xc3\xb1e1:bi1ee"
     print("bencoding (strict, bounded): OK")
 
+    # ------------------------------------------------------------------ writes to a lost TCP connection (5.2.1)
+    class W:                                            # an asyncio StreamWriter as far as Stream.write is concerned
+        def __init__(self):
+            self.out, self.lost = [], False
+
+        def write(self, data):
+            self.out.append(data)
+
+        def is_closing(self):
+            return self.lost
+    w = W()
+    s = mse.Stream(None, w)
+    s.write(b"abc")
+    assert w.out == [b"abc"] and s.tx == 3
+    w.lost = True
+    for _ in range(300):                                # a burst of ut_metadata requests after a RST
+        s.write(b"xyz")
+    assert w.out == [b"abc"] and s.tx == 3, "nothing written (asyncio would log every write) and nothing counted"
+
+    class U:                                            # utp.UtpConn has no is_closing: Stream writes as before
+        out = []
+
+        def write(self, data):
+            self.out.append(data)
+    u = U()
+    mse.Stream(None, u).write(b"q")
+    assert u.out == [b"q"]
+    print("Stream.write: writes to a lost TCP connection dropped silently, uTP unchanged: OK")
+
     import settings as SET
     assert "engine" not in SET.SPEC and "engine" in SET.OBSOLETE, "5.0: one engine"
     d0 = tempfile.mkdtemp()

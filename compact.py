@@ -58,6 +58,18 @@ def _requested_by(data_dir):
         return "admin"
 
 
+def requested(data_dir):
+    return os.path.exists(os.path.join(data_dir, REQUEST))
+
+
+def last_report(data_dir):
+    try:
+        with open(os.path.join(data_dir, LAST), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
 def space_needed(data_dir, live, documents):
     """Free disk a compaction needs: the live share of the rewritten files + SPARE."""
     return int(sum(_size(os.path.join(data_dir, x)) for x in REPLACED) * (live / max(documents, 1))) + SPARE

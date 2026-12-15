@@ -38,6 +38,9 @@ Never write public domains, deployment hosts/IPs, admin passwords or any other c
 - No dead code: remove functions/imports nothing calls (4.10.1 clean-up). Helpers only tests use say "used by tests" in their
   docstring; callbacks reached by name (`krpc` → `getattr(events, "dht_" + name)`, asyncio protocol methods) are not dead.
 - Develop on the branch the session names; no pull requests unless asked.
+- **`tests/test_static.py` must pass** (5.2.1, after 5.2.0 shipped a `NameError` at start): every global a function reads is
+  defined/imported/builtin, `from <own module> import X` and `<own module>.attr` exist. Ask the user to run at least this one
+  before a deploy when the full suite is not run.
 
 ## Running
 
@@ -47,6 +50,7 @@ python app.py --demo --port 8080       # synthetic data, no network: previews th
 python app.py --selftest               # engine self-test on 127.0.0.1 (pyengine.selftest: MSE, DHT, metadata, uTP, PEX)
 python tools.py info|upgrade --data DIR
 for t in tests/test_*.py; do python "$t" || echo "FAIL $t"; done   # no network (127.0.0.1 only); test_migration_perf ~3 min
+python tests/test_static.py            # seconds: undefined globals, missing own-module imports/attributes (nothing imported)
 ```
 Chromium + Playwright screenshot `--demo` (`node docs/screenshots.js`: home, results, torrent page, stats, dark, mobile, admin).
 CI (`.github/workflows/tests.yml`) installs `requirements.txt` and runs every `tests/test_*.py` except `test_migration_perf.py`.
@@ -281,6 +285,8 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   (`encryption` cfg: prefer | plain | require). `_open`: uTP SYN first (unless the address is in `job.no_utp`), TCP joins after
   `UTP_HEADSTART` 1 s or when uTP fails; first to connect wins; uTP that did not win = `on_transport(utp, False)` + `no_utp`. Counters
   `conn_<utp|tcp>_<ok|fail>` (outgoing), live `<kind>_ok`. `Stream.read_exactly` is safe to time out and retry (partial data stays buffered).
+  `Stream.write` drops writes when the writer `is_closing()` (5.2.1: asyncio logs every write to a lost TCP transport) and never
+  raises: `Job.meta_released` calls `_maybe_fetch` on OTHER sessions; a lost session ends at its next read.
 - Analytics card `conns` (`connsTable`): uTP/TCP ok/fail, incoming (TCP, uTP), PEX, scans reached/seeded, seeders per scan,
   fail_noconnect share. Engine `_stats`: `incoming_utp`, `utp_conns`, `utp_half_open`, `utp_retransmits`, `utp_syn_rejected`.
 - Tests: `tests/test_utp.py` (two Muxes on 127.0.0.1, lossy/reordering sendto, windows, FIN/linger, RESET, incoming limits, SYN
