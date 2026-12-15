@@ -167,6 +167,17 @@ def suggest(snap, m=None):
         out.append(_sug("refresh_share_max", smax, round(min(0.6, smax + 0.1), 2), "warn", "Larger re-scan share",
                         f"Over 20 % overdue for 24 h with the re-scan share already at its maximum: {m['scans_h']:.0f} scans/h "
                         f"done, {m['demand_h']:.0f}/h needed. Costs some indexing of new torrents.", True))
+    # 5.3: re-scans below their target although many are overdue, and every pass lines up a full batch that is used up
+    # before the next one: the supply of overdue torrents is the limit, not the probe slots
+    batch, picked = int(s.get("rescan_batch") or lv.get("rescan_batch") or 0), int(lv.get("rescan_pass_picked") or 0)
+    tgt, running = int(lv.get("refresh_target") or 0), int(lv.get("refresh_probes") or 0)
+    if (batch and batch < 50000 and picked >= batch and not lv.get("rescan_lined_up") and tgt and running < 0.8 * tgt
+            and (m["overdue_min_24h"] or 0) >= 0.02):
+        new = min(batch * 2, 50000)
+        out.append(_sug("rescan_batch", batch, new, "warn", "More overdue re-scans per pass",
+                        f"{running} re-scans running for a target of {tgt}: each pass over the catalogue lines up {batch} "
+                        f"and they are all handed out before the next pass. Last pass: {lv.get('rescan_pass_ms', 0)} ms.",
+                        int(lv.get("rescan_pass_ms") or 0) < 500))
     if float(s.get("batch_scrape_pps") or 0) == 0:
         out.append(_sug("batch_scrape_pps", 0, 2.0, "info", "Turn the batch scrape on",
                         "One UDP packet asks 70 torrents: pre-selects pending hashes and refreshes dead/quiet ones cheaply.", True))

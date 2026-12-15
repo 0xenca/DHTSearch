@@ -431,7 +431,7 @@ remembered and only the visible one is loaded and refreshed. Long explanations a
   incoming connections, workers that are down, and a data store that cannot keep up with the workers (dispatch > 150 ms per round).
 
 **Settings.** Every installer option (address, web and DHT ports, probes, connection attempts, connections, memory budget, AI server port
-and threads) plus the crawler knobs (metadata wait, give-up without peers, re-scan shares, batch scrape, BEP 51 rate and buffer, queue size)
+and threads) plus the crawler knobs (metadata wait, give-up without peers, re-scan shares, re-scans per pass, batch scrape, BEP 51 rate and buffer, queue size)
 and auto-tune. Each row shows the value, when it applies (**live** = at once · **restart** · **installer**), where it comes from (**panel**,
 **unit** = the service options, **default**) and the suggested value. Everything is validated before anything is saved (one wrong value
 saves nothing). Values are kept in `data/settings.json` and win over the unit's options when the service starts; "reset" goes back to the
@@ -615,6 +615,12 @@ needed and ~20,000/h were done. 4.6 closes the gap from both sides:
   linearly to `--refresh-share-max` (0.40) at ≥ 20 % overdue (`live.refresh_share_now`, `live.refresh_target`). Equal values = fixed share.
 - **Most useful first.** Overdue torrents are taken by *relative lateness* (time past due / interval): an alive torrent 6 h late goes
   before an unconfirmed one 6 h late.
+- **Re-scan supply (5.3).** Every *Seconds between passes* (`rescan_refill_s`, 5) the store lines up the *Overdue re-scans picked per
+  pass* (`rescan_batch`, 2048) most overdue torrents, leaving out the ones already being scanned (they stay overdue until their result
+  arrives, at most 15 min). Before 5.3 the list was a fixed 512 that still held the running re-scans, so re-scans never went past ~512
+  at once whatever the target. Both are in Admin → Settings → Health scans (live) and `--rescan-batch` / `--rescan-refill-s`;
+  Analytics → *Health scans* shows the re-scans running, lined up and the last pass (ms, picked). The advisor suggests doubling the
+  batch when the running re-scans stay below 80 % of the target with ≥ 2 % overdue for 24 h.
 - **DHT signals.** An `announce_peer` for an indexed torrent (someone is in its swarm *now*) sets `ann_at`; if it came after the last
   scan (≥ 1 h ago) and the torrent is not alive/weak, its priority gets +1. Its announcer is connected to directly on the next scan.
 - **Batch scrape** (`scraper.py`, `--batch-scrape-pps`, 2 packets/s per tracker, 0 = off): one UDP packet asks a tracker about 70
@@ -958,7 +964,7 @@ python tests/test_migrate_es.py        # importing Spanish-format data, undo, --
 python tests/test_memory.py            # cold data on disk, history split, compaction with concurrent writes, file index, packed peers
 python tests/test_lowmem.py            # mapped columns, checkpoint adoption, 4.3 checkpoints, memory guard, packed history
 python tests/test_tools_upgrade.py     # tools.py upgrade on 4.4 data: confirmed figures, 30-day uptime, idempotent
-python tests/test_schedule.py          # 4.6 re-scan schedule: backoff, relative lateness, announce boost, demand, adaptive share
+python tests/test_schedule.py          # 4.6 re-scan schedule: backoff, relative lateness, announce boost, demand, adaptive share, re-scan supply (5.3)
 python tests/test_scraper.py           # batch scrape against fake UDP trackers on 127.0.0.1 (pre-scrape, light scan, rests, Test)
 python tests/test_sysload.py           # CPU meter, cgroup quota, loop brake
 python tests/test_install_sizing.py    # installer sizing by cores / memory, panel settings precedence (bash)

@@ -195,6 +195,8 @@ def main():
     p.add_argument("--sample-qps", type=float, default=5, help="BEP 51 queries per second (discovery)")
     p.add_argument("--queue-max", type=int, default=5000, help="max pending hashes per queue (4 queues); when full the oldest are dropped")
     p.add_argument("--refresh-share", type=float, default=0.15, help="share of probes reserved for health re-scans of what is already indexed (the base: it grows up to --refresh-share-max while re-scans are overdue)")
+    p.add_argument("--rescan-batch", type=int, default=2048, metavar="N", help="most overdue torrents lined up for re-scanning per pass over the catalogue (256-50000; running re-scans are left out)")
+    p.add_argument("--rescan-refill-s", type=int, default=5, metavar="S", help="shortest time between two passes over the catalogue looking for overdue torrents (1-60 s)")
     p.add_argument("--refresh-share-max", type=float, default=0.40, help="largest share of probes for health re-scans when many are overdue (= --refresh-share disables the adaptive share)")
     p.add_argument("--batch-scrape-pps", type=float, default=2, help="batch scrape (70 hashes per UDP packet): packets per second to each tracker, used to pre-select pending hashes and refresh tracker figures of dead/quiet/unanswered torrents (0 = off)")
     p.add_argument("--tracker", action="append", metavar="URL", help="tracker for the batch scrape and magnet links (repeatable; replaces data/trackers.txt and the built-in list). The list saved in Admin -> Trackers wins")
@@ -256,6 +258,7 @@ def main():
                              "persist_dht": args.persist_dht_peers, "keep_dht": args.keep_dht_peers})
     store.queue_max = args.queue_max
     store.purge_dead_days = args.purge_dead_days if args.purge_dead_days <= 0 else max(args.purge_dead_days, 14)
+    store.set_rescan(min(max(args.rescan_batch, 256), 50000), min(max(args.rescan_refill_s, 1), 60))
     STATE["store"] = store
     from aimod import AIModerator
     ai = STATE["ai"] = AIModerator(store, data_dir)

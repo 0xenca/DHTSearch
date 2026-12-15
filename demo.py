@@ -313,6 +313,7 @@ class DemoCrawler(threading.Thread):
                                   "loop_ms": round(self.rng.uniform(5, 60), 1), "cpu_brake": 1.0,
                                   "refresh_share_now": round(share, 3), "refresh_target": int(round(150 * share)),
                                   "max_probes_now": 150, "probe_timeout_now": 60})
+                self.live.update(self.store.rescan_stats())
                 a = self.store.analytics()
                 lv = self.live
                 self.store.record_point({

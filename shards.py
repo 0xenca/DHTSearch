@@ -801,6 +801,7 @@ class ShardedCrawler(threading.Thread):
         share = self.refresh_share_now() if self.cfg.get("refresh", True) else 0.0
         target = int(round(maxp * share))
         self.live["refresh_share_now"], self.live["refresh_target"], self.live["max_probes_now"] = round(share, 3), target, maxp
+        self.live.update(st.rescan_stats())             # 5.3: the re-scan supply (lined up, running, last pass)
         caps = {}
         for w in alive:
             f = float(w.live.get("cpu_brake", 1.0) or 1.0)

@@ -48,6 +48,14 @@ _S = [
      "Share of probe slots for health re-scans while almost nothing is overdue."),
     ("refresh_share_max", float, 0.0, 0.9, "Health scans", "live", None, "refresh_share_max", "Re-scan share (max)",
      "Share reached when ≥ 20 % of the catalogue is overdue (linear in between)."),
+    ("rescan_batch", int, 256, 50000, "Health scans", "live", None, "rescan_batch", "Overdue re-scans picked per pass",
+     "How many of the most overdue torrents each pass over the catalogue lines up for re-scanning (scans already running are "
+     "left out). With many overdue torrents, re-scans can start at most this many per pass: raise it if “Re-scans running” "
+     "stays below its target (Analytics → Health scans shows the re-scans running, lined up and the last pass). Bigger = a "
+     "longer pass over the catalogue."),
+    ("rescan_refill_s", int, 1, 60, "Health scans", "live", None, "rescan_refill_s", "Seconds between passes",
+     "Shortest time between two passes over the catalogue looking for overdue torrents (each pass reads every torrent's "
+     "schedule). Lower = re-scans line up faster, more CPU in the main process."),
     ("batch_scrape_pps", float, 0.0, 20.0, "Health scans", "live", None, "batch_scrape_pps", "Batch scrape packets / s",
      "UDP scrape packets (70 torrents each) per second to each tracker; 0 = off."),
     ("probe_trackers", bool, None, None, "Health scans", "live", None, "probe_trackers", "Ask trackers in every scan",
@@ -414,6 +422,10 @@ class Manager:
             st = self._hook("store")
             if st is not None:
                 st.purge_dead_days = int(value)
+        elif key in ("rescan_batch", "rescan_refill_s"):
+            st = self._hook("store")
+            if st is not None:
+                st.set_rescan(**{key: int(value)})
         elif key == "batch_scrape_pps":
             fn = self.hooks.get("scraper_pps")
             if fn:

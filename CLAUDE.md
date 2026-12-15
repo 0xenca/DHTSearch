@@ -129,8 +129,16 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   `store._apply`). `records.state_interval(state, miss)`: claimed/quiet (`BACKOFF_STATES`) ×2 per miss above 1, ≤ `BACKOFF_MAX` 3 d.
   `records.refresh_due_at` and the vectorized `store.due()` must stay identical (`tests/test_schedule.py` checks it).
   Scan base = `checked_at`, else `health_at` (`records.scan_base`): the batch scrape updates `health_at` but must never postpone scans.
+- Re-scan supply (5.3): `_due_refill` lines up the `rescan_batch` (2048) most overdue docs, at most one pass per `rescan_refill_s` (5 s);
+  `next_refresh` records the doc in `_due_out` {doc: handed_at} and passes leave those out (`_out_docs`, sorted array + `np.isin`) until
+  `update_health`, `defer_refresh` or `RESCAN_OUT_TTL` 900 s (≤ `RESCAN_OUT_MAX`). Running ones still count in `overdue_n`. Settings
+  `rescan_batch`/`rescan_refill_s` (live → `Store.set_rescan`, which also starts the next pass at once; CLI `--rescan-batch`,
+  `--rescan-refill-s`; no `TS_*`). Live (`rescan_stats()`, added by `ShardedCrawler._fill` and the demo): `rescan_lined_up`,
+  `rescan_out`, `rescan_batch`, `rescan_refill_s`, `rescan_pass_ms`, `rescan_pass_picked`. Advisor `rescan_batch` ×2 when running <
+  80 % of the target, the last pass was full and is used up, ≥ 2 % overdue for 24 h (safe while a pass < 500 ms). Before 5.3: 512
+  fixed and running ones kept in the list → re-scans capped below ~512.
 - `store.scan_priority(docs, now)` = (now − due) / interval, +1 when `ann_at > checked_at`, ≥ `ANNOUNCE_MIN_GAP` 1 h since the scan
-  and not alive/weak. `_due_refill` keeps the top 512 and counts `overdue_n`; `ann_at` is set in `add_hash` (indexed, src announce).
+  and not alive/weak. `_due_refill` keeps the top `rescan_batch` and counts `overdue_n`; `ann_at` is set in `add_hash` (indexed, src announce).
 - Coordinator (`ShardedCrawler`): re-scan target = `max_probes_now()` × `records.adaptive_share(refresh_share, refresh_share_max, overdue_n, live_count)`
   (base at ≤ 2 % overdue, max at ≥ 20 %); `max_probes_now` = max_probes × mem_factor × brake.factor. Re-scans connect to
   `shards.known_peers` (announcers or seeders seen < 24 h, ≤ `KNOWN_CONNECT_MAX` 8). Fetch timeout = engine `probe_timeout_now` (1.5 × p95

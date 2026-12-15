@@ -2,6 +2,20 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 5.3.0 — 2026-12-15
+
+Health re-scans could not pass ~500 at once, whatever the probe slots and the overdue backlog (seen in production: 7 workers,
+1400 re-scan slots, 262,000 overdue, ~450 re-scans running, each worker stuck around 360 of its 500 probes):
+- **Fix**: a pass over the catalogue lined up the 512 most overdue torrents, and a re-scan stays overdue until its result
+  arrives, so most of the list were re-scans already running, skipped by the coordinator. The Store now remembers the re-scans
+  it handed out and leaves them out of the next passes until their result, a defer, or 15 min (a worker that died).
+- **Settings** (Admin → Settings → Health scans, live): *Overdue re-scans picked per pass* (`rescan_batch`, 2048, 256–50,000;
+  was a fixed 512) and *Seconds between passes* (`rescan_refill_s`, 5, 1–60). Also `--rescan-batch`, `--rescan-refill-s`.
+- Analytics → Health scans shows the re-scans running and lined up, the batch, the gap and the last pass (duration, picked);
+  live figures `rescan_lined_up`, `rescan_out`, `rescan_batch`, `rescan_refill_s`, `rescan_pass_ms`, `rescan_pass_picked`.
+- The advisor suggests a bigger batch when re-scans stay below their target while every pass is used up (safe for auto-tune
+  while a pass takes < 500 ms).
+
 ## 5.2.1 — 2026-12-15
 
 - **Fix: the service did not start** (5.2.0): `compact.requested()` and `compact.last_report()` had been deleted by mistake, so

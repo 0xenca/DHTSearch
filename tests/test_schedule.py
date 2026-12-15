@@ -1,9 +1,12 @@
 """Offline tests of the 4.6 re-scan schedule: backoff of unanswered torrents, relative-lateness priority, DHT announce
-boost, scan demand and the adaptive share. Run: python tests/test_schedule.py"""
+boost, scan demand and the adaptive share; 5.3 re-scan supply (running re-scans left out of the next pass, batch and
+gap as live settings). Run: python tests/test_schedule.py"""
 import os, sys, tempfile, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import numpy as np
 import records as R
+import settings as SET
+import store as S
 from store import Store
 
 H6, D = 6 * 3600, 86400
@@ -107,4 +110,43 @@ for i in range(48):
 an = st3.analytics()["checks"]
 assert an["demand_per_h"] == 11, an["demand_per_h"]
 print("scan demand per hour (with backoff): OK")
+
+# --- 5.3: the re-scan supply. Re-scans handed out stay overdue until their result: the next passes leave them out
+st4 = Store(tempfile.mkdtemp()); st, now = st4, int(time.time())
+late = [mk(300 + i, [(2 * H6, 9, 3, 0)]) for i in range(10)]     # 10 alive torrents 6 h late: all due
+st4.set_rescan(rescan_batch=4, rescan_refill_s=30)
+got = [st4.next_refresh() for _ in range(4)]
+assert None not in got and len(set(got)) == 4, got
+assert st4.next_refresh() is None, "a pass lines up 4; the next pass waits rescan_refill_s"
+s4 = st4.rescan_stats()
+assert (s4["rescan_out"], s4["rescan_lined_up"], s4["rescan_batch"], s4["rescan_refill_s"], s4["rescan_pass_picked"]) == \
+    (4, 0, 4, 30, 4), s4
+st4._due_next = 0                                                  # 30 s later: the 4 running ones are left out
+nxt = [st4.next_refresh() for _ in range(4)]
+assert None not in nxt and not set(nxt) & set(got), (got, nxt)
+assert st4.overdue_n == 10, "running re-scans still count as overdue (adaptive share)"
+st4.update_health(got[0], 9, 0, "scrape", 1, detail=det(time.time(), 3, 0))   # its result: no longer running
+st4.defer_refresh(got[1])                                                       # could not start: no longer running
+assert st4.rescan_stats()["rescan_out"] == 6
+st4._due_next = 0
+rest = [st4.next_refresh() for _ in range(3)]
+assert sorted(rest[:2]) == sorted(set(late) - set(got) - set(nxt)) and rest[2] is None, rest
+for d in list(st4._due_out):                                       # results that never came (a worker died)
+    st4._due_out[d] -= S.RESCAN_OUT_TTL + 1
+st4.set_rescan(rescan_batch=50)                                    # live: the next pass is at once and uses it
+again = {st4.next_refresh() for _ in range(10)} - {None}
+assert again == set(got[2:]) | set(nxt) | set(rest[:2]), again
+assert st4.rescan_stats()["rescan_out"] == 8 and st4.rescan_stats()["rescan_batch"] == 50
+print("re-scan supply: running ones left out until result / defer / TTL; batch and gap applied live: OK")
+
+# the settings (Admin → Settings → Health scans): validated, live, reach the Store
+for k, lo, hi in (("rescan_batch", 256, 50000), ("rescan_refill_s", 1, 60)):
+    sp = SET.SPEC[k]
+    assert (sp["apply"], sp["env"], sp["group"], sp["min"], sp["max"]) == ("live", None, "Health scans", lo, hi), sp
+    assert SET.check(k, lo)[1] is None and SET.check(k, hi + 1)[1]
+mgr = SET.Manager(tempfile.mkdtemp(), {}, {}, hooks={"store": lambda: st4}, ai_unit={})
+mgr.update({"rescan_batch": 3000, "rescan_refill_s": 2})
+assert (st4.rescan_batch, st4.rescan_refill_s) == (3000, 2)
+assert st4._due_next == 0.0, "a changed setting starts the next pass at once"
+print("settings rescan_batch / rescan_refill_s (live, Store.set_rescan): OK")
 print("ALL OK (schedule)")

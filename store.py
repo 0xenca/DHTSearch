@@ -77,6 +77,14 @@ _PERSISTED = ("failed", "retry")  # hash states written to hashes.jsonl as they 
 
 STATE_CODES = {s: i for i, s in enumerate(STATES)}        # alive weak quiet dead unknown claimed
 # "Last health scan" buckets (analytics matrix, `checked:` filter): upper bound of each age, None = never scanned
+# 5.3: the re-scan supply. A pass over the catalogue lines up the RESCAN_BATCH most overdue torrents, at most one pass
+# every RESCAN_REFILL_S (settings rescan_batch / rescan_refill_s). Re-scans handed out stay overdue until their result
+# arrives, so they are remembered (doc -> when, ≤ RESCAN_OUT_MAX) and left out of the next passes until the result, a
+# defer or RESCAN_OUT_TTL. Before 5.3 the list was 512 and kept the running ones: re-scans could not pass ~500 at once.
+RESCAN_BATCH = 2048
+RESCAN_REFILL_S = 5
+RESCAN_OUT_TTL = 900            # a re-scan whose result never came (worker died): due again after this
+RESCAN_OUT_MAX = 100_000
 ANNOUNCE_MIN_GAP = 3600         # an announce makes a non-alive torrent due again at most once an hour
 CHECK_BUCKETS = (("< 6 h", 6 * 3600), ("6-24 h", 86400), ("1-7 d", 7 * 86400), ("> 7 d", None), ("never", None))
 BACKFILL_CHUNK = 65_536          # documents per step of the confirmed-figures backfill (4.4 -> 4.5)
@@ -383,6 +391,9 @@ class Store:
         self._last_dead_purge = time.time() - PURGE_EVERY + PURGE_FIRST
         self._analytics_cache = (0, None)
         self._due_cache, self._due_at, self._due_next = [], 0.0, 0.0
+        self._due_out = {}                                  # doc -> when its re-scan was handed out (until the result)
+        self.rescan_batch, self.rescan_refill_s = RESCAN_BATCH, RESCAN_REFILL_S
+        self.rescan_pass = {"ms": 0, "picked": 0, "at": 0}  # last pass over the catalogue (live figures)
         self._light_cur, self._light_idle = 0, 0.0          # batch-scrape cursor over the catalogue (light_candidates)
         self.overdue_n = 0                                  # torrents whose re-scan is due (last refill): adaptive share
         self._rebuild_queues()
@@ -1408,6 +1419,7 @@ class Store:
             if d < 0:
                 return
             now = int(at or time.time())
+            self._due_out.pop(d, None)                       # its re-scan (if it was one) is over
             self._apply(d, seeders, peers, now, src, nrep, detail)
             ev = {"t": "h", "ih": ih, "s": seeders, "p": peers, "a": now, "g": src, "n": nrep}
             if detail:
@@ -1952,11 +1964,41 @@ class Store:
                 "truncated": truncated}
 
     # ================================================================== refresh schedule
+    def set_rescan(self, rescan_batch=None, rescan_refill_s=None):
+        """Settings rescan_batch / rescan_refill_s (live): the next pass uses them at once."""
+        with self.lock:
+            if rescan_batch is not None:
+                self.rescan_batch = max(int(rescan_batch), 1)
+            if rescan_refill_s is not None:
+                self.rescan_refill_s = max(int(rescan_refill_s), 1)
+            self._due_next = 0.0
+
+    def rescan_stats(self):
+        """Live figures of the re-scan supply (the coordinator adds them to its live dict)."""
+        return {"rescan_lined_up": len(self._due_cache), "rescan_out": len(self._due_out),
+                "rescan_batch": self.rescan_batch, "rescan_refill_s": self.rescan_refill_s,
+                "rescan_pass_ms": self.rescan_pass["ms"], "rescan_pass_picked": self.rescan_pass["picked"]}
+
+    def _out_docs(self, now):
+        """Documents whose re-scan is running (handed out, no result yet), as a sorted array; forgets expired ones."""
+        out = self._due_out
+        old = [d for d, t in out.items() if now - t > RESCAN_OUT_TTL]
+        for d in old:
+            del out[d]
+        if len(out) > RESCAN_OUT_MAX:                     # never in practice (bounded by the probe slots): oldest out
+            for d, _t in sorted(out.items(), key=lambda x: x[1])[:len(out) - RESCAN_OUT_MAX]:
+                del out[d]
+        return np.array(sorted(out), np.int64)
+
     def _due_refill(self, now):
-        """The (at most 512) most overdue live documents, scanning the columns in chunks (bounded memory). When nothing
-        is due, the next scan waits until the earliest due time (between 5 s and 1 min) instead of every 5 s."""
+        """The rescan_batch most overdue live documents whose re-scan is not running, scanning the columns in chunks
+        (bounded memory). When nothing is due, the next pass waits until the earliest due time (between rescan_refill_s
+        and 1 min) instead of every rescan_refill_s."""
+        t0 = time.perf_counter()
         n = self.cols.n
         fl = self.cols.c["flags"]
+        cap = self.rescan_batch
+        running = self._out_docs(now)
         best_d, best_k = np.zeros(0, np.int64), np.zeros(0, np.float64)
         earliest = None
         overdue = 0
@@ -1966,34 +2008,40 @@ class Store:
                 continue
             docs += s
             key = self.scan_priority(docs, now)
-            ok = key >= 0
-            overdue += int(ok.sum())
+            due = key >= 0
+            overdue += int(due.sum())                     # running re-scans still count as overdue (adaptive share)
+            ok = due & ~np.isin(docs, running, assume_unique=True) if len(running) else due
             if ok.any():
                 best_d = np.concatenate((best_d, docs[ok]))
                 best_k = np.concatenate((best_k, key[ok]))
-                if len(best_d) > 512:
-                    k = np.argpartition(-best_k, 512)[:512]
+                if len(best_d) > cap:
+                    k = np.argpartition(-best_k, cap)[:cap]
                     best_d, best_k = best_d[k], best_k[k]
-            if not ok.all():
-                m = int(self.due(docs[~ok]).min())
+            if not due.all():
+                m = int(self.due(docs[~due]).min())
                 earliest = m if earliest is None else min(earliest, m)
-            del docs, key, ok
+            del docs, key, due, ok
         order = np.argsort(best_k, kind="stable")                       # pop() takes the highest priority first
         self._due_cache = best_d[order].tolist()
         self.overdue_n = overdue
         self._due_at = now
-        wait = 5 if self._due_cache or earliest is None else min(max(earliest - now, 5), 60)
+        gap = self.rescan_refill_s
+        wait = gap if self._due_cache or earliest is None else min(max(earliest - now, gap), 60)
         self._due_next = now + wait
+        self.rescan_pass = {"ms": int((time.perf_counter() - t0) * 1000), "picked": len(self._due_cache), "at": int(now)}
 
     def next_refresh(self):
         """Torrent whose due time has passed (the most overdue first). Each state has its own frequency: alive 6 h,
-        weak 12 h, dead 3 days, not measured 30 min with exponential backoff."""
+        weak 12 h, dead 3 days, not measured 30 min with exponential backoff. The document is remembered as running
+        until its result (update_health), a defer_refresh or RESCAN_OUT_TTL."""
         with self.lock:
             now = time.time()
             for _ in range(2):
                 while self._due_cache:
                     d = self._due_cache.pop()
-                    if not self.cols.c["flags"][d] & F_DELETED and self.scan_priority(np.array([d]), now)[0] >= 0:
+                    if (d not in self._due_out and not self.cols.c["flags"][d] & F_DELETED
+                            and self.scan_priority(np.array([d]), now)[0] >= 0):
+                        self._due_out[d] = now
                         return self.cols.ih_hex(d)
                 if now < self._due_next:
                     return None
@@ -2013,6 +2061,7 @@ class Store:
             d = self.doc(ih)
             if d >= 0:
                 now = int(time.time())
+                self._due_out.pop(d, None)
                 self.cols.c["checked_at"][d] = now
                 self.wal.append({"t": "c", "ih": ih, "a": now})
 

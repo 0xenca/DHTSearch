@@ -442,6 +442,7 @@ function coverage(c, lv) {
       h("i", { style: `background:${col}` }), h("span", null, l), h("b", null, fmtNum(cv[k] || 0)), h("small", null, fmtDec(pct(k)) + " %")))),
     c.demand_per_h ? UI.note(`Needed ≈ ${fmtNum(c.demand_per_h)} scans/h to keep everything up to date · doing ≈ ${fmtNum(c.rate_per_h)}/h` +
       (lv.refresh_target != null ? ` · ${fmtNum(lv.refresh_target)} of ${fmtNum(lv.max_probes_now)} probe slots re-scan now (${fmtDec((lv.refresh_share_now || 0) * 100)} %: the share grows while scans are overdue)` : "") +
+      (lv.rescan_batch != null ? ` · ${fmtNum(lv.refresh_probes || 0)} re-scans running, ${fmtNum(lv.rescan_lined_up || 0)} lined up (up to ${fmtNum(lv.rescan_batch)} per pass every ${lv.rescan_refill_s} s; last pass ${fmtNum(lv.rescan_pass_ms || 0)} ms, ${fmtNum(lv.rescan_pass_picked || 0)} picked)` : "") +
       (c.light_scans ? ` · ${fmtNum(c.light_scans)} light tracker-only refreshes (batch scrape) of dead, quiet and unanswered torrents` : "")) : null,
     UI.note(`${fmtNum(c.last_24h)} torrents scanned in the last 24 h · ${fmtNum(c.done)} scans counted since 4.5. ` +
       "A scan looks the swarm up in the DHT (peers + a BEP 33 seeders estimate) and connects to the peers until the lookup ends (≥ 6 s); only peers that accept the connection count. " +
