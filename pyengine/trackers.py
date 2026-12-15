@@ -2,7 +2,8 @@
 
 Scrapes are batched: the probes started in the same tick ask each tracker in one packet (up to 70 hashes, like
 scraper.py). Announces (UDP only) return peers to connect to and are followed by "stopped" when the probe ends, so the
-tracker does not keep us as a peer. A tracker that fails 3 times in a row rests 10 minutes.
+tracker does not keep us as a peer. A tracker that fails 3 times in a row rests 10 minutes, then 1 h, then 6 h while it
+keeps failing (FAIL_STEPS); one answer brings it back to the first step.
 """
 import asyncio
 import random
@@ -19,7 +20,8 @@ PROTO = 0x41727101980
 TIMEOUT = 4.0
 CID_TTL = 55
 DNS_TTL = 3600
-FAIL_REST = (3, 600)
+FAIL_REST = 3                       # failures in a row before a rest
+FAIL_STEPS = (600, 3600, 21600)     # successive rests (s) while it keeps failing: 10 min, 1 h, 6 h
 BATCH = 70
 HTTP_THREADS = 4
 
@@ -29,14 +31,14 @@ class TrackerError(Exception):
 
 
 class _T:
-    __slots__ = ("url", "host", "port", "addr", "dns_at", "cid", "cid_at", "cid_fut", "fails", "rest_until")
+    __slots__ = ("url", "host", "port", "addr", "dns_at", "cid", "cid_at", "cid_fut", "fails", "rest_until", "rests")
 
     def __init__(self, url):
         u = urllib.parse.urlsplit(url)
         self.url, self.host, self.port = url, u.hostname, u.port
         self.addr, self.dns_at = None, 0.0
         self.cid, self.cid_at, self.cid_fut = None, 0.0, None
-        self.fails, self.rest_until = 0, 0.0
+        self.fails, self.rest_until, self.rests = 0, 0.0, 0
 
 
 class Client(asyncio.DatagramProtocol):
@@ -92,13 +94,14 @@ class Client(asyncio.DatagramProtocol):
         return t
 
     def _ok(self, t):
-        t.fails = 0
+        t.fails = t.rests = 0
 
     def _failed(self, t, now):
         t.fails += 1
         t.cid = None
-        if t.fails >= FAIL_REST[0]:
-            t.rest_until, t.fails = now + FAIL_REST[1], 0
+        if t.fails >= FAIL_REST:
+            t.rest_until, t.fails = now + FAIL_STEPS[min(t.rests, len(FAIL_STEPS) - 1)], 0
+            t.rests += 1
 
     async def _resolve(self, t):
         now = time.time()
@@ -228,16 +231,10 @@ class Client(asyncio.DatagramProtocol):
             pass
 
     async def _http_scrape(self, url, ihs):
-        u = urllib.parse.urlsplit(url)
-        path, _, last = u.path.rpartition("/")
-        if not last.startswith("announce"):
-            raise TrackerError("no scrape URL")
+        full = scrape_url(url, ihs)
         t = self._tr(url)
         if time.time() < t.rest_until:
             raise TrackerError("resting after repeated failures")
-        surl = urllib.parse.urlunsplit((u.scheme, u.netloc, path + "/" + last.replace("announce", "scrape", 1), u.query, ""))
-        sep = "&" if "?" in surl else "?"
-        full = surl + sep + "&".join("info_hash=" + urllib.parse.quote_from_bytes(ih) for ih in ihs)
         if self.pool is None:
             self.pool = ThreadPoolExecutor(HTTP_THREADS, thread_name_prefix="http-scrape")
         loop = asyncio.get_running_loop()
@@ -262,6 +259,17 @@ class Client(asyncio.DatagramProtocol):
             else:
                 out[ih] = (0, 0)
         return out
+
+
+def scrape_url(url, ihs):
+    """The HTTP scrape URL of an announce URL for these infohashes (bytes), or TrackerError (no "announce" in the path)."""
+    u = urllib.parse.urlsplit(url)
+    path, _, last = u.path.rpartition("/")
+    if not last.startswith("announce"):
+        raise TrackerError("no scrape URL")
+    surl = urllib.parse.urlunsplit((u.scheme, u.netloc, path + "/" + last.replace("announce", "scrape", 1), u.query, ""))
+    sep = "&" if "?" in surl else "?"
+    return surl + sep + "&".join("info_hash=" + urllib.parse.quote_from_bytes(ih) for ih in ihs)
 
 
 def _http_get(url, timeout):

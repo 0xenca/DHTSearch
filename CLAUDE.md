@@ -38,6 +38,9 @@ Never write public domains, deployment hosts/IPs, admin passwords or any other c
 - No dead code: remove functions/imports nothing calls (4.10.1 clean-up). Helpers only tests use say "used by tests" in their
   docstring; callbacks reached by name (`krpc` → `getattr(events, "dht_" + name)`, asyncio protocol methods) are not dead.
 - Develop on the branch the session names; no pull requests unless asked.
+- **`tests/test_static.py` must pass** (5.2.1, after 5.2.0 shipped a `NameError` at start): every global a function reads is
+  defined/imported/builtin, `from <own module> import X` and `<own module>.attr` exist. Ask the user to run at least this one
+  before a deploy when the full suite is not run.
 
 ## Running
 
@@ -47,8 +50,9 @@ python app.py --demo --port 8080       # synthetic data, no network: previews th
 python app.py --selftest               # engine self-test on 127.0.0.1 (pyengine.selftest: MSE, DHT, metadata, uTP, PEX)
 python tools.py info|upgrade --data DIR
 for t in tests/test_*.py; do python "$t" || echo "FAIL $t"; done   # no network (127.0.0.1 only); test_migration_perf ~3 min
+python tests/test_static.py            # seconds: undefined globals, missing own-module imports/attributes (nothing imported)
 ```
-Chromium + Playwright are useful to screenshot `--demo` (search, `/#stats`, `/torrent/<ih>`, light/dark, mobile).
+Chromium + Playwright screenshot `--demo` (`node docs/screenshots.js`: home, results, torrent page, stats, dark, mobile, admin).
 CI (`.github/workflows/tests.yml`) installs `requirements.txt` and runs every `tests/test_*.py` except `test_migration_perf.py`.
 
 ## Modules
@@ -58,7 +62,7 @@ CI (`.github/workflows/tests.yml`) installs `requirements.txt` and runs every `t
 | `app.py` | Flask app, routes (`/api/search`, `/api/torrent/<ih>`, `/api/stats`, `/api/history`, `/api/version`…), CLI flags, startup |
 | `shards.py` | The crawler (always, since 5.0): `ShardedCrawler` (coordinator thread in the main process: probe filling, adaptive share, telemetry, history points), `worker_main`, `RemoteStore` (store facade inside a worker), `Link` (batches/telemetry), `auto_workers`/`resolve_workers`/`worker_cfg`/`node_shard`, `is_global`/`known_peers`/`history_point` |
 | `pyengine/` | The crawler engine (4.9; the only one since 5.0; pure Python/asyncio, stdlib only): `bencode.py` (strict, bounded), `krpc.py` (DHT node, `Table`, `lookup`, BEP 42/51, uTP dispatch), `utp.py` (BEP 29: `Mux`, `UtpConn`, `listen`), `mse.py` (MSE/PE + RC4, `Stream`), `peerwire.py` (`Session`, `connect` (uTP/TCP race), `accept`, ut_metadata, ut_pex, seeder bits), `trackers.py` (`Client`: batched UDP/HTTP scrape, UDP announce/stopped), `engine.py` (`OwnEngine`, `Job`, `extract`), `selftest.py` (127.0.0.1 checks + `FakeSeeder`/`SimpleJob`/`make_torrent` for tests) |
-| `scraper.py` | Batch scrape thread (BEP 15 UDP, 70 hashes/packet): pre-scrape of pending hashes (promotion to `prio`) and light scan of dead/quiet/unanswered torrents |
+| `scraper.py` | Batch scrape thread (BEP 15 UDP, 70 hashes/packet): pre-scrape of pending hashes (promotion to `prio`) and light scan of dead/quiet/unanswered torrents; escalating rests, `healthy()` pool for magnets, `refresh_trackers()`, `test_tracker(url, ih)` (admin Test button) |
 | `sysload.py` | `CpuMeter` (process CPU, cores from affinity + cgroup quota) and `LoopBrake` (crawler loop work → probe factor) |
 | `store.py` | The data store: columns + slots + WAL + checkpoint, health application, refresh schedule (`due()`), analytics, backfills |
 | `colstore.py` | `COLUMNS`: hot fields as numpy arrays per document id; `state.bin` checkpoint (mmap copy-on-write; missing columns load as zeros) |
@@ -68,17 +72,19 @@ CI (`.github/workflows/tests.yml`) installs `requirements.txt` and runs every `t
 | `search.py` | Query parser/operators, filters, sorting, ranking, facets, related; works on whole columns |
 | `segindex.py` | Log-structured inverted index on disk (`data/index/`) |
 | `stats.py` | Persistent counters, history tiers (`raw` 10 s · 24 h, `m5` 5 min · 30 d), HyperLogLog, uptime runs / 30-day availability |
-| `admin.py`, `hiderules.py`, `aimod.py`, `peers.py` | Admin panel API (opened with Ctrl+Alt+A or `/#admin`) (incl. `/config`, `/config/reset`, `/password`, `/restart`), hide rules, AI moderation (local llama.cpp model), peers per torrent |
+| `admin.py`, `hiderules.py`, `aimod.py`, `peers.py` | Admin panel API (opened with Ctrl+Alt+A or `/#admin`) (incl. `/config`, `/config/reset`, `/password`, `/restart`, `/trackers`, `/trackers/test`; `restart_soon()` shared with the automatic compaction), hide rules, AI moderation (local llama.cpp model), peers per torrent |
 | `settings.py` | Panel settings: `SPEC` (type, range, group, apply, env, CLI dest), `check`/`consistency_problem`/`password_problem` (problems as values; the admin API returns these, never `str(exception)`) wrapped by `validate`/`check_consistency`/`set_password` (raise), `settings.json`, password hash, auto-tune log, `Manager` (effective values, live apply, update/reset, describe) |
 | `advisor.py` | Suggestions, forecast, scaling table and auto-tune from a snapshot dict (pure functions + `Advisor.tick` called by the memory guard thread) |
 | `memguard.py`, `memstat.py` | Memory budget enforcement and accounting |
-| `metalog.py`, `jsonio.py`, `textutil.py`, `trackers.py` | Immutable metadata log, JSON helpers, text/categories, default trackers |
+| `metalog.py`, `jsonio.py`, `textutil.py`, `trackers.py` | Immutable metadata log, JSON helpers, text/categories + `magnet_trackers` (pool set by `set_magnet_trackers`), default trackers + `DHT_SCRAPE_URL`, `tracker_problem`, `load_trackers_file`, `report` (admin Trackers rows) |
 | `verify.py` | Independent pure-Python seeder verification (scrape, announce, DHT, handshakes) |
 | `tools.py` | `info`, `upgrade`, `compact`, `settings`, `export-v3` maintenance commands |
-| `compact.py` | Compaction (4.12): rewrites meta.log/names.dat/state.bin/health.bin/health.strings without deleted docs (`compact`), admin request file run at start (`request`, `run_if_requested`), last report |
+| `compact.py` | Compaction (4.12): rewrites meta.log/names.dat/state.bin/health.bin/health.strings without deleted docs (`compact`), admin/auto request file run at start (`request(by=)`, `run_if_requested`), last report; automatic decision `auto_due`/`next_window` (5.2) |
+| `graves.py` | Tombstones (5.2): `Graves` (`add`, `get`, `count`, `merge`, `disk_bytes`), immutable sorted segments in `data/graves/`, mmap + bisection |
 | `migrate_es.py` | Import of ≤ 2.9 Spanish-format data |
 | `demo.py` | Synthetic activity for `--demo` (uses the real Store) |
-| `static/` | `common.js` (helpers `h()`, formatting, theme, version badge, **autoRefresh**, state labels), `app.js` (search + analytics), `torrent.js` (torrent page), `admin.js` (admin panel), `style.css` |
+| `static/` | Web interface (5.1, no build step): `core.js` (helpers, formats, icons, components `UI.*`, `Layers`, `plot`, `attachSuggest`, theme, version, **autoRefresh**), `search.js` (tab router + home + results + filters), `stats.js` (analytics), `torrent.js` (torrent page), `admin.js` (admin console), `ui.css` (the design system), `logo.svg`, `favicon.svg`, `index.html`, `torrent.html` |
+| `docs/` | README images (`docs/img/*.png`, `banner.svg`) and `screenshots.js` (Playwright on `--demo`); not copied by `install.sh` |
 
 ## Data directory (`data/`, never committed)
 
@@ -89,7 +95,9 @@ CI (`.github/workflows/tests.yml`) installs `requirements.txt` and runs every `t
 `autotune.jsonl`, `dht_own.bin` (worker 0) / `dht_own-<i>.bin` (worker i): bencoded node id + compact nodes; `worker_cfg` still names
 `state_file` `dht_state[-i].bin` and the engine replaces `dht_state` by `dht_own`. libtorrent's `dht_state*.bin` (≤ 4.12) are deleted by
 `tools.py upgrade` (`libtorrent_state_removed`).
-`compact.request` (admin asked for a compaction; run by `app.main` before the Store opens), `compact.last.json` (last report),
+`compact.request` (JSON `{at, by: admin|auto}`, an old bare number still reads; run by `app.main` before the Store opens), `compact.last.json`
+(last report or failed attempt, with `at`/`by`: the automatic compaction's 7-day gap reads it), `graves/` (tombstones, `seg-<ms>-<pid>-<seq>.bin`;
+`.tmp` left by a crash removed at start, an unreadable segment renamed `.broken`), `trackers.txt` (optional list, one URL per line),
 `.compact/` and `.precompact/` (only while compacting: new files / old files until verified, the latter kept with `--keep`).
 `history_h1.jsonl` belongs to ≤ 4.4 and is deleted.
 WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` light (batch-scrape) result.
@@ -100,12 +108,16 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   connection** (`cs` seeders / `cp` leechers that accepted the connection, `ci` peers connected at all).
 - Columns: `seeders`/`peers` = max across trackers (claims); `cseeds`/`cpeers`/`conf_at` = **reached by connecting** and when.
   A probe that reached nobody (`cs=cp=ci=0`) keeps confirmed figures younger than 24 h (`CONF_KEEP`).
-- Public API/UI: `seeders`/`peers` = confirmed; `claimed_seeders`/`claimed_peers` = trackers (`records.confirmed_view`).
+- Public API/UI: `seeders`/`peers` = confirmed; `claimed_seeders`/`claimed_peers` = DHT estimate / trackers (`records.confirmed_view`).
+  5.2: the BEP 33 estimate is a pseudo-tracker entry `{"u": "dht:bep33", "s", "l"}` in the breakdown `tr` (`trackers.DHT_SCRAPE_URL`; no
+  format change); the UI calls it "DHT estimate (BEP 33)" and claims "DHT / trackers claim". `magnet_trackers` skips it.
   Sorting, `seeders>`/`peers>` operators, min seeders, ranking, related, analytics top lists all use the confirmed columns.
-- States (`records.STATES`, codes are stored: append new ones at the end): alive (`cseeds>0`, re-scan 6 h), weak (`cpeers>0`,
-  12 h), claimed (trackers claim >0, nobody reached, 12 h, backed off by `miss`), quiet (trackers 0/0, 6 h, backed off by `miss`), dead (≥ 3 verified 0/0 scrapes ≥ 12 h
-  apart and no seeder reached, 3 d), unknown (never measured, 30 min with backoff). `store.states()` is the vectorized twin of
-  `records.health_state()`: keep both in step.
+- States (`records.STATES`, codes are stored: append new ones at the end; DHT first since 5.2): unknown (src none and no `conf_at`, 30 min
+  with backoff), alive (`cseeds>0`, re-scan 6 h), weak (`cpeers>0`, 12 h), claimed (`seeders`/`peers` > 0 = DHT estimate or trackers,
+  nobody reached, 12 h, backed off by `miss`), dead (`now − alive_at ≥ DEAD_AFTER` 7 d, `checked_at > alive_at`, `miss ≥ DEAD_MISS` 3;
+  3 d), else quiet (6 h, backed off by `miss`). `records.health_state(rec, now)` and the vectorized `store.states(docs, now=None)` must
+  stay identical (`tests/test_schedule.py`). The ≤ 5.1 dead flag bit (colstore bit 4) and `DEAD_MIN_*`/`dead_streak_entry` are gone;
+  `store.unanswered_run(hh)` only counts the unanswered run for unknown's backoff.
 - Scan visibility: `checked_at` = last scan, `store.due()` = next; search results carry `checked_at`/`next_check_at`;
   `checked:24h|week|old|never|overdue` filter + facet; analytics `checks` = buckets, state × freshness matrix, coverage
   (ok / soon / overdue / never); counters `health_checks`, `health_checks_reached`; history points `chk` and `overdue`.
@@ -127,6 +139,9 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
 - Batch scrape (`scraper.py`): `store.prescrape_candidates` marks `HashState.ps` = 1 (asked), `prescrape_result` sets 2 and enqueues in
   `prio`; `store.light_candidates` walks the catalogue with a cursor (≤ 4 chunks per call, one lap at most, rests 5 min after an
   empty lap); `store.update_light` → `_apply_light` (claims, health_at, src; never history, confirmed figures or checked_at).
+  5.2: a tracker that fails `FAIL_REST` 3 times rests `FAIL_STEPS` 10 min → 1 h → 6 h (also `pyengine/trackers.py`), one answer resets it;
+  `answered(now)` gates scrapes, `healthy(now)` (answer < `HEALTHY_S` 24 h) feeds `set_magnet_trackers(healthy=)` from `snapshot()`;
+  `refresh_trackers()` re-reads the list at once (live setting); snapshot rows carry `rest_until`, `ok_at`, `answering`, `since`.
 - `checks.demand_per_h` (Σ 3600 / interval), `rate_per_h`, `light_scans` in analytics; live: `refresh_share_now`, `refresh_target`,
   `max_probes_now`, `probe_timeout_now`, `cpu`, `cpu_pct`, `cpu_cores`, `loop_ms`, `cpu_brake`, `batch_scrape`.
 - Installer sizing (`detect_cores`, `suggest_sizing`, `in_range` between the `# --- sizing` markers, tested by
@@ -148,7 +163,12 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   the panel over `args` right after parsing (`SET.unit_values` keeps the unit's values for "reset" and the source column). A busy
   panel web port falls back to the unit's (`_can_listen`, note in the panel). After writing the unit, `install.sh` runs
   `tools.py settings reset` for the keys it manages (the unit carries them) and `clear-password` when a new password was given.
-- Apply: `live` via `Manager.apply_live` (crawler `apply_setting`, store `queue_max`, guard budget, `scraper_pps` hook),
+- Types: int/float/bool/str plus `list` (5.2, only `trackers`: list or comma/space string; every URL `trackers.tracker_problem`, no
+  duplicates, not empty, ≤ `TRACKERS_MAX` 40; problems as values). `probe_trackers` (bool, live, no `TS_*`: not an installer question),
+  `compact_auto_pct` (0–90, default 10) and `compact_hour` (0–23, default 4) are panel-only (dest None, `DEFAULTS`). The tracker list
+  source: panel > `--tracker` > `data/trackers.txt` > `DEFAULT_TRACKERS` (resolved in `app.main` before `unit_values`).
+- Apply: `live` via `Manager.apply_live` (crawler `apply_setting`, store `queue_max`, guard budget, `scraper_pps` hook; `trackers` →
+  `set_magnet_trackers(configured=)` + crawler (cfg message to every worker) + hook `scraper` `refresh_trackers()`),
   `restart` (pending until restart; `/api/admin/restart` only under systemd: SIGUSR1 → exit 75 → `Restart=on-failure`),
   `installer` (AI port/threads). `Manager.update` validates everything before saving anything. `mem_budget` ≤ half the memory limit.
 - Password: `admin_password.hash` (PBKDF2) wins over `TS_ADMIN_PASSWORD`; `admin._set_password_state` derives the session tag from it,
@@ -231,6 +251,14 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   and, for fetches, the metadata (+1/4/`health_window` s; `finish_at` capped at now + `health_window`) set `settle_at`; `_settled`
   ends the probe after `settle_at` only when nothing is queued/open and no lookup runs, or `SETTLE_MIN_S` 6 s since the start (5.0:
   before, the probe ended 1 s after the trackers, cutting connections still opening). Re-scans never shorten on metadata.
+  5.2: trackers are asked per probe only with `use_trackers` and `probe_trackers` (cfg, default False, live); the DHT lookup's end
+  sets `settle_at` = now + 1 (fetch and re-scan).
+- BEP 33 (5.2): `lookup(..., on_scrape=)` adds `scrape: 1` to get_peers and calls `on_scrape(BFsd, BFpe)` for 256-byte filters; the Job ORs
+  them (`bf_sd`/`bf_pe`), `dht_estimate()` = `krpc.bloom_estimate` of each (`bloom_add`: sha1(ip.packed), indices h0|h1<<8 and h2|h3<<8
+  mod 2048, bit 1 << (i % 8); `bloom_size` = log(c/m) / (k·log(1−1/m)), c = max(1, min(m−1, zeros))); `detail()` appends the
+  `dht:bep33` entry, `_report` takes the max with it and src "scrape" when trackers or BEP 33 answered. Counters `bep33_replies`,
+  `bep33_probes`. Server side: `_store(..., seed=)` keeps a seed as a negative time, `announce_peer` reads `seed`, get_peers with
+  `scrape=1` and values answers `_filters(ih)`. Advisor warns when `bep33_replies` stays 0 (uptime > 1 h, ≥ 100 scans/h).
   `nopeer_giveup`, `_fail_reason`, `meta_t_*`, one re-lookup after `RELOOKUP_S` without candidates.
   Peers are keyed by (ip, port); `cs` = seeders, `cp` = reached − seeders, `ci` = reached (distinct during the probe). Roles are decided
   at the end (`Session.seeder(num_pieces)`: have_all, full bitfield, lazy bitfield + have; without num_pieces `looks_seed_bits`).
@@ -257,6 +285,8 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   (`encryption` cfg: prefer | plain | require). `_open`: uTP SYN first (unless the address is in `job.no_utp`), TCP joins after
   `UTP_HEADSTART` 1 s or when uTP fails; first to connect wins; uTP that did not win = `on_transport(utp, False)` + `no_utp`. Counters
   `conn_<utp|tcp>_<ok|fail>` (outgoing), live `<kind>_ok`. `Stream.read_exactly` is safe to time out and retry (partial data stays buffered).
+  `Stream.write` drops writes when the writer `is_closing()` (5.2.1: asyncio logs every write to a lost TCP transport) and never
+  raises: `Job.meta_released` calls `_maybe_fetch` on OTHER sessions; a lost session ends at its next read.
 - Analytics card `conns` (`connsTable`): uTP/TCP ok/fail, incoming (TCP, uTP), PEX, scans reached/seeded, seeders per scan,
   fail_noconnect share. Engine `_stats`: `incoming_utp`, `utp_conns`, `utp_half_open`, `utp_retransmits`, `utp_syn_rejected`.
 - Tests: `tests/test_utp.py` (two Muxes on 127.0.0.1, lossy/reordering sendto, windows, FIN/linger, RESET, incoming limits, SYN
@@ -264,7 +294,7 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   nodes, engine thread with a `RemoteStore` (fetch, re-scan, PEX over uTP with num_pieces, incoming TCP and uTP), and a
   `ShardedCrawler` + real Store finding the seeder through the DHT). `--selftest` runs `pyengine.selftest.run()`.
 
-## Dead-torrent purge and compaction (4.12)
+## Dead-torrent purge, tombstones and compaction (4.12, 5.2)
 
 - Column `alive_at` (uint32, last COLUMNS entry) = last sign of life: `_ingest` (max(indexed, last_seen)), `add_hash` on an indexed doc
   (DHT sighting / announce), `_apply` when seeders/peers claimed > 0 or the detail has `cs`/`cp`/`ci`/`dht` > 0, `_apply_light` with
@@ -282,25 +312,61 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   (extras keep `conf_backfill`/`alive_backfill`); swaps files inside the data dir (old ones + WALs → `.precompact`); verifies with a new
   Store that `live_count` matches; any failure removes the new files (`REPLACED` + `MOVED_ONLY`) and restores. The index is rebuilt.
 - Admin: `GET /api/admin/compact` (estimate: deleted, reclaim_bytes, last report, requested, systemd), `POST` writes the request and
-  restarts (`_restart_soon`, systemd only). Overview card `#adm-disk`. `tools.py compact --data DIR [--keep]` (refuses while running).
+  restarts (`restart_soon`, systemd only). Overview card `#adm-disk`. `tools.py compact --data DIR [--keep]` (refuses while running).
   `install.sh` offers it when ≥ 10 % deleted (`TS_COMPACT`, one-shot like `TS_BACKUP`: no SPEC row), STAGE converting → converted.
-- Tests: `tests/test_purge.py`, `tests/test_compact.py`.
+- Tombstones (5.2, `graves.py`): `purge_dead` builds `Store._grave(d, now)` records (None for hidden, AI-hidden or blocked; peak = max of
+  `hh` cs and `cseeds`) and `graves.add()`s them **before** deleting the batch (OSError → log, nothing deleted, stop the pass); counters
+  `dead_life_s_<cat>`/`dead_n_<cat>` (alive_at − indexed_at) and history key `dpg` (`shards.history_point`). Record `REC` `<20sIIIIQIHBB108s`
+  = 160 B (ih, indexed/alive/purged/checked_at, size, files, peak, cat, name length, name ≤ 108 B cut on a UTF-8 boundary); segment =
+  `HEAD` `<8sQ` ("DHTGRAV1", count) + records sorted by ih, written streaming to `.tmp`, fsync, `os.replace`; > `MERGE_AT` 16 segments →
+  streaming heap merge (newest wins). No RAM per record (mmap + bisection). `Store.grave(ih)` = None when indexed, blocked or matched
+  by an active hide rule. `/api/torrent/<ih>`: no doc + grave → 410 `{"gone": true, ...}`; doc + grave → `rec["revived"]`; `save_torrent`
+  counts `revived`. Analytics `tombstones`; `tools.py info` counts them; `tools.py upgrade` creates `graves/` (`graves_dir_created`).
+  Compaction never touches `graves/`.
+- Automatic compaction (5.2): `app._flusher(..., every_10min=auto_compact)`; under `INVOCATION_ID` and not demo, `compact.auto_due(data_dir,
+  est, pct, hour, now, free)` → (bool, why): pct > 0, deleted share ≥ pct, local hour == `compact_hour`, ≥ `AUTO_GAP` 7 d since the last
+  attempt (`compact.last.json` `at`), no request pending, free disk ≥ `space_needed`; then `compact.request(by="auto")` +
+  `admin.restart_soon()`. `GET /compact` adds `revived`, `tombstones`, `auto` {pct, hour, next_at (`next_window`, systemd only)}.
+- Tests: `tests/test_purge.py`, `tests/test_compact.py`, `tests/test_graves.py`, `tests/test_bep33.py`.
 
-## Frontend conventions
+## Frontend conventions (5.1 interface)
 
+- **Files and load order.** `index.html`: `core.js`, `stats.js`, `search.js`, `admin.js`; `torrent.html`: `core.js`, `torrent.js`,
+  `admin.js`. Plain scripts sharing globals (no modules, no build). `core.js` must stay page-agnostic.
+- **Design system** = `ui.css` only, sections in order: tokens · base · primitives · components · chrome · home · results · stats ·
+  torrent · admin · responsive (960 px = rail/narrow switch, 640 px = phone, 1100 px = torrent side column). Tokens: `--paper --card
+  --sunk --rule --ink --ink-2..4 --accent --c1..c4` (chart series) `--st-<state>` (health colours) `--ok/warn/bad(-soft)`; the same
+  names for light and dark (`prefers-color-scheme` unless `html[data-theme]`; the dark block is repeated for both). BEM-like
+  classes (`block__elem`, `block--mod`), state classes `is-*`. Colour only for health and charts. System fonts (`--serif` headings
+  and figures, `--sans`, `--mono`): never load fonts or anything from a CDN. Base form rules use `:where()` so component rules win.
+  `[hidden]` is `display:none !important`.
+- **Components** (`UI` in core.js, return DOM nodes): `btn` (kinds primary/accent/ghost/quiet/danger/magnet, `sm`, `icon`, `href`),
+  `tag`, `state`, `role`, `panel`, `figure`, `field`, `select`, `toggle` (`.input`), `seg` (`.set`/`.btn`), `help` (`<details>`),
+  `alert`, `empty`, `note`, `table` (head items `string` or `[label, title, cls]`), `pager`, `toast`, `drawer`, `meter` (seeders
+  reached + "trackers say"), `seedsInline`, `bars`; plus `sourcesList`, `peerTable`, `plot` (SVG line/area chart with tooltip),
+  `legend`, `attachSuggest` (autocomplete on any input), `icon(name)` (inline SVG set `ICONS`, category icons by name).
+  `Layers` shows ONE drawer/rail at a time with the shared `.scrim` (Escape closes). Build new UI from these, not ad-hoc markup.
+- **Pages.** `body[data-tab]` (search/stats/admin, set by `setTab`) and `body[data-mode]` (home/results): the header search box is
+  hidden on home/stats/admin. Home (`buildHome`, `paintHome(st)` fed by the live pill's `/api/stats`) vs results (`isHome()`: no
+  query, no filter, no `browse`). URL params as before (incl. `LEGACY_CAT`) + `browse=1` (UI only, not sent to the API).
+  Results: `article.hit` cards, open ones in `openRows` (survive refreshes); refine rail `#facets` (off-canvas ≤ 960 px via
+  `Layers`); the rest of the filters in the drawer built by `buildFilters` (ids `f-*`) with the syntax list.
 - Auto-refresh is global and **off by default**: `<select id="auto-refresh">` + `#refresh-now` in the header of every page,
   stored in `localStorage.autoRefresh`; each page registers one handler with `autoRefresh.set(fn)` (search re-runs silently
-  keeping scroll and expanded rows and never while typing; analytics `loadStats`; torrent page repaints only the health cards;
+  keeping scroll and open cards and never while typing; analytics `loadStats`; torrent page repaints only the health cards;
   admin `window.onAdminRefresh`). Nothing else may poll on a timer.
-- Admin panel styles: `.adm-tabs`, `.adm-sg` + `.sev` (bad/warn/info), `.adm-fc`, `.adm-scale`, `.adm-set`, `.adm-help` (`<details>`).
-- Layout (4.11): full width (no `max-width` on `main`; `--pad`), one header bar with the search form inside (`#search-form` in
-  `.top`; hidden on the analytics/admin tabs via `body[data-tab]`, set by `setTab`; torrent.html has a plain GET form to `/?q=`),
-  `--top-h` = header height (ResizeObserver in common.js) for sticky table heads/toolbars. Search view: `.slayout` = `#facets`
-  side bar (≥ 1200 px, `:has()`) + `.smain` (summary, results, pager); ≤ 860 px the facets fold behind `#refine-toggle`.
-  One stylesheet, rules grouped by page; no override blocks at the end. Admin settings: one `table.adm-set` per group in `.adm-setgrid`.
+- Analytics: `SECTIONS` + `DEFS` in `stats.js`, cards built once (`makeCard`, `#card-<id>`) and repainted in place (not while
+  hovered); kinds: line, bars, top, life, coverage, matrix, workers, conns, dead (5.2: `deaths` line of `dpg`, `dead` = `deadTable`).
+  Range in `#range`, prefs in `localStorage.prefs`.
+- Admin console (`admin.js`): `.console` = side nav (`SUBTABS`, `localStorage.admSub`, `aria-selected`) + one `.console__pane`
+  per section; only the visible one loads/refreshes; settings refresh is skipped while the form has unsaved edits (`CFG.dirty`).
+  Settings: one `fieldset.setgroup` per group in `.setgrid`, rows `.setting`; a `list` setting shows a link to its own tab.
+  Trackers tab (5.2): `buildTrackers`/`loadTrackers`/`renderTrackers`, state `TRK = {data, draft, dirty, tests}`; saves through
+  `/api/admin/config` `{changes: {trackers}}`, "Back to the unit's list" = `/config/reset`; refresh skipped while `TRK.dirty`.
+- Torrent page (5.2): `api()` errors carry `e.data` (JSON body); a 410 with `gone` → `renderGone(g)` (dates, Find similar via
+  `similarQuery`); `rec.revived` → a "Back after N days" alert.
 - Admin access: Ctrl+Alt+A or the URL `/#admin` (phones): `setTab("admin")` without a session calls `window.askAdmin` (= `openLogin`),
-  admin.js opens the dialog when `/api/admin/me` says no session and the hash was `#admin`; torrent.html sends `#admin` to `/#admin`.
-  Nothing visible advertises the panel.
-- Results are a dense table (`resultsTable`/`resultRows` in `app.js`); expanded rows survive refreshes (`openRows`).
-- Analytics cards are built once (`DEFS` in `app.js`) and repainted in place; kinds: line, bars, top, life, coverage, matrix.
-- Same CSS variables for light and dark themes; compact overrides live at the end of `style.css`.
+  admin.js opens the dialog when `/api/admin/me` says no session and the hash was `#admin` (`window.INITIAL_HASH`); torrent.html
+  sends `#admin` to `/#admin`. Nothing visible advertises the panel.
+- README screenshots: `node docs/screenshots.js [--python PY] [--wait N]` (Playwright + Chromium; starts `--demo` on 127.0.0.1:8090
+  with a temporary data dir, writes `docs/img/*.png`, fails on console errors). Regenerate them when the UI changes visibly.

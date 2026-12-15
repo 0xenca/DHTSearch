@@ -49,6 +49,21 @@ for ih, d in zip(recs, due.tolist()):
 assert int(st.due(np.array([st.doc(claimed_3)]))[0]) == now - D + 2 * D
 print("miss counter and due() = records.refresh_due_at (with backoff): OK")
 
+# 5.2: "dead" comes from alive_at (no tracker streak): records.health_state(rec, now) = store.states(docs, now), due() too
+dd = mk(7, [(5 * 3600, 0, 0, 0), (4 * 3600, 0, 0, 0), (3 * 3600, 0, 0, 0)])           # 3 empty scans (miss 3)
+q2 = mk(8, [(4 * 3600, 0, 0, 0), (3 * 3600, 0, 0, 0)])                                # 2 empty scans (miss 2)
+for ih in (dd, q2):
+    st.torrents[ih]["alive_at"] = now - 8 * D
+both = {ih: st.torrents[ih] for ih in (dd, q2, alive_late, claimed_3)}
+bdocs = np.array([st.doc(ih) for ih in both])
+for t in (now, now - D, now - 8 * D + R.DEAD_AFTER - 1, now + 30 * D):
+    got = [R.STATES[c] for c in st.states(bdocs, t).tolist()]
+    assert got == [R.health_state(both[ih], t) for ih in both], (t, got)
+    assert st.due(bdocs, now=t).tolist() == [R.refresh_due_at(both[ih], t) for ih in both], t
+assert R.health_state(both[dd], now) == "dead" and R.health_state(both[q2], now) == "quiet"
+assert R.health_state(both[dd], now - 8 * D + R.DEAD_AFTER - 1) == "quiet", "less than 7 days without life"
+print("dead = 7 days without life + 3 empty scans; store.states = records.health_state at any time: OK")
+
 key = dict(zip(recs, st.scan_priority(docs, now).tolist()))
 assert abs(key[alive_late] - 1.0) < 0.01 and abs(key[claimed_late] - 0.5) < 0.01, key
 assert key[claimed_3] < 0 and key[weak_ok] < 0 and key[quiet_2] >= 0

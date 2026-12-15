@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 400" width="1280" height="400" role="img" aria-label="DHT Search — search what the swarm is sharing right now">
+  <defs>
+    <radialGradient id="glowA" cx="85%" cy="0%" r="70%">
+      <stop offset="0" stop-color="#4f46e5" stop-opacity=".16"/><stop offset="1" stop-color="#4f46e5" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowB" cx="0%" cy="100%" r="60%">
+      <stop offset="0" stop-color="#e0662b" stop-opacity=".12"/><stop offset="1" stop-color="#e0662b" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dots" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="1" fill="#1d1b18" fill-opacity=".09"/>
+    </pattern>
+    <linearGradient id="fade" x1="0" x2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset=".55" stop-color="#fff" stop-opacity="1"/>
+    </linearGradient>
+    <mask id="dotmask"><rect width="1280" height="400" fill="url(#fade)"/></mask>
+  </defs>
+  <rect width="1280" height="400" rx="28" fill="#f7f5f0"/>
+  <rect width="1280" height="400" rx="28" fill="url(#glowA)"/>
+  <rect width="1280" height="400" rx="28" fill="url(#glowB)"/>
+  <rect width="1280" height="400" rx="28" fill="url(#dots)" mask="url(#dotmask)"/>
+
+  <!-- swarm: a stylised DHT, peers reached in green, claimed ones dashed -->
+  <g transform="translate(965 200) scale(.9)" fill="none" stroke-linecap="round">
+    <g stroke="#1d1b18" stroke-opacity=".18" stroke-width="1.5">
+      <path d="M0 0 L-150 -95 M0 0 L-170 60 M0 0 L-40 140 M0 0 L120 120 M0 0 L190 10 M0 0 L110 -120 M0 0 L-20 -150"/>
+      <path d="M-150 -95 L-20 -150 L110 -120 L190 10 L120 120 L-40 140 L-170 60 Z"/>
+    </g>
+    <g stroke="#c2611f" stroke-opacity=".55" stroke-width="1.5" stroke-dasharray="4 6">
+      <path d="M190 10 L260 -60 M190 10 L270 80 M-170 60 L-250 120 M110 -120 L170 -175"/>
+    </g>
+    <g fill="#f7f5f0" stroke="#1d1b18" stroke-width="2">
+      <circle cx="-150" cy="-95" r="9"/><circle cx="-170" cy="60" r="9"/><circle cx="-40" cy="140" r="9"/>
+      <circle cx="120" cy="120" r="9"/><circle cx="190" cy="10" r="9"/><circle cx="110" cy="-120" r="9"/><circle cx="-20" cy="-150" r="9"/>
+    </g>
+    <g fill="#1b8a4a"><circle cx="-150" cy="-95" r="4.5"/><circle cx="120" cy="120" r="4.5"/><circle cx="110" cy="-120" r="4.5"/><circle cx="-40" cy="140" r="4.5"/></g>
+    <g fill="#f7f5f0" stroke="#c2611f" stroke-width="2" stroke-dasharray="3 3">
+      <circle cx="260" cy="-60" r="7"/><circle cx="270" cy="80" r="7"/><circle cx="-250" cy="120" r="7"/><circle cx="170" cy="-175" r="7"/>
+    </g>
+    <circle r="46" fill="#4f46e5" fill-opacity=".12"/>
+    <circle r="28" fill="#1f1d1a"/>
+    <circle r="11" fill="#8f8cff"/>
+  </g>
+
+  <!-- wordmark -->
+  <g transform="translate(88 92)">
+    <rect width="64" height="64" rx="18" fill="#1f1d1a"/>
+    <g transform="scale(2)" fill="none" stroke="#f4f1ea" stroke-width="1.7" stroke-linecap="round" opacity=".9">
+      <path d="M16 8.5 L8.5 21.5 L23.5 21.5 Z"/><path d="M16 8.5 V17 M8.5 21.5 L16 17 L23.5 21.5"/>
+    </g>
+    <g transform="scale(2)" fill="#f4f1ea"><circle cx="16" cy="8.5" r="2.7"/><circle cx="8.5" cy="21.5" r="2.7"/><circle cx="23.5" cy="21.5" r="2.7"/></g>
+    <circle transform="scale(2)" cx="16" cy="17" r="3.1" fill="#8f8cff"/>
+    <text x="86" y="45" font-family="Iowan Old Style, Charter, Palatino Linotype, Palatino, Georgia, serif" font-size="40" font-weight="600" fill="#1d1b18" letter-spacing="-0.8">DHT Search</text>
+  </g>
+  <text x="88" y="236" font-family="Iowan Old Style, Charter, Palatino Linotype, Palatino, Georgia, serif" font-size="50" font-weight="500" fill="#1d1b18" letter-spacing="-1.4">Search what the swarm</text>
+  <text x="88" y="294" font-family="Iowan Old Style, Charter, Palatino Linotype, Palatino, Georgia, serif" font-size="50" font-weight="500" fill="#1d1b18" letter-spacing="-1.4">is sharing <tspan fill="#4639c9" font-style="italic">right now.</tspan></text>
+  <text x="90" y="340" font-family="-apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif" font-size="18" fill="#4f4a42">A BitTorrent DHT crawler and search engine, in pure Python.</text>
+</svg>

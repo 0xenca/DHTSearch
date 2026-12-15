@@ -1,5 +1,5 @@
 """Admin panel settings (settings.py, admin API, tools.py settings, app port fallback). Run: python tests/test_settings.py"""
-import argparse, json, os, socket, subprocess, sys, tempfile, types
+import argparse, json, os, socket, subprocess, sys, tempfile, threading, types
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 sys.path.insert(0, ROOT)
 # the checks below run "outside systemd" (no restart from the panel); CI runners are systemd services themselves
@@ -225,4 +225,81 @@ s2 = socket.socket(); s2.bind(("127.0.0.1", 0)); free = s2.getsockname()[1]; s2.
 assert A._can_listen("127.0.0.1", free)
 s.close()
 print("web port busy -> fallback check: OK")
+
+# ---------------------------------------------------------------- 5.2: the tracker list (setting "trackers", Admin -> Trackers)
+import trackers as TR
+from textutil import _MAGNET_POOL
+U1, U2 = "udp://a.example:1337/announce", "http://b.example/announce"
+assert SET.SPEC["trackers"]["apply"] == "live" and SET.SPEC["trackers"]["env"] is None and SET.SPEC["trackers"]["dest"] == "tracker"
+assert SET.check("trackers", [U1, U2]) == ([U1, U2], None)
+assert SET.check("trackers", f" {U1}, {U2}\n") == ([U1, U2], None), "one string (tools.py settings set trackers=…)"
+for bad in ([], "", [U1, U1], ["ftp://x.example/announce"], ["udp://nohost.example/announce"], [1], {"a": 1},
+            ["udp://user:pw@a.example:1/announce"], ["udp://a.example:1/" + "x" * 300], ["udp://a.example:1/ann ounce"],
+            [f"udp://t{i}.example:1/announce" for i in range(TR.TRACKERS_MAX + 1)]):
+    v, err = SET.check("trackers", bad)
+    assert v is None and err.startswith("trackers:"), (bad, err)
+assert SET.check("probe_trackers", "on") == (True, None) and SET.SPEC["probe_trackers"]["apply"] == "live"
+assert SET.check("compact_auto_pct", 10) == (10, None) and SET.check("compact_hour", 24)[1]
+assert TR.tracker_problem(U1) is None and TR.tracker_problem("dht:bep33")
+# precedence: panel > --tracker > data/trackers.txt > built-in (app.main resolves the unit's list before the panel)
+ns = argparse.Namespace(tracker=[U1])
+assert SET.unit_values(ns) == {"trackers": [U1]}
+assert SET.apply_to_args(ns, {"trackers": [U2]}) == {"trackers": [U1]} and ns.tracker == [U2]
+dT = tempfile.mkdtemp()
+open(os.path.join(dT, "trackers.txt"), "w").write(f"# comment\n{U2}\n{U2}\nftp://bad/announce\n")
+assert TR.load_trackers_file(os.path.join(dT, "trackers.txt")) == [U2] and TR.load_trackers_file(os.path.join(dT, "no.txt")) is None
+# live: crawler, batch scrape and magnet links get the new list; reset goes back to the unit's
+class FakeScraper:
+    refreshed = 0
+    def refresh_trackers(self): self.refreshed += 1
+crT, scT = FakeCr(), FakeScraper()
+mgrT = SET.Manager(dT, {"trackers": [U1]}, {}, {"crawler": lambda: crT, "scraper": lambda: scT}, ai_unit={})
+assert mgrT.update({"trackers": [U2, U1]})["applied"] == ["trackers"]
+assert crT.got["trackers"] == [U2, U1] and scT.refreshed == 1 and _MAGNET_POOL["configured"] == [U2, U1]
+assert SET.load(dT) == {"trackers": [U2, U1]} and {r["key"]: r for r in mgrT.describe()}["trackers"]["type"] == "list"
+mgrT.reset(["trackers"])
+assert crT.got["trackers"] == [U1] and scT.refreshed == 2 and mgrT.effective("trackers") == [U1]
+print("tracker list: validation, precedence, live apply (crawler, batch scrape, magnets), reset: OK")
+
+# report: in use first; "silent" = asked for a day (or ≥ 20 failed probe scrapes) without an answer
+NOW = 10_000_000
+rows = TR.report([U1, U2], probe=[{"url": "udp://own.example:1/announce", "scrape_ok": 3, "scrape_fail": 0, "last_ok": NOW - 60}],
+                 batch=[{"url": U1, "ok": 0, "err": 40, "ok_at": 0, "since": NOW - 90000, "last_error": "no answer"},
+                        {"url": U2, "ok": 5, "err": 1, "ok_at": NOW - 100, "since": NOW - 90000}], now=NOW)
+by = {r["url"]: r for r in rows}
+assert [r["url"] for r in rows] == [U2, U1, "udp://own.example:1/announce"], rows
+assert by[U1]["silent"] and not by[U1]["answering"] and by[U1]["last_error"] == "no answer"
+assert by[U2]["answering"] and not by[U2]["silent"] and not by["udp://own.example:1/announce"]["in_use"]
+young = TR.report([U1], batch=[{"url": U1, "ok": 0, "err": 3, "ok_at": 0, "since": NOW - 600}], now=NOW)[0]
+assert not young["silent"], "added 10 minutes ago: not judged yet"
+print("tracker report (answering, silent, in use first): OK")
+
+# admin API: the list through /api/admin/config, /api/admin/trackers, and the Test button against a fake UDP tracker
+class OneTracker(threading.Thread):
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); self.sock.bind(("127.0.0.1", 0)); self.sock.settimeout(0.2)
+        self.url = "udp://127.0.0.1:%d/announce" % self.sock.getsockname()[1]
+        self.stop = False; self.start()
+    def run(self):
+        import struct
+        while not self.stop:
+            try:
+                data, addr = self.sock.recvfrom(2048)
+            except (socket.timeout, OSError):
+                continue
+            _cid, action, tx = struct.unpack(">QII", data[:16])
+            self.sock.sendto(struct.pack(">IIQ", 0, tx, 77) if action == 0 else struct.pack(">IIIII", 2, tx, 9, 1, 4), addr)
+ft = OneTracker()
+r = c.post("/api/admin/config", json={"changes": {"trackers": [ft.url, U2]}}).json
+assert r["ok"] and r["applied"] == ["trackers"] and cr4.got["trackers"] == [ft.url, U2]
+assert c.post("/api/admin/config", json={"changes": {"trackers": [U1, U1]}}).status_code == 400
+tj = c.get("/api/admin/trackers").json
+assert tj["in_use"] == [ft.url, U2] and tj["source"] == "panel" and tj["max"] == TR.TRACKERS_MAX and tj["rows"][0]["in_use"]
+r = c.post("/api/admin/trackers/test", json={"url": ft.url}).json
+assert r["ok"] and r["seeders"] == 9 and r["leechers"] == 4, r
+assert c.post("/api/admin/trackers/test", json={"url": "ftp://x/announce"}).status_code == 400
+assert A.app.test_client().get("/api/admin/trackers").status_code == 401
+ft.stop = True
+print("admin API: tracker list saved and validated, report, Test: OK")
 print("ALL OK (settings)")

@@ -1002,6 +1002,7 @@ def history_point(store, lv, now, probes, rprobes):
         "bq": c.get("bep51_queries", 0), "br": c.get("bep51_replies", 0),
         "verified": a["health_verified"],
         "chk": c.get("health_checks", 0), "overdue": a["checks"]["coverage"]["overdue"],
+        "dpg": c.get("dead_purged", 0),                     # 5.2: dead torrents removed (cumulative)
         "cpu": lv.get("cpu", 0), "cpu_cores": lv.get("cpu_cores", 0), "loop_ms": lv.get("loop_ms", 0),
         "mem_mb": lv["mem_mb"] if lv.get("mem_mb") is not None else (_own_mem_mb() or 0), "rprobes": rprobes,
         "workers": lv.get("workers_alive", 1), "dispatch_ms": lv.get("dispatch_ms", 0),

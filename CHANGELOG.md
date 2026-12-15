@@ -2,6 +2,64 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 5.2.1 — 2026-12-15
+
+- **Fix: the service did not start** (5.2.0): `compact.requested()` and `compact.last_report()` had been deleted by mistake, so
+  the compaction check at every start raised `NameError` (also the admin "Dead torrents and disk" card).
+- **Fix: bursts of "socket.send() raised exception."** in the log: after a peer reset a TCP connection, every later write of the
+  session (a burst of `ut_metadata` requests, or rejections of a peer's requests) made asyncio log a warning. `mse.Stream.write`
+  now drops writes to a connection that is closing; the session ends at its next read.
+- New `tests/test_static.py` (no dependency, runs in CI): every global name read by a function or a module body is defined,
+  and imports/attributes of the project's own modules exist, without importing anything.
+
+## 5.2.0 — 2026-12-15
+
+Health measured **DHT first**: most public trackers rarely answer, so probes no longer wait for them, and the dead torrents
+removed after 60 days leave a **tombstone** instead of a 404. No data conversion: 5.1 still reads the data.
+- **DHT scrape (BEP 33)**: every probe's `get_peers` asks `scrape=1`; the seed / peer Bloom filters of every node are OR-ed and
+  the estimate is stored as the pseudo-tracker `dht:bep33` in the per-source breakdown (same format: 5.1 shows it as one more
+  tracker). Our own DHT node keeps the `seed` flag of `announce_peer` and answers `BFsd`/`BFpe`. Counters `bep33_replies`,
+  `bep33_probes` (Analytics → connections card); the advisor warns when no node ever answered.
+- **Probes without trackers** by default (setting `probe_trackers`, live, off): the probe may end 1 s after the DHT lookup once
+  its connections settled (6 s at least), so scans are shorter. The batch scrape still uses trackers.
+- **Health states**: "claimed" = DHT estimate or trackers say > 0 and nobody was reached; **dead** = no sign of life for 7 days,
+  scanned since then and 3 scans in a row reaching nobody (`DEAD_AFTER`, `DEAD_MISS`), no longer "two trackers said 0/0". The
+  old dead flag bit is not written any more.
+- **Trackers editable in Admin → Trackers** (setting `trackers`, a list of ≤ 40 udp/http/https URLs, live): switch each one
+  on/off, add one, **Test** it (one scrape of a known hash), "Remove the silent ones" (no answer in 24 h), save, or go back to
+  the unit's list. Precedence panel > `--tracker` > `data/trackers.txt` > built-in list. The batch scrape rests a failing tracker
+  10 min → 1 h → 6 h and only scrapes with trackers that answer; magnet links carry the trackers that answered for the torrent,
+  then the healthy ones (or the configured list), ≤ 8.
+- **Tombstones** (`graves.py`, `data/graves/`): the purge writes one 160-byte record per removed torrent (name, size, files,
+  category, dates, most seeders reached) before deleting it; nothing is deleted if the write fails. No tombstone for torrents
+  hidden by rules, AI or the block list. `/api/torrent/<ih>` answers **410** with the tombstone and the torrent page shows
+  "removed" with "Find similar"; a torrent indexed again shows "back after N days" (counter `revived`).
+- **Automatic compaction** (settings `compact_auto_pct` 10 %, 0 = off, and `compact_hour` 4, live): under systemd, when deleted
+  documents reach the share at that hour, at most every 7 days (failed attempts count) and with enough free disk, the service asks
+  for a compaction and restarts. Admin → Overview shows the next window, tombstones and revived torrents.
+- **Analytics**: "Dead torrents removed" per day (history key `dpg`) and a "Dead torrents: how long they lived" card (removed, tombstones, back again,
+  average life by category). Texts say "DHT / trackers claim"; the DHT estimate shows as "DHT estimate (BEP 33)".
+- `tools.py info` counts tombstones; `tools.py upgrade` creates `data/graves/`.
+
+## 5.1.0 — 2026-12-15
+
+A new web interface, written from scratch (no change to the API, the data or the crawler):
+- **Design system** (`static/ui.css`): calm and editorial, light by default with a dark theme (system or header switch); colour is
+  kept for health states and charts. System fonts only (serif headings, sans text, mono hashes): nothing loaded from outside.
+- **Home**: a big search box with syntax examples, live figures of the index, a category mosaic, "Most seeded" and "Just indexed",
+  and how the measurement works. `?browse=1` lists the whole index without a query.
+- **Results**: cards with a health meter (seeders / leechers reached, "trackers say N" when they claim more), a refine rail on wide
+  screens (a sliding panel behind **Refine** on phones) and every other option in a **Filters** drawer with the search syntax. The
+  old "advanced options" toggle (`localStorage.advOpen`) is gone.
+- **Torrent page**: verdict, confirmed figures, 30-day chart, file tree with extension chips, "Who reports what", details and
+  similar torrents in a side column.
+- **Stats**: sections with a sticky table of contents, KPI cards and charts redrawn (total/rate, fitted axis, table view).
+- **Admin ("Control room")**: side navigation (a scrollable bar on phones), new login dialog, same features and API calls.
+- Files: `core.js` (helpers + components + charts), `search.js`, `stats.js`, `torrent.js`, `admin.js`, `ui.css`, `logo.svg`,
+  `favicon.svg`; `common.js`, `app.js` and `style.css` are removed (the installer's copy deletes them). `install.sh` does not copy
+  `docs/` (README images).
+- README: a public cover with screenshots, features and diagrams; every technical section kept, folded.
+
 ## 5.0.0 — 2026-12-14
 
 libtorrent is gone: the crawler always runs its own pure-Python engine (`pyengine/`) in worker processes, now with **uTP**

@@ -92,6 +92,35 @@ r3 = tr[t3.url]
 assert r3 not in bs._ready(time.time())
 print("parallel round, max across trackers, connection ids, errors, rest: OK")
 
+# --- 5.2: rests grow while a tracker keeps failing (10 min, 1 h, 6 h); one answer resets them; answering ones -> magnets
+x = SC.Tracker("udp://x.example:1/announce")
+steps = []
+for _ in range(4):
+    for _ in range(SC.FAIL_REST):
+        x.failed(1000.0, "timeout")
+    steps.append(x.rest_until - 1000.0)
+assert steps == [600, 3600, 21600, 21600], steps
+x.answered(2000.0)
+assert x.rests == 0 and x.fails == 0 and x.healthy(2000.0 + 3600) and not x.healthy(2000.0 + SC.HEALTHY_S + 1)
+from textutil import _MAGNET_POOL, magnet_trackers
+snap = bs.snapshot()
+assert snap["answering"] == 2 and set(_MAGNET_POOL["healthy"]) == {t1.url, t2.url}, snap
+row = {r["url"]: r for r in snap["trackers"]}
+assert row[t1.url]["answering"] and not row[t3.url]["answering"] and row[t3.url]["rest_until"] > 0 and row[t1.url]["since"] > 0
+mt = magnet_trackers({"hd": None, "trackers": ["udp://own.example:1/announce"]})
+assert mt[:2] == _MAGNET_POOL["healthy"][:2] and mt[-1] == "udp://own.example:1/announce" and len(mt) <= 8
+print("escalating rests, answering trackers in magnets: OK")
+
+# --- 5.2: the admin panel's "Test" (one scrape, UDP)
+r = SC.test_tracker(t2.url, H(1), timeout=1.0)
+assert r["ok"] and r["seeders"] == 25 and r["leechers"] == 1 and r["ms"] >= 0 and r["error"] is None, r
+r = SC.test_tracker(t3.url, H(1), timeout=0.5)
+assert not r["ok"] and "no answer" in r["error"], r
+r = SC.test_tracker(t4.url, H(1), timeout=0.5)
+assert not r["ok"] and "go away" in r["error"], r
+assert not SC.test_tracker("ftp://x.example/announce", H(1))["ok"]
+print("tracker test (ok, silent, error, bad scheme): OK")
+
 # --- packets per second per tracker
 bs2 = SC.BatchScraper(st, lambda: [t1.url], pps=2, timeout=0.5); bs2._sync()
 n0 = t1.scrapes

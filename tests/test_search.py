@@ -61,7 +61,7 @@ assert ids(q("files>100")) == [H(10)] and set(ids(q("files:20..40"))) == {H(11)}
 assert len(ids(q("age<1h"))) == 11 and ids(q("age>1d")) == [] and len(ids(q("indexed:24h"))) == 11
 assert ids(q(f"hash:{H(6)[:10]}")) == [H(6)] and ids(q(f"hash:{H(6)}")) == [H(6)]
 assert set(ids(q("ubuntu alive:yes"))) == {H(1), H(2)}, ids(q("ubuntu alive:yes"))
-# H(11): measured 0 by ONE tracker -> "quiet", NOT yet "dead" (a tracker that does not know the torrent also answers 0)
+# H(11): measured 0, life seen today (indexed now) -> "quiet", NOT "dead" (that takes 7 days without any sign of life)
 assert ids(q("health:dead")) == [] and ids(q("health:quiet")) == [H(11)], (ids(q("health:dead")), ids(q("health:quiet")))
 assert H(10) in ids(q("health:unverified")) and H(10) in ids(q("health:unknown")) and H(10) not in ids(q("health:dead"))
 assert set(ids(q("health:alive"))) >= {H(1), H(2), H(3)} and H(11) not in ids(q("health:alive"))
@@ -105,37 +105,42 @@ assert g["seeders"] == 500 and g["peers"] == 250, "without a breakdown the confi
 st.update_health(H(10), 7, 2, "swarm"); assert st.get(H(10))["health_src"] == "swarm" and q("health:verified")["total"] >= 10 - 1
 print("verified health / history: OK")
 
-# --- states: "dead" requires repeated confirmation by several trackers
-from records import apply_health, health_state, refresh_due_at, REFRESH_INTERVAL
+# --- states (5.2, DHT first): "dead" = no sign of life for DEAD_AFTER, scanned after it, the last DEAD_MISS scans reached nobody
+from records import apply_health, health_state, refresh_due_at, REFRESH_INTERVAL, DEAD_AFTER, DEAD_MISS, state_interval
 import store as ST
 rec = st.torrents[H(11)]; rec["hh"] = []; rec["health_src"] = "none"; rec["seeders"] = rec["peers"] = 0
+rec["cseeds"] = rec["cpeers"] = rec["conf_at"] = rec["checked_at"] = rec["miss"] = 0
+assert health_state(rec) == "unknown", "never measured"
 nowt = int(time.time())
-def meas(at, s_, p_, src, n): apply_health(rec, s_, p_, at, src, n)
-meas(nowt - 30 * 3600, 0, 0, "scrape", 1); assert health_state(rec) == "quiet"            # 1 tracker: not enough
-meas(nowt - 20 * 3600, 0, 0, "scrape", 3); meas(nowt - 10 * 3600, 0, 0, "scrape", 3)
-assert health_state(rec) == "quiet", "the streak with 1 tracker does not count: only 2 valid measurements"
-meas(nowt - 1 * 3600, 0, 0, "scrape", 2)
-assert health_state(rec) == "dead" and refresh_due_at(rec) == rec["health_at"] + REFRESH_INTERVAL["dead"]
+rec["alive_at"] = nowt - 10 * 86400                                                        # last sign of life 10 days ago
+DT = lambda cs, cp, ci, dht=0, at=nowt: {"at": at, "tr": [], "cs": cs, "cp": cp, "ci": ci, "dht": dht, "md": 0}
+for k in range(DEAD_MISS - 1):
+    apply_health(rec, 0, 0, nowt - (5 - k) * 3600, "swarm", 0, DT(0, 0, 0))
+assert rec["miss"] == DEAD_MISS - 1 and health_state(rec, nowt) == "quiet", "2 empty scans: not dead yet"
+apply_health(rec, 0, 0, nowt - 3600, "swarm", 0, DT(0, 0, 0))
+assert health_state(rec, nowt) == "dead" and refresh_due_at(rec, nowt) == rec["checked_at"] + REFRESH_INTERVAL["dead"]
+assert health_state(rec, rec["alive_at"] + DEAD_AFTER - 1) == "quiet", "less than 7 days without life: quiet"
 assert H(11) in ids(q("health:dead"))
-meas(nowt, 0, 3, "scrape", 2); assert health_state(rec) == "claimed"                      # trackers claim peers, nobody reached
-DT = lambda cs, cp, ci: {"at": nowt, "tr": [], "cs": cs, "cp": cp, "ci": ci, "dht": 0, "md": 0}
-apply_health(rec, 0, 3, nowt + 1, "scrape", 2, DT(0, 3, 3)); assert health_state(rec) == "weak"   # leechers reached: resucita
-apply_health(rec, 4, 3, nowt + 2, "scrape", 2, DT(2, 3, 5)); assert health_state(rec) == "alive"
-apply_health(rec, 4, 3, nowt + 3, "scrape", 2, DT(0, 0, 0))                                       # reached nobody at all…
+apply_health(rec, 0, 0, nowt, "swarm", 0, DT(0, 0, 0, dht=4))                              # DHT addresses = a sign of life
+assert rec["alive_at"] == nowt and health_state(rec, nowt + 3600) == "quiet"
+meas = lambda at, s_, p_: apply_health(rec, s_, p_, at, "scrape", 1, DT(0, 0, 0, at=at))
+meas(nowt + 10, 0, 3); assert health_state(rec) == "claimed"                               # BEP 33 / trackers claim peers, nobody reached
+apply_health(rec, 0, 3, nowt + 11, "scrape", 2, DT(0, 3, 3)); assert health_state(rec) == "weak"   # leechers reached
+apply_health(rec, 4, 3, nowt + 12, "scrape", 2, DT(2, 3, 5)); assert health_state(rec) == "alive"
+apply_health(rec, 4, 3, nowt + 13, "scrape", 2, DT(0, 0, 0))                                       # reached nobody at all…
 assert health_state(rec) == "alive" and rec["cseeds"] == 2, "…figures confirmed < 24 h ago are kept"
 apply_health(rec, 4, 3, nowt + 90000, "scrape", 2, DT(0, 0, 0))
-assert health_state(rec) == "claimed" and rec["cseeds"] == 0, "after 24 h an empty probe does count"
-rec2 = st.torrents[H(9)]; rec2["hh"] = []; rec2["health_src"] = "scrape"; rec2["seeders"] = rec2["peers"] = 0
-rec2["cseeds"] = rec2["cpeers"] = 0
-for k in range(3): apply_health(rec2, 0, 0, nowt - k * 3600, "scrape", 4)               # 3 measurements but only within 2 h
-assert health_state(rec2) == "quiet", "needs ≥ 12 h of spacing"
+assert health_state(rec, nowt + 90000) == "claimed" and rec["cseeds"] == 0, "after 24 h an empty probe does count"
 rec3 = st.torrents[H(8)]; rec3["hh"] = []; rec3["seeders"] = rec3["peers"] = 0; rec3["health_src"] = "swarm"
-rec3["cseeds"] = rec3["cpeers"] = rec3["conf_at"] = 0
-assert health_state(rec3) == "unknown", "a zero without a tracker response is not evidence"
-# exponential backoff for what cannot be measured
-rec3["health_at"] = nowt; ivs = []
-for k in range(12): apply_health(rec3, 0, 0, nowt + k, "swarm", 0); rec3["health_at"] = rec3["checked_at"] = nowt; ivs.append(refresh_due_at(rec3) - nowt)
-assert ivs[0] == 1800 * 2 and ivs[-1] == 3 * 86400 and all(b >= a for a, b in zip(ivs, ivs[1:])), ivs
+rec3["cseeds"] = rec3["cpeers"] = rec3["conf_at"] = rec3["miss"] = 0; rec3["alive_at"] = nowt
+apply_health(rec3, 0, 0, nowt, "swarm", 0, DT(0, 0, 0))
+assert health_state(rec3, nowt) == "quiet", "scanned, nobody reached, nothing claimed: quiet (life seen today)"
+# back-off of empty scans: 6 h, 12 h, 24 h, 48 h
+ivs = []
+for k in range(1, 6):
+    apply_health(rec3, 0, 0, nowt + k, "swarm", 0, DT(0, 0, 0)); rec3["alive_at"] = nowt + k
+    ivs.append(refresh_due_at(rec3, nowt + k) - rec3["checked_at"])
+assert ivs == [state_interval("quiet", m) for m in range(2, 7)] and ivs[-1] == 8 * 6 * 3600, ivs
 print("states alive/weak/claimed/quiet/dead/unknown, confirmed figures kept after an empty probe, backoff: OK")
 
 # --- 4.5: confirmed figures through the store, "claimed", periodic scans (checked:)

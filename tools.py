@@ -98,6 +98,13 @@ def info(dst):
             hl = int.from_bytes(f.read(8), "little")
             hdr = json.loads(f.read(hl))
         out["checkpoint"] = {"documents": hdr["n"], "live": int((hdr.get("index") or [0, 0, hdr["n"]])[2]), "saved_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(hdr.get("saved_at", 0)))}
+    if os.path.isdir(os.path.join(dst, "graves")):
+        from graves import Graves
+        g = Graves(dst)
+        try:
+            out["tombstones"] = {"count": g.count(), "segments": len(g.segs), "mb": round(g.disk_bytes() / 1e6, 1)}
+        finally:
+            g.close()
     return out
 
 
@@ -142,6 +149,7 @@ def export_v3(dst, apply, legacy_categories=False):
 def upgrade(dst, quiet=False):
     """Brings a data directory up to this version, offline (service stopped). Everything is idempotent:
       · <= 3.x journal -> 4.x files (as on the first start)
+      · 5.2: data/graves/ (tombstones of purged dead torrents) created
       · 5.0: libtorrent's DHT state files (dht_state.bin, dht_state-<i>.bin) removed: the engine keeps dht_own[-<i>].bin
       · 4.12: last sign of life of every torrent (alive_at, for the dead-torrent purge; header alive_backfill = 1)
       · 4.5: confirmed seeders/peers of every torrent from its latest breakdown in health.bin (state.bin header gets
@@ -155,6 +163,9 @@ def upgrade(dst, quiet=False):
     for n in old_lt:
         os.remove(os.path.join(dst, n))
     rep["libtorrent_state_removed"] = len(old_lt)
+    gdir = os.path.join(dst, "graves")
+    rep["graves_dir_created"] = not os.path.isdir(gdir)
+    os.makedirs(gdir, exist_ok=True)
     from store import Store
     t0 = time.time()
     st = Store(dst, index_background=False, indexing=False, session=False)

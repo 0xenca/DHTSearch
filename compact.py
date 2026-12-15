@@ -16,6 +16,10 @@ result is opened and checked, and only then is .precompact deleted (kept with ke
 back. Needs free disk for the live part of those files. Offline only (the service stopped):
   · python tools.py compact --data DIR      (install.sh offers it)
   · Admin → Overview → "Compact": writes DATA/compact.request and restarts; app.main runs it before opening the data.
+  · 5.2, automatic (settings compact_auto_pct / compact_hour, under systemd): app._flusher asks auto_due() every ~10 min;
+    when the deleted share reaches the threshold, at the configured local hour, ≥ AUTO_GAP 7 days after the last attempt
+    (compact.last.json `at`, failures and "nothing to compact" included) and with enough free disk, it requests a
+    compaction and restarts the service like the admin button.
 """
 import json
 import logging
@@ -35,12 +39,23 @@ REPLACED = ("meta.log", "names.dat", "state.bin", "health.bin", "health.strings"
 MOVED_ONLY = ("state.bin.prev", "hidden.json", "index")          # moved aside, not rewritten
 SLOTS_PER_READ = 1024                                              # health.bin read 1 MiB at a time
 SPARE = 64 << 20
+AUTO_GAP = 7 * 86400                                               # automatic: at most one attempt a week
 
 
-def request(data_dir):
-    """The admin panel's "Compact": done at the next start (app.main -> run_if_requested)."""
+def request(data_dir, by="admin"):
+    """The admin panel's "Compact" (or the automatic one, by="auto"): done at the next start (app.main ->
+    run_if_requested)."""
     with open(os.path.join(data_dir, REQUEST), "w") as f:
-        f.write(str(int(time.time())))
+        json.dump({"at": int(time.time()), "by": by}, f)
+
+
+def _requested_by(data_dir):
+    try:
+        with open(os.path.join(data_dir, REQUEST), encoding="utf-8") as f:
+            v = json.load(f)
+        return v.get("by", "admin") if isinstance(v, dict) else "admin"      # ≤ 5.1 wrote a bare timestamp
+    except (OSError, ValueError):
+        return "admin"
 
 
 def requested(data_dir):
@@ -55,22 +70,67 @@ def last_report(data_dir):
         return None
 
 
+def space_needed(data_dir, live, documents):
+    """Free disk a compaction needs: the live share of the rewritten files + SPARE."""
+    return int(sum(_size(os.path.join(data_dir, x)) for x in REPLACED) * (live / max(documents, 1))) + SPARE
+
+
+def auto_due(data_dir, est, pct, hour, now=None, free=None):
+    """(True, why) when the automatic compaction should be requested now, else (False, why). est = Store.compact_estimate()."""
+    now = time.time() if now is None else now
+    n, deleted = int(est.get("documents") or 0), int(est.get("deleted") or 0)
+    if not pct or pct <= 0:
+        return False, "off"
+    if requested(data_dir):
+        return False, "already requested"
+    if not n or deleted * 100 < pct * n:
+        return False, f"{deleted:,} of {n:,} deleted: below {pct} %"
+    if time.localtime(now).tm_hour != int(hour):
+        return False, f"waiting for {int(hour):02d}:00"
+    last = int((last_report(data_dir) or {}).get("at") or 0)
+    if now - last < AUTO_GAP:
+        return False, "less than 7 days since the last attempt"
+    need = space_needed(data_dir, n - deleted, n)
+    free = shutil.disk_usage(data_dir).free if free is None else free
+    if free < need:
+        return False, f"not enough free disk ({need >> 20} MB needed)"
+    return True, f"{deleted:,} of {n:,} torrents deleted (≥ {pct} %)"
+
+
+def next_window(data_dir, est, pct, hour, now=None):
+    """Epoch from which an automatic compaction may start (for the admin panel), or None (off, or below the threshold)."""
+    now = time.time() if now is None else now
+    n, deleted = int(est.get("documents") or 0), int(est.get("deleted") or 0)
+    if not pct or pct <= 0 or not n or deleted * 100 < pct * n:
+        return None
+    t = max(now, int((last_report(data_dir) or {}).get("at") or 0) + AUTO_GAP)
+    for day in range(3):                                  # today's window if it has not passed, else the next day's
+        lt = time.localtime(t + day * 86400)
+        start = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, int(hour), 0, 0, 0, 0, -1))
+        if t < start + 3600:
+            return int(max(start, t))
+    return None
+
+
 def run_if_requested(data_dir):
     """At the service start, before the Store opens: runs a requested compaction. Never raises (the service must start
     with whatever data is there); the request is removed either way, the outcome goes to compact.last.json."""
     if not requested(data_dir):
         return None
+    by = _requested_by(data_dir)
     try:
         os.remove(os.path.join(data_dir, REQUEST))
     except OSError:
         pass
-    log.info("compaction requested from the admin panel: starting (the web answers when it is done)")
+    log.info("compaction requested (%s): starting (the web answers when it is done)",
+             "automatic" if by == "auto" else "admin panel")
     try:
         rep = compact(data_dir)
     except Exception as e:                                  # the data is back as it was (see compact)
         log.exception("compaction failed")
         rep = {"result": "failed", "error": type(e).__name__, "at": int(time.time())}
-        _save_last(data_dir, rep)
+    rep["by"] = by
+    _save_last(data_dir, rep)
     return rep
 
 
@@ -142,7 +202,7 @@ def compact(data_dir, keep=False, progress=None):
             rep.update(result="nothing to compact (no deleted torrents)", at=int(time.time()))
             _save_last(data_dir, rep)
             return rep
-        need = int(sum(_size(os.path.join(data_dir, x)) for x in REPLACED) * (m / max(n_old, 1))) + SPARE
+        need = space_needed(data_dir, m, n_old)
         free = shutil.disk_usage(data_dir).free
         if free < need:
             raise OSError(f"not enough free disk: {need >> 20} MB needed, {free >> 20} MB free")

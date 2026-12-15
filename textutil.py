@@ -6,6 +6,7 @@ from collections import Counter
 from urllib.parse import quote, urlsplit
 
 from packing import hd_tracker_urls, unpack_hd
+from trackers import DHT_SCRAPE_URL
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _ALNUM_SPLIT = re.compile(r"\d+|[a-z]+")
@@ -195,14 +196,27 @@ def health_brief(rec):
                     "e": t.get("e") or ("" if "s" in t else "no response")} for t in d.get("tr") or []]}
 
 
-def magnet_trackers(rec, limit=20):
-    """Trackers for the magnet link: first those that ANSWERED in the latest measurement (most seeders first), then the
-    rest of the queried ones, and finally the torrent's own. (Previously only the torrent's own were used, and those almost
-    never arrive via DHT: the magnet had no &tr= at all, so the client relied on DHT alone while seeders were being counted
-    on the trackers.)"""
-    tr = hd_tracker_urls(rec.get("hd"))                    # [(url, seeders, answered)]
+MAGNET_TRACKERS = 8
+_MAGNET_POOL = {"healthy": [], "configured": []}   # set by the app (list in use) and the batch scrape (answering ones)
+
+
+def set_magnet_trackers(healthy=None, configured=None):
+    """Trackers magnet links add after the ones that answered for that torrent: those the batch scrape found answering
+    in the last 24 h (best first) or, while there are none, the list in use (Admin -> Trackers)."""
+    if healthy is not None:
+        _MAGNET_POOL["healthy"] = list(healthy)[:MAGNET_TRACKERS]
+    if configured is not None:
+        _MAGNET_POOL["configured"] = list(configured)[:MAGNET_TRACKERS]
+
+
+def magnet_trackers(rec, limit=MAGNET_TRACKERS):
+    """Trackers for the magnet link (≤ limit): first those that ANSWERED in the latest measurement (most seeders first),
+    then the trackers the batch scrape finds answering (else the list in use), and finally the torrent's own. The DHT's own estimate (BEP 33,
+    stored like a tracker) is not a tracker and never goes into a magnet."""
+    tr = [t for t in hd_tracker_urls(rec.get("hd")) if t[0] != DHT_SCRAPE_URL]      # [(url, seeders, answered)]
     ok = sorted((t for t in tr if t[2]), key=lambda t: -(t[1] or 0))
-    urls = [t[0] for t in ok] + [t[0] for t in tr] + list(rec.get("trackers") or [])
+    pool = _MAGNET_POOL["healthy"] or _MAGNET_POOL["configured"]
+    urls = [t[0] for t in ok] + pool + list(rec.get("trackers") or [])
     out = []
     for u in urls:
         if u and u != "?" and u not in out:

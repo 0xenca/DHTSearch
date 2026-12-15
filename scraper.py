@@ -12,9 +12,13 @@ UDP packet per 70 torrents, so this thread does two cheap jobs with it, in its o
      health_at and source; no history entry and no confirmed figures. A claimed torrent whose trackers went from 0 to a
      swarm gets its miss count reset, so it is scanned with connection again soon.
 
-Politeness: at most `pps` packets per second to EACH tracker (default 2), only UDP trackers that answer scrapes
-(the crawler's tracker statistics), a tracker that fails 3 rounds in a row rests 10 minutes. Connection ids are
-renewed every minute as BEP 15 asks. Memory: one batch of 70 at a time, no queues of its own.
+Politeness: at most `pps` packets per second to EACH tracker (default 2), only the UDP trackers of the list in use
+(Admin -> Trackers, setting `trackers`; re-read every minute). A tracker that fails 3 rounds in a row rests 10 minutes,
+then 1 h, then 6 h while it keeps failing (FAIL_STEPS), so trackers that never answer cost almost nothing; one answer
+brings it back. Connection ids are renewed every minute as BEP 15 asks. Memory: one batch of 70 at a time, no queues.
+
+The trackers that answered in the last 24 h (HEALTHY_S) go into magnet links (textutil.set_healthy_trackers) and are
+marked in the admin panel; `test_tracker` is the panel's "Test" button (one scrape, short timeout).
 """
 import logging
 import random
@@ -25,12 +29,16 @@ import threading
 import time
 import urllib.parse
 
+from textutil import set_magnet_trackers
+
 log = logging.getLogger("scraper")
 
 BATCH = 70                  # infohashes per scrape packet (BEP 15 allows ~74 in a 1500-byte datagram)
 CID_TTL = 55                # s a connection id is used (BEP 15: valid for 1 minute)
 TIMEOUT = 3.0               # s waiting for the answers of one round
-FAIL_REST = (3, 600)        # after 3 failed rounds in a row a tracker rests 10 minutes
+FAIL_REST = 3               # failed rounds in a row before a rest
+FAIL_STEPS = (600, 3600, 21600)   # successive rests (s) while it keeps failing: 10 min, 1 h, 6 h
+HEALTHY_S = 86400           # a tracker that answered within this many seconds is "answering" (magnets, admin panel)
 DNS_TTL = 3600
 MIN_SCRAPE_RATE = 0.2       # a tracker whose scrapes (crawler stats, ≥ 50 tries) succeed less than this is not used
 PROTO = 0x41727101980
@@ -63,7 +71,7 @@ def parse_scrape(data, n):
 
 class Tracker:
     __slots__ = ("url", "host", "port", "addr", "dns_at", "sock", "cid", "cid_at", "fails", "rest_until",
-                 "ok", "err", "last_error", "next_at")
+                 "ok", "err", "last_error", "next_at", "ok_at", "rests", "since")
 
     def __init__(self, url):
         u = urllib.parse.urlsplit(url)
@@ -74,6 +82,7 @@ class Tracker:
         self.ok = self.err = 0
         self.last_error = ""
         self.next_at = 0.0
+        self.ok_at, self.rests, self.since = 0.0, 0, 0.0
 
     def resolve(self, now):
         if self.addr is None or now - self.dns_at > DNS_TTL:
@@ -100,8 +109,17 @@ class Tracker:
         self.fails += 1
         self.last_error = str(why)[:120]
         self.cid = None
-        if self.fails >= FAIL_REST[0]:
-            self.rest_until, self.fails = now + FAIL_REST[1], 0
+        if self.fails >= FAIL_REST:
+            self.rest_until, self.fails = now + FAIL_STEPS[min(self.rests, len(FAIL_STEPS) - 1)], 0
+            self.rests += 1
+
+    def answered(self, now):
+        self.ok += 1
+        self.fails = self.rests = 0
+        self.ok_at = now
+
+    def healthy(self, now):
+        return bool(self.ok_at) and now - self.ok_at < HEALTHY_S
 
 
 def exchange(reqs, timeout, clock=time.time):
@@ -147,6 +165,55 @@ def exchange(reqs, timeout, clock=time.time):
     return out
 
 
+def test_tracker(url, ih_hex, timeout=4.0, clock=time.time):
+    """The admin panel's "Test": one scrape of one infohash, UDP (BEP 15) or HTTP. Returns {"ok", "ms", "seeders",
+    "leechers", "error"}; the error is a short sentence (no exception text from elsewhere goes past 120 characters)."""
+    from pyengine.bencode import decode
+    from pyengine.trackers import TrackerError, _http_get, scrape_url
+    t0 = clock()
+    ih = bytes.fromhex(ih_hex)
+    out = {"ok": False, "ms": None, "seeders": None, "leechers": None, "error": None}
+    try:
+        if url.startswith("udp://"):
+            t = Tracker(url)
+            try:
+                t.resolve(t0)
+                tx = random.getrandbits(32)
+                r = exchange({t: (struct.pack(">QII", PROTO, 0, tx), 0, tx)}, timeout, clock)[t]
+                if isinstance(r, Exception):
+                    raise r
+                if len(r) < 16:
+                    raise OSError("short connect reply")
+                cid = struct.unpack(">Q", r[8:16])[0]
+                tx = random.getrandbits(32)
+                r = exchange({t: (scrape_packet(cid, tx, [ih]), 2, tx)}, max(timeout - (clock() - t0), 0.5), clock)[t]
+                if isinstance(r, Exception):
+                    raise r
+                res = parse_scrape(r, 1)
+                if not res:
+                    raise OSError("short scrape reply")
+                out["seeders"], out["leechers"] = res[0][0], res[0][2]
+            finally:
+                t.close()
+        elif url.startswith(("http://", "https://")):
+            d = decode(_http_get(scrape_url(url, [ih]), timeout))
+            if not isinstance(d, dict):
+                raise OSError("bad answer")
+            if b"failure reason" in d:
+                why = d[b"failure reason"]
+                raise OSError("tracker error: " + (why[:100].decode("utf-8", "replace") if isinstance(why, bytes) else "?"))
+            f = (d.get(b"files") or {}).get(ih) if isinstance(d.get(b"files"), dict) else None
+            f = f if isinstance(f, dict) else {}
+            out["seeders"], out["leechers"] = int(f.get(b"complete", 0) or 0), int(f.get(b"incomplete", 0) or 0)
+        else:
+            raise OSError("unsupported tracker scheme")
+        out["ok"] = True
+    except (OSError, TrackerError, ValueError, TypeError) as e:
+        out["error"] = (str(e) or type(e).__name__)[:120]
+    out["ms"] = int((clock() - t0) * 1000)
+    return out
+
+
 class BatchScraper(threading.Thread):
     def __init__(self, store, trackers_fn, pps=2.0, live=None, clock=time.time, timeout=TIMEOUT):
         super().__init__(daemon=True, name="scraper")
@@ -158,6 +225,7 @@ class BatchScraper(threading.Thread):
         self.stop_evt = threading.Event()
         self.rounds = 0
         self._rate = []                        # (t, hashes) of the last minute
+        self._synced_at = 0.0                  # last time the list in use was read (trackers_fn)
 
     def stop(self):
         self.stop_evt.set()
@@ -169,7 +237,8 @@ class BatchScraper(threading.Thread):
                 self.trackers.pop(u).close()
         for u in urls:
             if u not in self.trackers:
-                self.trackers[u] = Tracker(u)
+                t = self.trackers[u] = Tracker(u)
+                t.since = self.clock()
 
     def _ready(self, now):
         """Trackers allowed to receive a packet now (not resting, rate limit, address resolved)."""
@@ -225,8 +294,7 @@ class BatchScraper(threading.Thread):
             if isinstance(r, Exception):
                 t.failed(now, r)
                 continue
-            t.ok += 1
-            t.fails = 0
+            t.answered(now)
             for ih, (sd, _done, lc) in zip(ihs_hex, parse_scrape(r, len(ihs))):
                 a = agg.get(ih)
                 agg[ih] = (sd, lc, 1) if a is None else (max(a[0], sd), max(a[1], lc), a[2] + 1)
@@ -254,21 +322,28 @@ class BatchScraper(threading.Thread):
     def snapshot(self, now=None):
         now = now or self.clock()
         self._rate = [x for x in self._rate if now - x[0] < 60]
+        good = sorted((t for t in self.trackers.values() if t.healthy(now)), key=lambda t: -t.ok)
+        set_magnet_trackers(healthy=[t.url for t in good])
         return {"pps": self.pps, "rounds": self.rounds,
-                "hashes_per_min": sum(x[1] for x in self._rate),
+                "hashes_per_min": sum(x[1] for x in self._rate), "answering": len(good),
                 "trackers": [{"url": t.url, "ok": t.ok, "err": t.err, "resting": now < t.rest_until,
+                              "rest_until": int(t.rest_until) if now < t.rest_until else 0,
+                              "ok_at": int(t.ok_at), "answering": t.healthy(now), "since": int(t.since),
                               "last_error": t.last_error} for t in self.trackers.values()]}
+
+    def refresh_trackers(self):
+        """The list in use changed (admin panel): take it at the next round instead of within a minute."""
+        self._synced_at = 0.0
 
     def run(self):
         if self.pps <= 0:
             return
         log.info("batch scrape on: %.1f packets/s per tracker, %d hashes per packet", self.pps, BATCH)
-        last_sync = 0.0
         while not self.stop_evt.is_set():
             try:
                 now = self.clock()
-                if now - last_sync >= 60:
-                    last_sync = now
+                if now - self._synced_at >= 60:
+                    self._synced_at = now
                     self._sync()
                 n = self.round() if self.trackers and self.pps > 0 else 0       # pps 0 (admin panel): paused
                 if n:

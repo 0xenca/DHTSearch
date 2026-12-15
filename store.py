@@ -33,17 +33,17 @@ from collections import Counter, deque
 import numpy as np
 
 import search as _search
-from colstore import (AI_ALLOW, AI_DONE, AI_ERR, AI_HIDE, CATEGORY_LIST, F_DEAD, F_DELETED, F_PRIVATE, SRC_LIST, Columns, Names,
+from colstore import (AI_ALLOW, AI_DONE, AI_ERR, AI_HIDE, CATEGORY_LIST, F_DELETED, F_PRIVATE, SRC_LIST, Columns, Names,
                       ext_mask, mask_exts)
 from hiderules import RuleBook, evaluate
 from jsonio import atomic_write, iter_jsonl_offsets, load_json, read_jsonl
 from memstat import drop_cache
+from graves import Graves
 from metalog import MetaLog
 from packing import hh_append, unpack_hh
 from peers import PeerStore
-from records import (BACKOFF_MAX, BACKOFF_STATES, DEAD_MIN_MEASURES, DEAD_MIN_SPAN, HH_MAX, REFRESH_INTERVAL, SRC_CODE,
-                     STATES, confirmed_update, confirmed_view, dead_streak_entry, next_miss,
-                     UNKNOWN_BASE, UNKNOWN_MAX)
+from records import (BACKOFF_MAX, BACKOFF_STATES, DEAD_AFTER, DEAD_MISS, HH_MAX, REFRESH_INTERVAL, SRC_CODE,
+                     STATES, confirmed_update, confirmed_view, next_miss, UNKNOWN_BASE, UNKNOWN_MAX)
 from segindex import SegIndex
 from slots import Breakdowns, HealthFile, History
 from stats import Stats
@@ -81,9 +81,8 @@ ANNOUNCE_MIN_GAP = 3600         # an announce makes a non-alive torrent due agai
 CHECK_BUCKETS = (("< 6 h", 6 * 3600), ("6-24 h", 86400), ("1-7 d", 7 * 86400), ("> 7 d", None), ("never", None))
 BACKFILL_CHUNK = 65_536          # documents per step of the confirmed-figures backfill (4.4 -> 4.5)
 # 4.12: dead torrents are deleted after `purge_dead_days` without ANY sign of life (alive_at), once scanned after it with
-# DEAD_MISS consecutive scans that reached nobody; one pass per PURGE_EVERY, the first PURGE_FIRST after the start.
+# DEAD_MISS (records) consecutive scans that reached nobody; one pass per PURGE_EVERY, the first PURGE_FIRST after the start.
 PURGE_DEAD_DAYS = 60
-DEAD_MISS = 3
 PURGE_EVERY = 24 * 3600
 PURGE_FIRST = 3600
 PURGE_BATCH = 5000
@@ -125,21 +124,15 @@ def doc_keys(name, files):
     return keys
 
 
-def history_flags(hh):
-    """(dead confirmed?, trailing measurements without a tracker answer) from a history list (oldest first)."""
-    streak = []
-    for e in reversed(hh):
-        if dead_streak_entry(e):
-            streak.append(e)
-        else:
-            break
-    dead = len(streak) >= DEAD_MIN_MEASURES and streak[0][0] - streak[-1][0] >= DEAD_MIN_SPAN
+def unanswered_run(hh):
+    """Trailing measurements without a declared swarm size (column `unk`: back-off of "unknown"), from a history list
+    (oldest first). (≤ 5.1 also derived the F_DEAD flag from the history; since 5.2 "dead" comes from alive_at.)"""
     k = 0
     for e in reversed(hh):
         if e[3] == "s":
             break
         k += 1
-    return dead, min(k, 255)
+    return min(k, 255)
 
 
 class HashState:
@@ -369,6 +362,7 @@ class Store:
         self.names = Names(os.path.join(self.dir, "names.dat"))
         self.health = HealthFile(os.path.join(self.dir, "health.bin"))
         self.hist, self.hdf = History(self.health), Breakdowns(self.health)
+        self.graves = Graves(self.dir)                     # tombstones of purged dead torrents (5.2)
         self.torrents = TorrentsView(self)
         self.legacy_converted = 0
         self.n_ready = 0                                   # documents below this are complete (cols.n grows first)
@@ -567,9 +561,7 @@ class Store:
                 e = hh[-1]
                 C["seeders"][d], C["peers"][d], C["health_at"][d] = max(e[1], 0), max(e[2], 0), e[0]
                 C["src"][d] = {"s": _SCRAPE, "w": SRC_IX["swarm"], "l": SRC_IX["legacy"], "n": _NONE}.get(e[3], 2)
-                dead, k = history_flags(hh)
-                C["flags"][d] = (C["flags"][d] & (0xFF ^ F_DEAD)) | (F_DEAD if dead else 0)
-                C["unk"][d] = k
+                C["unk"][d] = unanswered_run(hh)
             h = self.hdf.head(d)
             if h and h[0]:
                 C["conf_at"][d], C["cseeds"][d], C["cpeers"][d] = h[0], min(h[1], 0xFFFF), min(h[2], 0xFFFF)
@@ -685,23 +677,57 @@ class Store:
                     out.append(idx + s0)
         return np.concatenate(out) if out else np.zeros(0, np.int64)
 
+    def _grave(self, d, now):
+        """Tombstone of a document about to be purged (graves.py), or None when it must leave no trace (hidden by a
+        rule or the AI, or matching the blocklist: those answer 404 like before)."""
+        C = self.cols.c
+        ih, name = self.cols.ih_hex(d), self.name_of(d)
+        if ih in self.hidden or self.ai_hides(d) or self._blocked(name, []):
+            return None
+        peak = max([int(e[5]) for e in self.hist.get(d) or () if len(e) > 5] + [int(C["cseeds"][d])])
+        return {"ih": ih, "name": name, "indexed_at": int(C["indexed_at"][d]), "alive_at": int(C["alive_at"][d]),
+                "purged_at": int(now), "checked_at": int(C["checked_at"][d]), "size": int(C["size"][d]),
+                "files": int(C["file_count"][d]), "peak_seeders": peak, "cat": int(C["cat"][d])}
+
+    def grave(self, ih):
+        """The tombstone of a purged torrent for the web (/api/torrent/<ih> answers 410 with it), or None: indexed again,
+        never purged, or its name is now hidden by a rule or the blocklist."""
+        ih = (ih or "").lower()
+        if self.doc(ih) >= 0:
+            return None
+        g = self.graves.get(ih)
+        if g is None or self._blocked(g["name"], []) or evaluate(self.rules.active(), g["name"], []):
+            return None
+        g["category"] = CATEGORY_LIST[g.pop("cat")] if g["cat"] < len(CATEGORY_LIST) else "Other"
+        return g
+
     def purge_dead(self, days=None, now=None, limit=None):
         """Deletes the dead torrents (dead_candidates) like Store.delete: a "d" record in meta.log and the deleted flag.
-        The disk space comes back with a compaction (compact.py: tools.py compact or the admin panel). Returns how many."""
+        A tombstone is written first for each (graves.py; if it cannot be written nothing of that batch is deleted).
+        Counters: dead_purged, dead_life_s_<category> / dead_n_<category> (days seen alive since indexed). The disk
+        space comes back with a compaction (compact.py: automatic, tools.py compact or the admin panel). Returns how many."""
         days = self.purge_dead_days if days is None else days
         if not days or days <= 0 or not self.alive_backfilled:
             return 0
         docs = self.dead_candidates(days, now)
         if limit is not None:
             docs = docs[:limit]
-        done = 0
+        done, t = 0, int(now or time.time())
         for s0 in range(0, len(docs), PURGE_BATCH):
             with self.lock:                              # in batches: searches and probes go on in between
                 C, k = self.cols.c, 0
-                for d in docs[s0:s0 + PURGE_BATCH].tolist():
-                    if C["flags"][d] & F_DELETED:
-                        continue
+                batch = [d for d in docs[s0:s0 + PURGE_BATCH].tolist() if not C["flags"][d] & F_DELETED]
+                graves = [g for g in (self._grave(d, t) for d in batch) if g]
+                try:
+                    self.graves.add(graves)
+                except OSError:
+                    log.exception("dead torrents: tombstones could not be written: nothing deleted in this pass")
+                    break
+                for d in batch:
                     ih = self.cols.ih_hex(d)
+                    cat = CATEGORY_LIST[int(C["cat"][d])]
+                    self.counters["dead_life_s_" + cat] += max(int(C["alive_at"][d]) - int(C["indexed_at"][d]), 0)
+                    self.counters["dead_n_" + cat] += 1
                     self.meta.append({"t": "d", "ih": ih})
                     self._delete_doc(d)
                     self.hidden.pop(ih, None)
@@ -1088,10 +1114,7 @@ class Store:
 
     # ================================================================== health (columns + slots)
     def _refresh_flags(self, d):
-        dead, k = history_flags(self.hist.get(d))
-        C = self.cols.c
-        C["flags"][d] = (C["flags"][d] & (0xFF ^ F_DEAD)) | (F_DEAD if dead else 0)
-        C["unk"][d] = k
+        self.cols.c["unk"][d] = unanswered_run(self.hist.get(d))
 
     def _apply(self, d, seeders, peers, at, src, nrep=1, detail=None):
         """A health measurement (same rules as 3.x: a worse non-scrape value does not overwrite a recent verified one)."""
@@ -1119,9 +1142,7 @@ class Store:
             entry.append(int(detail.get("cs", 0)))
         hh = hh_append(self.hist.get_bytes(d), entry, HH_MAX)
         self.hist.put_bytes(d, hh)
-        dead, k = history_flags(unpack_hh(hh))
-        C["flags"][d] = (C["flags"][d] & (0xFF ^ F_DEAD)) | (F_DEAD if dead else 0)
-        C["unk"][d] = k
+        C["unk"][d] = unanswered_run(unpack_hh(hh))
 
     def _apply_light(self, d, seeders, peers, at, nrep):
         """Tracker figures from the batch scrape (scraper.py): updates what trackers claim and when, nothing else (no
@@ -1219,25 +1240,28 @@ class Store:
             self._light_cur = s
             return [self.cols.ih_hex(d) for d in out]
 
-    def states(self, docs):
+    def states(self, docs, now=None):
         """Health state code (index into STATES) of these documents, vectorized (= records.health_state)."""
         C = self.cols.c
-        src, s, p, fl = C["src"][docs], C["seeders"][docs], C["peers"][docs], C["flags"][docs]
+        src, s, p = C["src"][docs], C["seeders"][docs], C["peers"][docs]
         cs, cp = C["cseeds"][docs], C["cpeers"][docs]
+        now = int(time.time() if now is None else now)
         st = np.full(len(docs), STATE_CODES["unknown"], np.uint8)
         known = (src != _NONE) | (C["conf_at"][docs] != 0)
-        st[known & (src == _SCRAPE)] = STATE_CODES["quiet"]
-        st[known & (src == _SCRAPE) & ((fl & F_DEAD) != 0)] = STATE_CODES["dead"]
+        st[known] = STATE_CODES["quiet"]
+        al = C["alive_at"][docs].astype(np.int64)
+        dead = (now - al >= DEAD_AFTER) & (C["checked_at"][docs].astype(np.int64) > al) & (C["miss"][docs] >= DEAD_MISS)
+        st[known & dead] = STATE_CODES["dead"]
         st[known & ((s > 0) | (p > 0))] = STATE_CODES["claimed"]       # only trackers say so: nobody was reached
         st[known & (cp > 0)] = STATE_CODES["weak"]
         st[known & (cs > 0)] = STATE_CODES["alive"]
         return st
 
-    def due(self, docs, with_iv=False):
+    def due(self, docs, with_iv=False, now=None):
         """When each of these documents should be measured again (epoch), vectorized (= records.refresh_due_at).
         with_iv=True also returns the interval used (seconds), for priorities and the scan demand."""
         C = self.cols.c
-        st = self.states(docs)
+        st = self.states(docs, now)
         ck = C["checked_at"][docs].astype(np.int64)
         base = np.where(ck > 0, ck, C["health_at"][docs].astype(np.int64))      # = records.scan_base
         iv = np.empty(len(docs), np.int64)
@@ -1259,11 +1283,11 @@ class Store:
         unconfirmed one 6 h late (0.5). >= 0 = due. A torrent that is not alive/weak and was announced in the DHT after
         its last scan (someone is in its swarm right now) gets +1, once at least ANNOUNCE_MIN_GAP after that scan."""
         C = self.cols.c
-        due, iv = self.due(docs, with_iv=True)
+        due, iv = self.due(docs, with_iv=True, now=now)
         key = (now - due) / np.maximum(iv, 1)
         ck = C["checked_at"][docs].astype(np.int64)
         ann = C["ann_at"][docs].astype(np.int64)
-        st = self.states(docs)
+        st = self.states(docs, now)
         boost = (ann > ck) & (now - ck >= ANNOUNCE_MIN_GAP) & (st != STATE_CODES["alive"]) & (st != STATE_CODES["weak"])
         key[boost] += 1.0
         return key
@@ -1332,6 +1356,8 @@ class Store:
                 self.hidden[ih] = tuple(hits)
                 self._hidden_docs = (None, self._hidden_docs[1])
             self.counters["torrents_indexed"] += 1
+            if self.graves.segs and self.graves.get(ih) is not None:
+                self.counters["revived"] += 1            # purged as dead, and back (its tombstone stays)
             self._invalidate()
         with self._ix_cond:
             self._ix_cond.notify()
@@ -2141,6 +2167,7 @@ class Store:
             "sources": [{"name": k, "count": v} for k, v in self.sources.most_common()],
             "counters": dict(c), "first_start": self.first_start, "journal_lines": self.wal.size,
             "hidden": len(hid),
+            "tombstones": self.graves.count(),
             "storage": self.storage_stats(),
         }
         snap = self.stats.snapshot()
@@ -2317,6 +2344,7 @@ class Store:
         self.meta.close()
         self.names.close()
         self.health.close()
+        self.graves.close()
         self.peers.close()
 
     # ================================================================== export (rollback to 3.x)

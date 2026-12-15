@@ -101,6 +101,11 @@ class Stream:
         return out
 
     def write(self, data):
+        closing = getattr(self.writer, "is_closing", None)      # TCP: asyncio's writer; uTP's UtpConn drops it by itself
+        if closing is not None and closing():
+            return      # lost (RST): asyncio would log "socket.send() raised exception" for every later write (a burst of
+            #             ut_metadata requests); the session ends at its next read. No exception: Job.meta_released
+            #             writes to OTHER sessions, outside their own error handling
         self.tx += len(data)
         self.writer.write(self.enc.crypt(data) if self.enc else data)
 

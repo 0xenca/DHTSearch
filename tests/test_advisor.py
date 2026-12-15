@@ -108,9 +108,9 @@ print("suggestions: more/fewer probes, connections, re-scan share, switches, mem
 # ---------------------------------------------------------------- advice (no setting)
 titles = lambda sg: " | ".join(x["title"] for x in sg if not x["key"])
 t = titles(AD.suggest(snap(default_password=True, live={"incoming_connections": 0},
-                           trackers=[{"url": "udp://a", "configured": True, "scrape_ok": 2, "scrape_fail": 98, "scrape_rate": 0.02},
-                                     {"url": "udp://b", "configured": True, "scrape_ok": 90, "scrape_fail": 10, "scrape_rate": 0.9},
-                                     {"url": "udp://c", "configured": True, "scrape_ok": 1, "scrape_fail": 9, "scrape_rate": 0.1}])))
+                           trackers=[{"url": "udp://a", "in_use": True, "answering": False, "silent": True},
+                                     {"url": "udp://b", "in_use": True, "answering": True, "silent": False},
+                                     {"url": "udp://c", "in_use": True, "answering": False, "silent": False}])))
 assert "Default admin password" in t and "No incoming connections" in t and "1 tracker(s)" in t, t
 assert "No incoming" not in titles(AD.suggest(snap(uptime=60, live={"incoming_connections": 0})))
 assert not titles(AD.suggest(snap()))

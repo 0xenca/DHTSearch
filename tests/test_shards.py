@@ -144,7 +144,14 @@ def main():
     assert wait(lambda: all(w.live.get("cfg_probe_timeout") == 77 for w in cr.workers))
     assert cr.max_probes_now() == 6, "memory guard halves the probes handed out"
     cr.set_memory_pressure(0)
-    print("live settings split per worker, memory pressure propagated: OK")
+    trk = ["udp://127.0.0.1:1/announce", "http://127.0.0.1:2/announce"]
+    cr.apply_setting("trackers", trk)                   # 5.2: the tracker list edited in Admin -> Trackers (not split)
+    cr.apply_setting("probe_trackers", True)
+    assert wait(lambda: all(w.live.get("cfg_trackers") == trk and w.live.get("cfg_probe_trackers") is True
+                            for w in cr.workers)), [w.live.get("cfg_trackers") for w in cr.workers]
+    assert S.worker_cfg(cr.cfg, 1, 3)["trackers"] == trk, "a restarted worker starts with the new list"
+    cr.apply_setting("probe_trackers", False)
+    print("live settings split per worker, tracker list to every worker, memory pressure propagated: OK")
 
     # telemetry: sums, tracker counters, history point
     cr._record_point(time.time())

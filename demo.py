@@ -11,6 +11,7 @@ import threading
 import time
 
 from memstat import process_memory
+from trackers import DHT_SCRAPE_URL
 
 
 BASES = [
@@ -124,6 +125,32 @@ class DemoCrawler(threading.Thread):
         self.cfg[key] = value
 
     from trackers import DEFAULT_TRACKERS as DEMO_TRACKERS
+    DEMO_TRACKERS = DEMO_TRACKERS[:8]
+
+    def _seed_graves(self, now):
+        """5.2: synthetic tombstones (dead torrents removed) for the "gone" torrent page and the Dead torrents card."""
+        st, rng = self.store, self.rng
+        if st.graves.count():
+            return
+        from colstore import CATEGORY_LIST
+        from textutil import summarize_files
+        graves = []
+        for _ in range(40):
+            name, files = _fake(rng)
+            _f, n_files, cat, _e = summarize_files(files, name, 10)
+            idx = int(now - rng.uniform(90, 700) * 86400)
+            alive = idx + int(rng.uniform(1, 80) * 86400)
+            purged = min(alive + int(rng.uniform(61, 75) * 86400), int(now) - 3600)
+            graves.append({"ih": hashlib.sha1(os.urandom(20)).hexdigest(), "name": name, "indexed_at": idx, "alive_at": alive,
+                           "purged_at": purged, "checked_at": purged - rng.randint(3600, 86400 * 2),
+                           "size": sum(sz for _, sz in files), "files": n_files, "peak_seeders": int(rng.lognormvariate(1.5, 1.2)),
+                           "cat": CATEGORY_LIST.index(cat) if cat in CATEGORY_LIST else len(CATEGORY_LIST) - 1})
+            st.counters["dead_purged"] += 1
+            st.counters["dead_life_s_" + cat] += alive - idx
+            st.counters["dead_n_" + cat] += 1
+        st.graves.add(graves)
+        st.counters["revived"] += 2
+        print(f"[demo] tombstone example: /torrent/{graves[0]['ih']}")
 
     def _detail(self, seeds, peers, src, now, fake=False):
         """Synthetic per-tracker breakdown: one usually sees almost everything, others a part, some fail; few are connected."""
@@ -136,6 +163,8 @@ class DemoCrawler(threading.Thread):
             tr.append({"u": u, "s": int(seeds * f), "l": int(peers * f), "r": min(int((seeds + peers) * f), 200)})
         if src == "scrape" and not any("s" in t and t["s"] == seeds for t in tr):
             tr[0] = {"u": tr[0]["u"], "s": seeds, "l": peers, "r": min(seeds + peers, 200)}
+        if seeds + peers and rng.random() < 0.7:          # 5.2: the DHT's own estimate (BEP 33), next to the trackers
+            tr.insert(0, {"u": DHT_SCRAPE_URL, "s": int(seeds * rng.uniform(0.6, 1.1)), "l": int(peers * rng.uniform(0.6, 1.1))})
         cs = 0 if not seeds else min(seeds, int(rng.choice([0, 0, 1, 2, 3, 5]) * (1 + seeds / 200)))
         cp = min(peers, rng.randint(0, 6))
         if fake:                                 # a swarm only the trackers believe in: nobody answers
@@ -144,10 +173,13 @@ class DemoCrawler(threading.Thread):
                 "dht": rng.randint(0, 80) if seeds + peers else rng.randint(0, 3), "md": int(rng.random() < 0.9)}
 
     def tracker_report(self):
-        return [{"url": u, "configured": True, "scrape_ok": 900 - i * 150, "scrape_fail": 10 + i * 90,
-                 "announce_ok": 880 - i * 150, "announce_fail": 15 + i * 80, "last_ok": int(time.time()) - 5,
-                 "last_fail": int(time.time()) - 60, "last_error": "timed out" if i else "",
-                 "scrape_rate": round((900 - i * 150) / (910 + i * -60), 3)} for i, u in enumerate(self.DEMO_TRACKERS)]
+        now, out = int(time.time()), []
+        for i, u in enumerate(self.cfg.get("trackers") or self.DEMO_TRACKERS):
+            ok, fail = max(900 - i * 150, 0), 10 + i * 90
+            out.append({"url": u, "configured": True, "scrape_ok": ok, "scrape_fail": fail, "announce_ok": max(880 - i * 150, 0),
+                        "announce_fail": 15 + i * 80, "last_ok": now - 5 - i * 3600 * 5 if ok else 0, "last_fail": now - 60,
+                        "last_error": "timed out" if i else "", "scrape_rate": round(ok / (ok + fail), 3)})
+        return out
 
     def _add_torrent(self, ih, now):
         rng, st = self.rng, self.store
@@ -200,6 +232,7 @@ class DemoCrawler(threading.Thread):
 
     def run(self):
         last_pt = 0.0
+        self._seed_graves(time.time())
         while not self.stop_evt.is_set():
             now = time.time()
             wave = 0.6 + 0.4 * math.sin((now - self.t0) / 40)
@@ -231,6 +264,8 @@ class DemoCrawler(threading.Thread):
                 cn = self.store.counters                             # Connections card (transport, PEX, seeders reached)
                 seeded = self.rng.randint(0, 1)
                 cn["scans"] += 2
+                cn["bep33_probes"] += self.rng.randint(1, 2)
+                cn["bep33_replies"] += self.rng.randint(2, 9)
                 cn["scans_reached"] += 1 + seeded
                 cn["scans_seeded"] += seeded
                 cn["seeds_reached"] += seeded * self.rng.randint(1, 6)
@@ -291,6 +326,7 @@ class DemoCrawler(threading.Thread):
                     "bq": a["counters"].get("bep51_queries", 0), "br": a["counters"].get("bep51_replies", 0),
                     "verified": a["health_verified"],
                     "chk": a["counters"].get("health_checks", 0), "overdue": a["checks"]["coverage"]["overdue"],
+                    "dpg": a["counters"].get("dead_purged", 0),
                     "cpu": lv["cpu"], "cpu_cores": lv["cpu_cores"], "loop_ms": lv["loop_ms"],
                     "mem_mb": (process_memory().get("rss_anon_mb") or 0), "rprobes": self.rng.randint(15, 30),
                 })

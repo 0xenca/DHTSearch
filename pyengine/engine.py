@@ -26,7 +26,7 @@ from collections import Counter, deque
 
 from sysload import CpuMeter, LoopBrake
 from textutil import summarize_files
-from trackers import DEFAULT_TRACKERS
+from trackers import DEFAULT_TRACKERS, DHT_SCRAPE_URL
 
 from . import krpc, peerwire, utp
 from . import trackers as trk
@@ -51,7 +51,7 @@ CONNECT_TIMEOUT = 7.0
 SESSION_MAX = 40.0
 RELOOKUP_S = 30                  # a fetch probe without candidates looks the DHT up again after this
 STATUS_WAIT = 4.0                # s a connected peer is kept to learn whether it is a seeder
-SETTLE_MIN_S = 6.0               # connecting time a probe keeps after the trackers answered (uTP head start + TCP)
+SETTLE_MIN_S = 6.0               # connecting time a probe keeps after the DHT lookup / trackers answered (uTP head start + TCP)
 PEX_WAIT = 3.0                   # s a peer that speaks ut_pex is kept (its first PEX message comes ~1 s after the handshake)
 PEX_MAX = 200                    # PEX peers queued per probe
 
@@ -71,13 +71,14 @@ class Job:
         self.started = _now()
         self.deadline = self.started + timeout
         self.finish_at = None
-        self.settle_at = 0.0            # tracker answers / metadata in: may end once connections settle (SETTLE_MIN_S)
+        self.settle_at = 0.0            # DHT lookup done / tracker answers / metadata in: may end once connections settle
         self.finished = False
         self.saved = self.md = False
         self.seeds = self.peers = 0
         self.scrape_asked = self.scrape_n = 0
         self.scrape_ok = False
         self.tr = {}
+        self.bf_sd = self.bf_pe = None  # BEP 33: OR of the seed / peer Bloom filters the DHT answered with
         self.announced = []             # trackers that took our announce ("stopped" at the end)
         self.dht_ips = set()
         self.peer_ips = set()           # (ip, port) with the handshake done (any role)
@@ -217,10 +218,20 @@ class Job:
         return out
 
     def detail(self, now):
+        tr = [{"u": u, **v} for u, v in self.tr.items()]
+        est = self.dht_estimate()
+        if est is not None:                 # stored like a tracker's scrape (same breakdown format, readable by 5.1)
+            tr.append({"u": DHT_SCRAPE_URL, "s": est[0], "l": est[1]})
         return {"at": int(now),
-                "tr": [{"u": u, **v} for u, v in self.tr.items()],
+                "tr": tr,
                 "cs": len(self.seed_ips), "cp": len(self.peer_ips - self.seed_ips), "ci": len(self.peer_ips),
                 "dht": len(self.dht_ips), "md": int(self.md)}
+
+    def dht_estimate(self):
+        """(seeders, other peers) the DHT reports for the torrent (BEP 33 filters), or None if no node sent them."""
+        if self.bf_sd is None:
+            return None
+        return krpc.bloom_estimate(self.bf_sd), krpc.bloom_estimate(self.bf_pe)
 
 
 def _num_pieces(info):
@@ -299,7 +310,8 @@ class OwnEngine(threading.Thread):
         super().__init__(daemon=True, name="pyengine")
         c = {"port": 6881, "max_probes": 60, "probe_timeout": 90, "adaptive_timeout": True, "health_window": 18,
              "refresh_window": 20, "sample_qps": 10, "connection_speed": 30, "connections_limit": 3000,
-             "nopeer_giveup": 30, "bep51_buffer": 2000, "use_trackers": True, "refresh": True, "encryption": "prefer",
+             "nopeer_giveup": 30, "bep51_buffer": 2000, "use_trackers": True, "probe_trackers": False, "refresh": True,
+             "encryption": "prefer",
              "utp": True,
              "bootstrap": None, "allow_private": False, "state_file": os.path.join(store.dir, "dht_state.bin")}
         c.update(cfg or {})
@@ -602,7 +614,7 @@ class OwnEngine(threading.Thread):
                           counter="known_connects")
         else:
             job.add_peers([tuple(p) for p in self.store.hash_peers(ih)], front=True, counter="direct_connects")
-        if self.cfg["use_trackers"]:
+        if self.cfg["use_trackers"] and self.cfg.get("probe_trackers"):    # 5.2: off by default (DHT first)
             job.tr = {u: {} for u in self.cfg["trackers"]}
             job.scrape_asked = len(self.cfg["trackers"])
             self._scrape_q.append(job.ih_bytes)
@@ -627,8 +639,25 @@ class OwnEngine(threading.Thread):
             room = DHT_CONNECT_MAX - job.dht_conn
             if room > 0:
                 job.dht_conn += job.add_peers(fresh[:room], counter="dht_connects")
-        job.lookup_task = self._spawn(self.node.lookup(job.ih_bytes, "get_peers", on_values=values,
+
+        def scrape(sd, pe):                          # BEP 33: the union of every node's filters estimates the swarm
+            if job.finished:
+                return
+            self.store.counters["bep33_replies"] += 1
+            if job.bf_sd is None:
+                job.bf_sd, job.bf_pe = bytearray(sd), bytearray(pe)
+            else:
+                for i in range(krpc.BLOOM_BYTES):
+                    job.bf_sd[i] |= sd[i]
+                    job.bf_pe[i] |= pe[i]
+
+        def done(_t):                                # the DHT has been asked: the probe may end once connections settle
+            if not job.finished:
+                x = time.time() + 1
+                job.settle_at = min(job.settle_at or x, x)
+        job.lookup_task = self._spawn(self.node.lookup(job.ih_bytes, "get_peers", on_values=values, on_scrape=scrape,
                                                        time_limit=min(25.0, max(job.deadline - time.time(), 5.0))))
+        job.lookup_task.add_done_callback(done)
 
     async def _announce(self, job, url):
         try:
@@ -781,7 +810,10 @@ class OwnEngine(threading.Thread):
         if job.kind != "fetch":
             return
         allin = job.scrape_asked and job.scrape_n >= job.scrape_asked
-        fin = now + (1 if allin else 4 if job.scrape_ok else self.cfg["health_window"])
+        if not job.scrape_asked:                     # no trackers in probes (5.2 default): the DHT lookup decides
+            fin = now + 4
+        else:
+            fin = now + (1 if allin else 4 if job.scrape_ok else self.cfg["health_window"])
         job.settle_at = min(job.settle_at or fin, fin)
         cap = now + self.cfg["health_window"]
         job.finish_at = min(job.finish_at, cap) if job.finish_at else cap
@@ -828,8 +860,14 @@ class OwnEngine(threading.Thread):
             for a, s in job.sessions.items():
                 ps.note(job.ih, s.ip, s.port if not s.incoming else 0, roles.get(a, -1), s.client, "c")
         d = job.detail(now)
-        seeds, peers = max(job.seeds, d["cs"]), max(job.peers, d["cp"])
-        self.store.update_health(job.ih, seeds, peers, "scrape" if job.scrape_ok else "swarm", job.scrape_n, detail=d)
+        est = job.dht_estimate()
+        if est is not None:
+            self.store.counters["bep33_probes"] += 1
+        es, ep = est or (0, 0)
+        seeds, peers = max(job.seeds, es, d["cs"]), max(job.peers, ep, d["cp"])
+        claims = job.scrape_ok or est is not None     # a source that states a swarm size answered (trackers or BEP 33)
+        self.store.update_health(job.ih, seeds, peers, "scrape" if claims else "swarm",
+                                 job.scrape_n + (est is not None), detail=d)
 
     @staticmethod
     def _fail_reason(job):
