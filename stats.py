@@ -29,7 +29,9 @@ from jsonio import atomic_write, load_json, read_jsonl
 
 GAUGES = ("rx_bps", "tx_bps", "dht_nodes", "peers", "connections", "probes", "pending", "overdue", "cpu", "cpu_cores",
           "loop_ms", "mem_mb", "rprobes", "workers", "dispatch_ms")
-CUMULATIVE = ("torrents", "files", "hashes", "ok", "fail", "drop", "bq", "br", "rxb", "txb", "verified", "chk")
+CUMULATIVE = ("torrents", "files", "hashes", "ok", "fail", "drop", "bq", "br", "rxb", "txb", "verified", "chk",
+              "dpg",                                      # 5.7: kept at last (5.2 sent it, the packed tiers dropped it)
+              "fu", "ft", "fi", "qo", "qi")              # 5.7: new connections (shards.flow_counts)
 HISTORY_MAX = 30 * 86400         # the longest range the analytics show (and keep)
 # name, step (s), retention (s)
 TIERS = (("raw", 10, 24 * 3600), ("m5", 300, HISTORY_MAX))

@@ -20,7 +20,9 @@ from version import VERSION_DATE, __version__, info as version_info
 
 TORRENT_HISTORY_DAYS = 30                           # the torrent page shows at most this much health history
 # 5.6 settings handed to the engines as they are (clamped to their settings.SPEC range) and the re-scan intervals (Store)
-ENGINE_KEYS = ("fetch_lookups", "relookup_s", "fetch_idle_end_s", "bep51_nodes_max", "bep51_rotate")
+ENGINE_KEYS = ("fetch_lookups", "relookup_s", "fetch_idle_end_s", "bep51_nodes_max", "bep51_rotate",
+               "tcp_after_s", "dht_full_nodes", "dht_in_qps")          # numbers passed to the engine as they are (clamped)
+CHOICE_KEYS = ("peer_transport", "encryption")                        # 5.7: one of settings.CHOICES (else the default)
 SCAN_KEYS = ("scan_alive_h", "scan_weak_h", "scan_quiet_h", "scan_claimed_h", "scan_dead_h", "scan_backoff_max_h")
 from store import Store
 
@@ -200,6 +202,11 @@ def main():
     p.add_argument("--fetch-idle-end-s", type=int, default=5, help="end a metadata probe N s after nothing is left to try (lookups done, peers tried); 0 = wait for the timeout")
     p.add_argument("--bep51-nodes-max", type=int, default=30000, help="DHT nodes kept for BEP 51 sampling, in total (split among the workers)")
     p.add_argument("--bep51-rotate", type=int, default=3, help="a node whose last N BEP 51 answers brought nothing new may be replaced when the pool is full (0 = never)")
+    p.add_argument("--peer-transport", default="both", help="both (uTP first, TCP after --tcp-after-s), utp (uTP only) or tcp (TCP only)")
+    p.add_argument("--tcp-after-s", type=float, default=1.0, help="seconds uTP has alone before TCP joins (0-5; ≥ 3 = TCP only once uTP got no answer)")
+    p.add_argument("--encryption", default="prefer", help="peer handshake: prefer (MSE, plain once more if refused), plain or require")
+    p.add_argument("--dht-full-nodes", type=int, default=16, help="workers whose DHT node answers others; the rest are read-only (BEP 43)")
+    p.add_argument("--dht-in-qps", type=int, default=6000, help="incoming DHT queries answered per second, in total (split among the workers)")
     p.add_argument("--getpeers-share", type=float, default=1.0, help="most of the metadata probes that may take hashes seen only in get_peers queries (0-1; 1 = no limit)")
     p.add_argument("--scan-alive-h", type=int, default=6, help="re-scan interval of alive torrents (hours)")
     p.add_argument("--scan-weak-h", type=int, default=12, help="re-scan interval of torrents with leechers only (hours)")
@@ -295,7 +302,7 @@ def main():
         from demo import DemoCrawler
         dcfg = {k: getattr(args, k) for k in ("max_probes", "connection_speed", "connections_limit", "probe_timeout",
                                               "nopeer_giveup", "refresh_share", "refresh_share_max", "sample_qps",
-                                              "bep51_buffer", "workers", "dead_peer_min", "dead_peers_max") + ENGINE_KEYS}
+                                              "bep51_buffer", "workers", "dead_peer_min", "dead_peers_max") + ENGINE_KEYS + CHOICE_KEYS}
         crawler = DemoCrawler(store, dict(dcfg, trackers=list(args.tracker)))
         STATE["mode"] = "demo"
     else:
@@ -306,7 +313,8 @@ def main():
                 "use_trackers": not args.no_trackers, "probe_trackers": args.probe_trackers, "refresh": not args.no_refresh,
                 "connections_limit": args.connections_limit,
                 "dead_peer_min": min(max(args.dead_peer_min, 0), 1440), "dead_peers_max": min(max(args.dead_peers_max, 1000), 2000000),
-                **{k: min(max(getattr(args, k), SET.SPEC[k]["min"]), SET.SPEC[k]["max"]) for k in ENGINE_KEYS}}
+                **{k: min(max(getattr(args, k), SET.SPEC[k]["min"]), SET.SPEC[k]["max"]) for k in ENGINE_KEYS},
+                **{k: getattr(args, k) if getattr(args, k) in SET.CHOICES[k] else SET.CHOICES[k][0] for k in CHOICE_KEYS}}
         from memguard import auto_budget_mb
         from shards import ShardedCrawler, resolve_workers
         from sysload import available_cores

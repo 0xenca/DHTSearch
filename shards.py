@@ -61,7 +61,8 @@ TRIM_S = 60                     # every worker: gc + malloc_trim this often (4.1
 TREND_S = 60                    # coordinator: one (memory, finished probes) sample per worker this often…
 TREND_N = 61                    # …kept for an hour: growth per hour (`mb_h`) and KB kept per finished probe
 TREND_MIN_S = 600               # no growth figure before 10 min of samples (start-up fills caches)
-SPLIT_KEYS = ("connection_speed", "connections_limit", "sample_qps", "max_probes", "dead_peers_max")   # totals divided among the workers
+SPLIT_KEYS = ("connection_speed", "connections_limit", "sample_qps", "max_probes", "dead_peers_max",
+              "dht_in_qps")         # totals divided among the workers
 ENGINE = "pyengine.engine:OwnEngine"   # cfg "engine_class" ("module:Class") replaces it in tests (tests/fake_engine.py)
 KNOWN_CONNECT_AGE = 86400       # a re-scan connects straight to announcers/seeders seen in the last 24 h…
 KNOWN_CONNECT_MAX = 8           # …at most this many
@@ -577,6 +578,8 @@ class ShardedCrawler(threading.Thread):
         lv["bep51_replies"] = self.store.counters.get("bep51_replies", 0)
         lv["workers"] = self.workers_report()
         lv["error"] = self.error
+        for k, d in (("peer_transport", "both"), ("tcp_after_s", 1.0), ("encryption", "prefer")):
+            lv[k] = self.cfg.get(k, d)                    # 5.7: shown by Analytics → Connections
         return lv
 
     def workers_report(self):
@@ -591,6 +594,7 @@ class ShardedCrawler(threading.Thread):
                         "loop_ms": lv.get("loop_ms"), "cpu": lv.get("cpu"), "cpu_brake": lv.get("cpu_brake", 1.0),
                         "rx_bps": lv.get("rx_bps", 0), "tx_bps": lv.get("tx_bps", 0), "mem_mb": lv.get("mem_mb"),
                         "incoming": lv.get("incoming_connections", 0), "peers": lv.get("peers_connected", 0),
+                        "dht_ro": bool(lv.get("dht_read_only")),
                         "recycles": w.recycles, "cap_mb": self.live.get("worker_cap_mb", 0),
                         "mb_h": w.mb_h, "finished": w.finished, "diag": _public_diag(lv.get("diag")),
                         "error": w.error or lv.get("error")})
@@ -936,6 +940,7 @@ class ShardedCrawler(threading.Thread):
             self.probe_timeout_now = lv["probe_timeout_now"] = int(sum(tos) / len(tos))
         lv["sampling"] = any(w.live.get("sampling") for w in alive)
         lv["bep51_paused"] = any(w.live.get("bep51_paused") for w in alive)
+        lv["dht_read_only_nodes"] = sum(1 for w in alive if w.live.get("dht_read_only"))     # 5.7: BEP 43 workers
         lv["workers_alive"], lv["workers_total"] = len(alive), self.n
         own_mem = _own_mem_mb()
         lv["mem_mb"] = (own_mem or 0) + self.child_mem_mb() if own_mem is not None else None
@@ -987,6 +992,18 @@ def known_peers(store, ih, now=None):
     return out
 
 
+def flow_counts(c):
+    """5.7: cumulative counts of what opens a new entry in a router's connection table, for the history (the web derives
+    per-second rates): fu uTP connection attempts, ft TCP connects, fi peers connecting to us (TCP + uTP), qo DHT queries
+    sent, qi DHT queries received."""
+    g = c.get
+    return {"fu": g("conn_utp_ok", 0) + g("conn_utp_fail", 0), "ft": g("conn_tcp_ok", 0) + g("conn_tcp_fail", 0),
+            "fi": g("incoming_tcp", 0) + g("incoming_utp", 0),
+            "qo": sum(v for k, v in c.items() if k.startswith("dht_q_out_")),
+            "qi": sum(v for k, v in c.items() if k.startswith("dht_q_in_") and k not in ("dht_q_in_dropped", "dht_q_in_ignored"))
+                  + g("dht_q_in_dropped", 0)}
+
+
 def history_point(store, lv, now, probes, rprobes):
     """The 10 s history point: store analytics + the crawler's live figures (the sum of the workers)."""
     a = store.analytics()
@@ -1007,6 +1024,7 @@ def history_point(store, lv, now, probes, rprobes):
         "verified": a["health_verified"],
         "chk": c.get("health_checks", 0), "overdue": a["checks"]["coverage"]["overdue"],
         "dpg": c.get("dead_purged", 0),                     # 5.2: dead torrents removed (cumulative)
+        **flow_counts(c),                                   # 5.7: new network flows (cumulative)
         "cpu": lv.get("cpu", 0), "cpu_cores": lv.get("cpu_cores", 0), "loop_ms": lv.get("loop_ms", 0),
         "mem_mb": lv["mem_mb"] if lv.get("mem_mb") is not None else (_own_mem_mb() or 0), "rprobes": rprobes,
         "workers": lv.get("workers_alive", 1), "dispatch_ms": lv.get("dispatch_ms", 0),

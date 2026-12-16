@@ -249,7 +249,9 @@ SECTIONS = {"Probe endings": {"probe_timeout", "nopeer_giveup", "fetch_lookups",
             "Unreachable peers": {"dead_peer_min", "dead_peers_max"},
             "Re-scan intervals": {"scan_alive_h", "scan_weak_h", "scan_quiet_h", "scan_claimed_h", "scan_dead_h", "scan_backoff_max_h"},
             "BEP 51 sampling": {"sample_qps", "bep51_buffer", "bep51_nodes_max", "bep51_rotate"},
-            "get_peers hashes": {"getpeers_share"}}
+            "get_peers hashes": {"getpeers_share"},
+            "Peer connections": {"peer_transport", "tcp_after_s", "encryption"},                  # 5.7
+            "DHT node": {"dht_full_nodes", "dht_in_qps"}}
 for g, keys in SECTIONS.items():
     assert g in SET.GROUPS and {k for k, s in SET.SPEC.items() if s["group"] == g} == keys, g
     assert all(SET.SPEC[k]["apply"] == "live" and SET.SPEC[k]["env"] is None and SET.SPEC[k]["dest"] == k for k in keys), g
@@ -262,6 +264,18 @@ mgrN.update({"fetch_idle_end_s": 8, "relookup_s": 15, "bep51_nodes_max": 90000, 
 assert crN.got == {"fetch_idle_end_s": 8, "relookup_s": 15, "bep51_nodes_max": 90000, "bep51_rotate": 0}, crN.got
 assert set(A.ENGINE_KEYS) <= set(SET.SPEC) and set(A.SCAN_KEYS) == SECTIONS["Re-scan intervals"]
 print("5.6 settings: one section per improvement, live, reach the crawler: OK")
+# 5.7: peer transport and the DHT node (choices are a <select> in the panel; dht_in_qps is a total split among the workers)
+assert set(A.CHOICE_KEYS) == set(SET.CHOICES) == {"peer_transport", "encryption"} and SET.CHOICES["peer_transport"][0] == "both"
+assert SET.check("peer_transport", " utp ") == ("utp", None) and SET.check("peer_transport", "udp")[1].startswith("peer_transport: one of")
+assert SET.check("encryption", "plain") == ("plain", None) and SET.check("encryption", "")[1]
+assert SET.check("tcp_after_s", "3") == (3.0, None) and SET.check("tcp_after_s", 5.1)[1] and SET.check("dht_full_nodes", 17)[1]
+assert SET.check("dht_in_qps", 49)[1] and "dht_in_qps" in SH.SPLIT_KEYS and "dht_full_nodes" not in SH.SPLIT_KEYS
+desc = {r["key"]: r for r in mgrN.describe()}
+assert desc["peer_transport"]["choices"] == ["both", "utp", "tcp"] and desc["encryption"]["choices"] == ["prefer", "plain", "require"]
+crN.got.clear()
+mgrN.update({"peer_transport": "utp", "tcp_after_s": 3, "encryption": "plain", "dht_full_nodes": 1, "dht_in_qps": 1200})
+assert crN.got == {"peer_transport": "utp", "tcp_after_s": 3.0, "encryption": "plain", "dht_full_nodes": 1, "dht_in_qps": 1200}, crN.got
+print("5.7 settings: Peer connections and DHT node sections, choices, live to the crawler: OK")
 assert SET.check("compact_auto_pct", 10) == (10, None) and SET.check("compact_hour", 24)[1]
 assert TR.tracker_problem(U1) is None and TR.tracker_problem("dht:bep33")
 # precedence: panel > --tracker > data/trackers.txt > built-in (app.main resolves the unit's list before the panel)

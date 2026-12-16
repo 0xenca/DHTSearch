@@ -788,7 +788,7 @@ Knobs that DO increase the load — use them deliberately:
   `relookup_s` (20) seconds after its start, up to `fetch_lookups` (2) lookups (in production the second one brought ~19 % of the
   metadata); then it ends `fetch_idle_end_s` (5) seconds after nothing is left to try (lookups done, nothing queued, opening or
   connected) instead of waiting for the timeout: the slot goes to another hash or a re-scan. A PEX list, an announce or an incoming
-  peer starts the wait again; 0 = wait for the timeout (≤ 5.5). Counter `probe_idle_end` (Analytics → *Peer connections*).
+  peer starts the wait again; 0 = wait for the timeout (≤ 5.5). Counter `probe_idle_end` (Analytics → *Connections*).
 - **get_peers hashes (5.6, `getpeers_share`, 1 = no limit).** Hashes seen only in someone's get_peers query rarely get metadata
   (~2 % in production, ~8 % for BEP 51 samples); at most this share of the last 1000 metadata probes takes them, the rest of the
   slots go to the other queues or to re-scans (`getpeers_held`).
@@ -855,8 +855,13 @@ it did better once uTP and PEX were added here).
 | `selftest.py` | Checks on 127.0.0.1 run by `app.py --selftest` (and so by `install.sh`): MSE, DHT queries, metadata plain/encrypted, corrupt metadata, uTP + PEX |
 
 - **uTP first, TCP joins.** Many peers (behind NAT, or clients that prefer it) only answer uTP. A connection starts with a uTP SYN; if
-  it has not connected after 1 s, TCP starts too and the first to connect wins. An address where uTP lost goes straight to TCP for the
-  rest of the probe. uTP shares the DHT port (UDP), so nothing new has to be forwarded.
+  it has not connected after `tcp_after_s` (1 s), TCP starts too and the first to connect wins. An address where uTP lost goes straight
+  to TCP for the rest of the probe. uTP shares the DHT port (UDP), so nothing new has to be forwarded.
+- **Peer connections (5.7, Admin → Settings → *Peer connections*, live).** `peer_transport`: `both` (as above), `utp` (uTP only: no
+  TCP at all) or `tcp` (TCP only); `tcp_after_s` (0–5 s; 3 or more = TCP only once uTP got no answer, since uTP gives up after 3 s);
+  `encryption`: `prefer` (MSE, plain once more when refused: a second connection), `plain` or `require`. Every TCP that joins a uTP
+  attempt and every plain retry is one more entry in the router's connection table (counters `conn_tcp_joined`, `conn_mse_retry`).
+  CLI `--peer-transport`, `--tcp-after-s`, `--encryption`.
 - **Incoming uTP** is accepted only while a probe runs and there is room: ≤ 256 half-open, 10 s to say something, ≤ 20 SYNs per second
   per address; the answer to a SYN is one packet of the same size (no amplification). Anything else gets a RESET (≤ 200/s).
 - **PEX (BEP 11).** Peers that speak `ut_pex` send the addresses they know; up to 200 per probe are tried (`pex_msgs`, `pex_peers`,
@@ -865,9 +870,26 @@ it did better once uTP and PEX were added here).
 - **Exact seeders on re-scans.** The coordinator sends each re-scan the torrent's number of pieces (from its metadata), so a bitfield is
   checked against it; the metadata is not downloaded again.
 - **Counted**: trackers' scrapes per URL, DHT addresses, peers reached by connecting (`cs`/`cp`/`ci`: distinct peers during the probe),
-  `md`, the failure reasons and the adaptive timeout. Analytics → System → **Peer connections** shows uTP and TCP connections (ok /
-  failed), incoming (TCP, uTP), PEX and how often a health measurement reached somebody or a seeder (`conn_utp_ok`, `conn_tcp_ok`,
-  `conn_utp_fail`, `conn_tcp_fail`, `incoming_utp`, `scans_reached`, `scans_seeded`, `seeds_reached`).
+  `md`, the failure reasons and the adaptive timeout. Analytics → **Connections** (5.7, totals of the last 30 days):
+  - *New connections per second*: uTP attempts, TCP connects, DHT queries sent and received (history `fu`, `ft`, `qo`, `qi`; `fi` =
+    peers connecting to us): what fills a router's connection table;
+  - *uTP and TCP*: attempts, connected, failed, share of the connections made (`conn_utp_ok`/`_fail`, `conn_tcp_ok`/`_fail`), TCP that
+    joined a uTP attempt, plain retries, peers connecting to us (`incoming_tcp`, `incoming_utp`), unreachable addresses skipped;
+  - *How outgoing connections end*: handshake done, no answer (`conn_fail_timeout`), refused, no route (`conn_fail_unreach`), other
+    error, opened without a BitTorrent handshake (`conn_hs_fail`), probe ended first (`conn_cancelled`);
+  - *Handshakes*: outgoing / incoming, encrypted / plain (`hs_out_mse`, `hs_out_plain`, `hs_in_mse`, `hs_in_plain`);
+  - *DHT node*: queries received and sent by type (`dht_q_in_<type>`, `dht_q_out_<type>`; unknown names count as `other`), not
+    answered by read-only nodes (`dht_q_in_ignored`), dropped above the cap (`dht_q_in_dropped`), sent without answer (`dht_q_timeouts`);
+  - *Peer connections open* and *Probes: PEX, DHT estimate and swarm reach* (`scans_reached`, `scans_seeded`, `seeds_reached`).
+- **DHT node (5.7, Admin → Settings → *DHT node*, live).** Every worker runs a DHT node on its own port, and every node other nodes
+  keep in their tables receives queries from all over the world (one new router table entry each). `dht_full_nodes` (16 = all):
+  workers from that number on run a **read-only** node (BEP 43: `"ro": 1` in its queries, so others do not keep it, and it answers
+  nobody; it still searches and samples, and reads the infohash of a get_peers it gets). Fewer full nodes = far fewer packets in, but
+  fewer get_peers / announce_peer hashes. `dht_in_qps` (6000 in all, split among the workers): incoming queries answered per second,
+  the rest dropped. CLI `--dht-full-nodes`, `--dht-in-qps`. The Crawler processes card shows each worker's node (full / read-only).
+- **Router connection table.** Each new address (a peer, a DHT node) is an entry in the router's table until its timeout. To lower
+  them: `tcp_after_s` 3 (TCP only when uTP fails), `encryption` plain, fewer `dht_full_nodes`, a longer `dead_peer_min`, a lower
+  `sample_qps`; on the router, shorter UDP timeouts. Analytics → *Connections* shows the effect per second.
 - **Reachability**: incoming = TCP and uTP peers plus DHT queries from nodes it never wrote to (they only arrive if the port is reachable).
 - **Unreachable peers (5.5).** Most connection attempts end in a timeout (the peer left, or is behind a NAT). An address whose
   outgoing connection timed out, was refused or had no route is remembered for `dead_peer_min` minutes (30; 0 = off) and every
@@ -1015,7 +1037,7 @@ python tests/test_install_sizing.py    # installer sizing by cores / memory, pan
 python tests/test_install_files.py     # installer: required files list = repository, incomplete copy, roll-back by stage (bash)
 python tests/test_settings.py          # 4.7 panel settings: validation, live apply, admin API, password, tools.py settings
 python tests/test_advisor.py           # suggestions, forecast, scaling, auto-tune, sizing parity with install.sh
-python tests/test_pyengine.py          # crawler engine on 127.0.0.1: bencode, MSE, BEP 42, DHT lookups, peer wire, probes, PEX, uTP in/out, BEP 51 sampling, unreachable peers, sharded
+python tests/test_pyengine.py          # crawler engine on 127.0.0.1: bencode, MSE, BEP 42, DHT lookups, read-only DHT node, peer wire, probes, PEX, uTP in/out, BEP 51 sampling, unreachable peers, transport modes, sharded
 python tests/test_utp.py               # 5.0 uTP: headers, transfers with loss and reordering, windows, FIN/linger, RESET, incoming limits, TCP race
 python tests/test_purge.py             # 4.12 signs of life, dead candidates, daily deletion, alive_at backfill, setting; 5.2 tombstones, revived
 python tests/test_compact.py           # 4.12 compaction: every field kept, failures restore the data, admin request; 5.2 automatic compaction

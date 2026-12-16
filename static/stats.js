@@ -24,7 +24,7 @@ const savePrefs = () => store.set("prefs", JSON.stringify(prefs));
 let statsInflight = false, statsData = null, statsBuilt = false, lastUpdate = 0;
 const cards = [];
 const C = { c1: "var(--c1)", c2: "var(--c2)", c3: "var(--c3)", c4: "var(--c4)" };
-const UNIT = { d: 86400, h: 3600, m: 60 }, UNIT_LABEL = { d: "day", h: "h", m: "min" };
+const UNIT = { d: 86400, h: 3600, m: 60, s: 1 }, UNIT_LABEL = { d: "day", h: "h", m: "min", s: "s" };
 const unitOf = def => def.unit === "h" && prefs.range >= 7 * 86400 ? "d" : def.unit;
 
 /* ---------------------------------------------------------------- range control */
@@ -130,9 +130,11 @@ function renderKpis(st, hist) {
 const SECTIONS = [
   ["scans", "Health scans", "Seeders and leechers are re-measured periodically: how much of the catalogue is up to date."],
   ["index", "Indexing", "From an infohash seen on the DHT to a searchable torrent with its file list."],
-  ["net", "Network & DHT", "Traffic, peers, the routing table and BEP 51 sampling."],
+  ["net", "Network & DHT", "Traffic, the routing table and BEP 51 sampling."],
+  ["conn", "Connections", "How the crawler reaches peers (uTP, TCP, encryption), why connections fail, and the DHT node's queries: " +
+    "everything that opens an entry in a router's connection table."],
   ["content", "Content", "What the index holds and how alive it is."],
-  ["system", "System", "Worker processes, peer connections, CPU and the last 30 days."],
+  ["system", "System", "Worker processes, CPU and the last 30 days."],
 ];
 const SRC_NAMES = { announce: "announce_peer", get_peers: "get_peers", bep51: "BEP 51 (sampling)" };
 const CHECK_LABEL = { "< 6 h": "< 6 h", "6-24 h": "6–24 h", "1-7 d": "1–7 d", "> 7 d": "> 7 d", never: "never" };
@@ -153,10 +155,20 @@ const DEFS = [
   { sec: "index", id: "verified", kind: "line", title: "Torrents with a claimed swarm size (DHT estimate or tracker)", fmt: fmtNum, int: true, axis: "fit", series: [{ key: "verified", name: "Verified", c: C.c3 }] },
   { sec: "index", id: "queue", kind: "line", title: "Queued infohashes", fmt: fmtNum, int: true, axis: "fit", series: [{ key: "pending", name: "Queued", c: C.c1 }] },
   { sec: "net", id: "bw", kind: "line", title: "Bandwidth", fmt: fmtRate, bytes: true, series: [{ key: "rx_bps", name: "In", c: C.c1 }, { key: "tx_bps", name: "Out", c: C.c2 }] },
-  { sec: "net", id: "peers", kind: "line", title: "Peers and connections", fmt: fmtNum, int: true,
-    series: [{ key: "peers", name: "Connected peers", c: C.c1 }, { key: "connections", name: "Connections (incl. half-open)", c: C.c2 }] },
   { sec: "net", id: "nodes", kind: "line", title: "DHT nodes in the routing table", fmt: fmtNum, int: true, axis: "fit", series: [{ key: "dht_nodes", name: "Nodes", c: C.c1 }] },
   { sec: "net", id: "bep", kind: "line", title: "BEP 51: queries and replies per minute", rateOnly: true, unit: "m", series: [{ key: "bq", name: "Queries", c: C.c1 }, { key: "br", name: "Replies", c: C.c3 }] },
+  { sec: "conn", id: "flows", kind: "line", title: "New connections per second (what fills a router's connection table)", wide: true, rateOnly: true, unit: "s",
+    series: [{ key: "fu", name: "uTP attempts to peers", c: C.c1 }, { key: "ft", name: "TCP connects to peers", c: C.c2 },
+             { key: "qo", name: "DHT queries sent", c: C.c3 }, { key: "qi", name: "DHT queries received", c: C.c4 }] },
+  { sec: "conn", id: "transport", kind: "transport", title: "uTP and TCP: attempts and answers", wide: true,
+    get: (a, st) => ({ c: a ? wc(a) : {}, lv: (st && st.live) || {}, wt: a ? winText(a) : "" }) },
+  { sec: "conn", id: "outcomes", kind: "bars", title: "How outgoing connections end", wideLabel: true, extraHead: "Share", get: a => outcomeRows(wc(a)) },
+  { sec: "conn", id: "hsenc", kind: "bars", title: "Handshakes: encrypted or plain", wideLabel: true, extraHead: "Share", get: a => handshakeRows(wc(a)) },
+  { sec: "conn", id: "dhtq", kind: "dhtq", title: "DHT node: queries received and sent", span2: true,
+    get: (a, st) => ({ c: a ? wc(a) : {}, lv: (st && st.live) || {}, wt: a ? winText(a) : "" }) },
+  { sec: "conn", id: "peers", kind: "line", title: "Peer connections open", fmt: fmtNum, int: true,
+    series: [{ key: "peers", name: "Connected peers", c: C.c1 }, { key: "connections", name: "Connections (incl. half-open)", c: C.c2 }] },
+  { sec: "conn", id: "conns", kind: "conns", title: "Probes: PEX, DHT estimate and swarm reach", get: (a, st) => ({ c: a ? wc(a) : {}, lv: (st && st.live) || {}, wt: a ? winText(a) : "" }) },
   { sec: "content", id: "states", kind: "bars", title: "Is it still alive?", wideLabel: true,
     get: a => STATE_ORDER.map(k => (a.health_states || []).find(x => x.name === k)).filter(Boolean).map(x => ({ name: STATE_LABEL[x.name], v: x.count, extra: STATE_HELP[x.name], color: `var(--st-${x.name})` })) },
   { sec: "content", id: "cats", kind: "bars", title: "Torrents by category", extraHead: "Size", get: a => a.categories.map(x => ({ name: x.name, v: x.count, extra: fmtBytes(x.bytes) })) },
@@ -172,7 +184,6 @@ const DEFS = [
     series: [{ key: "dpg", name: "Removed", c: C.c4 }] },
   { sec: "content", id: "dead", kind: "dead", title: "Dead torrents: how long they lived", get: a => ({ c: wc(a), tomb: a.tombstones || 0, wt: winText(a) }) },
   { sec: "system", id: "workers", kind: "workers", title: "Crawler processes", wide: true, get: (a, st) => (st && st.live) || {} },
-  { sec: "system", id: "conns", kind: "conns", title: "Peer connections: transport, PEX and swarm reach", get: (a, st) => ({ c: a ? wc(a) : {}, lv: (st && st.live) || {}, wt: a ? winText(a) : "" }) },
   { sec: "system", id: "cpu", kind: "line", title: "CPU of every process (% of one core)", fmt: v => fmtDec(v) + " %", series: [{ key: "cpu", name: "CPU", c: C.c1 }] },
   { sec: "system", id: "loop", kind: "line", title: "Crawler loop and store dispatch (ms)", fmt: v => fmtDec(v) + " ms",
     series: [{ key: "loop_ms", name: "Loop (slowest worker)", c: C.c3 }, { key: "dispatch_ms", name: "Store dispatch", c: C.c2 }] },
@@ -259,6 +270,8 @@ function makeCard(def) {
     else if (def.kind === "matrix") node = scanMatrix(def.get(a));
     else if (def.kind === "workers") node = workersTable(def.get(a, st));
     else if (def.kind === "conns") node = connsTable(def.get(a, st));
+    else if (def.kind === "transport") node = transportCard(def.get(a, st));
+    else if (def.kind === "dhtq") node = dhtCard(def.get(a, st));
     else if (def.kind === "dead") node = deadTable(def.get(a));
     else node = topTable(def.get(a));
     if (card.tbBtn) card.tbBtn.textContent = asTable ? "Chart" : "Table";
@@ -362,28 +375,23 @@ function workersTable(lv) {
       lv.memory_level ? UI.tag("memory guard active", "warn") : null,
       lv.workers_mb_h != null ? UI.tag("growth" + growth(lv)) : null,
       lv.trim_freed_mb ? UI.tag(`malloc trims gave back ${fmtNum(lv.trim_freed_mb)} MB`) : null),
-    UI.table(["#", "DHT port", ["State", null, "is-left"], "DHT nodes", "Probes", "CPU", "Loop", "↓ / ↑", "Incoming", ["Memory / cap", "Hover a worker's memory for the sizes of its structures"], ["MB/h", "Growth over the last hour (shown after 10 min): ~0 once warmed up"]],
+    UI.table(["#", "DHT port", ["State", null, "is-left"], "DHT nodes", ["DHT node", "full: answers other nodes · read-only (BEP 43): only asks"], "Probes", "CPU", "Loop", "↓ / ↑", "Incoming", ["Memory / cap", "Hover a worker's memory for the sizes of its structures"], ["MB/h", "Growth over the last hour (shown after 10 min): ~0 once warmed up"]],
       ws.map(w => h("tr", { class: w.alive ? "" : "is-bad" },
         h("td", null, String(w.i)), h("td", { class: "mono" }, String(w.port)),
         h("td", { class: "is-left", title: w.error || "" }, w.alive ? UI.tag(`up ${fmtDur(w.uptime)}` + (w.restarts ? ` · ${w.restarts} restart(s)` : ""), "ok") : UI.tag("down" + (w.error ? ": " + w.error : ""), "bad")),
-        h("td", null, fmtNum(w.dht_nodes || 0)), h("td", null, fmtNum(w.probes || 0)),
+        h("td", null, fmtNum(w.dht_nodes || 0)), h("td", null, w.dht_ro == null ? "—" : w.dht_ro ? "read-only" : "full"), h("td", null, fmtNum(w.probes || 0)),
         h("td", { class: (w.cpu || 0) > 85 ? "is-warn" : "" }, w.cpu != null ? fmtDec(w.cpu) + " %" : "—"),
         h("td", { title: w.cpu_brake < 1 ? "CPU brake active" : "" }, w.loop_ms != null ? fmtDec(w.loop_ms) + " ms" + (w.cpu_brake < 1 ? " ⚠" : "") : "—"),
         h("td", null, `${fmtRate(w.rx_bps || 0)} / ${fmtRate(w.tx_bps || 0)}`),
-        h("td", { class: w.incoming ? "" : "is-warn", title: w.incoming ? "" : "No incoming connection: is this port forwarded?" }, fmtNum(w.incoming || 0)),
+        h("td", { class: w.incoming || w.dht_ro ? "" : "is-warn", title: w.incoming ? "" : w.dht_ro ? "Read-only DHT node: other nodes stop writing to it" : "No incoming connection: is this port forwarded?" }, fmtNum(w.incoming || 0)),
         h("td", { class: w.recycles ? "is-warn" : "", title: (w.recycles ? `Recycled ${w.recycles} time(s) for memory: a leak to report\n` : "") + diag(w) },
           (w.mem_mb != null ? fmtNum(w.mem_mb) + (w.cap_mb ? " / " + fmtNum(w.cap_mb) : "") + " MB" : "—") + (w.recycles ? ` · ${w.recycles} recycle(s)` : "")),
         h("td", { class: (w.mb_h || 0) > 20 ? "is-warn" : "" }, w.mb_h != null ? (w.mb_h > 0 ? "+" : "") + fmtDec(w.mb_h) : "—")))));
 }
 function connsTable(d) {
-  const c = d.c, lv = d.lv, g = n => c[n] || 0;
-  const okFail = (ok, fail) => `${fmtNum(g(ok))} ok · ${fmtNum(g(fail))} failed (${fmtPct(g(ok), g(ok) + g(fail))})`;
+  const c = d.c, g = n => c[n] || 0;
   const scans = g("scans");
   const rows = [
-    ["uTP connections", okFail("conn_utp_ok", "conn_utp_fail"), "Outgoing uTP (BEP 29, over the DHT UDP port): tried first"],
-    ["TCP connections", okFail("conn_tcp_ok", "conn_tcp_fail"), "Outgoing TCP: when uTP gets no answer, or the peer only speaks TCP"],
-    ["Incoming connections now", fmtNum(lv.incoming_connections || 0), "TCP + uTP + unsolicited DHT queries (the ports are reachable)"],
-    ["Incoming uTP (total)", fmtNum(g("incoming_utp")), "Peers that connected to us over uTP (often behind NAT)"],
     ["PEX messages", fmtNum(g("pex_msgs")), "Peer exchange (BEP 11): connected peers telling us about other peers"],
     ["Peers learnt by PEX", `${fmtNum(g("pex_peers"))} · ${fmtNum(g("pex_connects"))} connected`],
     ["DHT scrape answers (BEP 33)", fmtNum(g("bep33_replies")), "DHT nodes that answered a get_peers with Bloom filters of the seeders and leechers they store"],
@@ -392,8 +400,6 @@ function connsTable(d) {
     ["…reaching some peer", fmtPct(g("scans_reached"), scans)],
     ["…reaching a seeder", fmtPct(g("scans_seeded"), scans)],
     ["Seeders reached per measurement", scans ? fmtDec(g("seeds_reached") / scans) : "—"],
-    ["Unreachable peers skipped", `${fmtNum(g("dead_peer_skips"))} attempts saved · ${fmtNum(g("dead_peers_marked"))} marked · ${fmtNum(lv.dead_peers || 0)} remembered now`,
-     "Addresses that did not connect (no answer in time, refused, no route) are skipped by every probe for a while (Admin → Settings: Skip unreachable peers for)"],
     ["Metadata probes where nobody accepted", fmtPct(g("fail_noconnect"), g("metadata_ok") + g("fail_nopeers") + g("fail_noconnect") + g("fail_nometa")),
      "Share of the finished metadata probes where every connection attempt failed"],
     ["Metadata probes ended early", `${fmtNum(g("probe_idle_end"))} · ${fmtPct(g("probe_idle_end"), g("fail_nopeers") + g("fail_noconnect") + g("fail_nometa"))} of the failed ones`,
@@ -402,6 +408,81 @@ function connsTable(d) {
      "Times a slot skipped the get_peers queue because it already had its share of the metadata probes (Admin → Settings: get_peers hashes)"],
   ];
   return h("dl", { class: "facts" }, rows.map(([label, v, tip]) => [h("dt", { title: tip || null }, label), h("dd", null, v)]));
+}
+/* ---------------------------------------------------------------- 5.7: Connections (counters of the last 30 days) */
+const since57 = UI.note.bind(null, "Counted from version 5.7 on: the figures appear as connections are made.");
+// how an outgoing session ended: the BitTorrent handshake, or why not ("no answer": nothing came back in time, uTP 3 s / TCP 7 s;
+// "opened, no handshake": encryption refused, closed, another torrent; "probe ended first": still opening when the probe finished)
+const OUTCOMES = [["hs_out", "Handshake done", "var(--ok)"], ["conn_fail_timeout", "No answer", "var(--c4)"],
+                  ["conn_fail_refused", "Refused", "var(--c2)"], ["conn_fail_unreach", "No route", "var(--c3)"],
+                  ["conn_hs_fail", "Opened, no handshake", "var(--c1)"], ["conn_fail_other", "Other error", "var(--ink-4)"],
+                  ["conn_cancelled", "Probe ended first", "var(--ink-4)"]];
+function outcomeRows(cn) {
+  const val = k => k === "hs_out" ? (cn.hs_out_mse || 0) + (cn.hs_out_plain || 0) : cn[k] || 0;
+  const tot = OUTCOMES.reduce((x, [k]) => x + val(k), 0);
+  return tot ? OUTCOMES.map(([k, name, color]) => ({ name, v: val(k), color, extra: fmtPct(val(k), tot) })) : [];
+}
+function handshakeRows(cn) {
+  const rows = [["hs_out_mse", "Outgoing, encrypted (MSE)"], ["hs_out_plain", "Outgoing, plain"], ["hs_in_mse", "Incoming, encrypted (MSE)"], ["hs_in_plain", "Incoming, plain"]];
+  const tot = rows.reduce((x, [k]) => x + (cn[k] || 0), 0);
+  return tot ? rows.map(([k, name], i) => ({ name, v: cn[k] || 0, color: i < 2 ? C.c1 : C.c3, extra: fmtPct(cn[k] || 0, tot) })) : [];
+}
+const MODE_LABEL = { both: "uTP first, then TCP", utp: "uTP only", tcp: "TCP only" };
+function transportCard(d) {
+  const c = d.c, lv = d.lv, g = k => c[k] || 0;
+  const made = g("conn_utp_ok") + g("conn_tcp_ok");
+  const row = (name, k, tip) => {
+    const ok = g(`conn_${k}_ok`), fail = g(`conn_${k}_fail`), att = ok + fail, p = att ? ok / att * 100 : 0;
+    return h("tr", null, h("th", { class: "is-left", title: tip }, name), h("td", null, fmtNum(att)), h("td", { class: "is-ok" }, fmtNum(ok)), h("td", null, fmtNum(fail)),
+      h("td", { class: "is-strong" }, att ? fmtDec(p) + " %" : "—"), h("td", null, fmtPct(ok, made)),
+      h("td", { class: "is-left" }, h("div", { class: "stackbar stackbar--thin", role: "img", "aria-label": `${fmtDec(p)} % answered` },
+        att ? [h("i", { style: `flex-basis:${p.toFixed(2)}%;background:var(--ok)`, title: `${fmtNum(ok)} connected` }),
+               h("i", { style: `flex-basis:${(100 - p).toFixed(2)}%;background:var(--c4)`, title: `${fmtNum(fail)} failed` })] : null)));
+  };
+  const mode = lv.peer_transport || "both", joined = g("conn_tcp_joined"), utpAtt = g("conn_utp_ok") + g("conn_utp_fail");
+  return h("div", { class: "stack" },
+    h("div", { class: "chips" },
+      UI.tag("Transport: " + (MODE_LABEL[mode] || mode)),
+      mode === "both" && lv.tcp_after_s != null ? UI.tag(`TCP joins after ${fmtDec(+lv.tcp_after_s)} s`) : null,
+      lv.encryption ? UI.tag("Encryption: " + lv.encryption) : null,
+      UI.tag(`${fmtNum(lv.peers_connected || 0)} connected · ${fmtNum(lv.peers_half_open || 0)} opening now`)),
+    utpAtt + g("conn_tcp_ok") + g("conn_tcp_fail") ? UI.table([["Transport", null, "is-left"], "Attempts", "Connected", "Failed", "Answered", ["Share", "Of the connections made"], ["", null, "is-left"]],
+      [row("uTP", "utp", "uTP (BEP 29) over the DHT UDP port: tried first. A uTP attempt that lost the race to TCP counts as failed"),
+       row("TCP", "tcp", "TCP to the peer's port: joins uTP after the head start, or alone in TCP-only mode")]) : UI.empty("No connection yet"),
+    h("dl", { class: "facts" },
+      h("dt", { title: "Each one is a second connection (one more router table entry) for the same peer. Admin → Settings → Peer connections: raise “TCP joins uTP after” to have fewer" },
+        "TCP joined a uTP attempt"), h("dd", null, joined ? `${fmtNum(joined)} · ${fmtPct(joined, utpAtt)} of the uTP attempts` : "—"),
+      h("dt", { title: "The peer refused the encrypted handshake and was connected again in plain text (a second connection). Handshake encryption “plain” avoids it" },
+        "Plain again after MSE was refused"), h("dd", null, fmtNum(g("conn_mse_retry"))),
+      h("dt", { title: "Peers that connected to us (the ports are reachable): TCP and uTP" }, "Peers connecting to us"),
+        h("dd", null, `TCP ${fmtNum(g("incoming_tcp"))} · uTP ${fmtNum(g("incoming_utp"))}`),
+      h("dt", { title: "Addresses that did not connect (no answer, refused, no route) are skipped by every probe for a while: attempts not made (Admin → Settings → Unreachable peers)" },
+        "Unreachable addresses skipped"), h("dd", null, `${fmtNum(g("dead_peer_skips"))} attempts saved · ${fmtNum(g("dead_peers_marked"))} marked · ${fmtNum(lv.dead_peers || 0)} remembered now`)),
+    UI.note(`Totals ${d.wt || "since the start"}.`));
+}
+const DHT_Q = [["ping", "ping"], ["find_node", "find_node"], ["get_peers", "get_peers"], ["announce_peer", "announce_peer"],
+               ["sample_infohashes", "sample_infohashes (BEP 51)"], ["other", "other"]];
+function dhtCard(d) {
+  const c = d.c, lv = d.lv, g = k => c[k] || 0;
+  const rin = DHT_Q.reduce((x, [k]) => x + g("dht_q_in_" + k), 0), rout = DHT_Q.reduce((x, [k]) => x + g("dht_q_out_" + k), 0);
+  const ro = lv.dht_read_only_nodes || 0, n = lv.workers_total || (lv.workers || []).length || 0;
+  if (!rin && !rout && !g("dht_q_in_dropped")) return h("div", { class: "stack" }, UI.empty("No DHT query counted yet"), since57());
+  return h("div", { class: "stack" },
+    h("div", { class: "chips" },
+      n ? UI.tag(ro ? `${ro} of ${n} DHT nodes read-only (BEP 43)` : `${n} full DHT node${n === 1 ? "" : "s"}`, ro ? "warn" : null,
+        "Read-only nodes do not answer other nodes and are not kept in their tables: fewer packets come in (Admin → Settings → DHT node)") : null,
+      g("dht_q_in_ignored") ? UI.tag(`${fmtNum(g("dht_q_in_ignored"))} not answered (read-only)`) : null,
+      g("dht_q_in_dropped") ? UI.tag(`${fmtNum(g("dht_q_in_dropped"))} dropped above the cap`, "warn", "More queries per second than “DHT queries answered / s”") : null,
+      UI.tag(`${fmtPct(g("dht_q_timeouts"), rout)} of the sent queries got no answer`)),
+    UI.table([["Query", null, "is-left"], ["Received", "Queries other nodes sent to ours"], ["", null, "is-left"], ["Sent", "Queries our lookups and sampling sent"], ["", null, "is-left"]],
+      [...DHT_Q.map(([k, name]) => {
+        const i = g("dht_q_in_" + k), o = g("dht_q_out_" + k);
+        if (!i && !o) return null;
+        const bar = (v, tot, col) => h("td", { class: "is-left" }, h("div", { class: "bars__track bars__track--cell" }, h("i", { style: `width:${tot ? Math.max(v / tot * 100, v ? 1 : 0).toFixed(1) : 0}%;background:${col}` })));
+        return h("tr", null, h("th", { class: "is-left mono" }, name), h("td", null, fmtNum(i)), bar(i, rin, C.c4), h("td", null, fmtNum(o)), bar(o, rout, C.c3));
+      }).filter(Boolean),
+       h("tr", null, h("th", { class: "is-left" }, "Total"), h("td", { class: "is-strong" }, fmtNum(rin)), h("td"), h("td", { class: "is-strong" }, fmtNum(rout)), h("td"))]),
+    UI.note(`Totals ${d.wt || "since the start"}. Every query to or from a different node is a new entry in a router's connection table.`));
 }
 // 5.2: torrents removed after days without any sign of life (tombstones) and how long they lived, by category
 function deadTable(d) {

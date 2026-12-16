@@ -7,7 +7,9 @@
 - BEP 42: once our external IP is known (the "ip" field of the answers), the node id is derived from it, as nodes that
   enforce BEP 42 expect;
 - BEP 33 (DHT scrape): get_peers with scrape=1 is answered with Bloom filters of the seeds (BFsd) and the other peers
-  (BFpe) we store, and our own lookups can ask for them (the union estimates the size of the swarm on the DHT).
+  (BFpe) we store, and our own lookups can ask for them (the union estimates the size of the swarm on the DHT);
+- BEP 43 (5.7): a read-only node (Node.read_only) puts "ro": 1 in its queries and answers nobody, so other nodes do not
+  keep it in their routing tables: it looks up and samples like the others with far fewer packets coming in.
 
 IPv4 only. Everything received is untrusted: malformed messages are dropped, sizes are bounded.
 """
@@ -35,7 +37,8 @@ PEERS_PER_TORRENT = 100           # what we store for others (announce_peer)
 STORED_TORRENTS = 2000
 PEER_TTL = 1800
 SAMPLE_INTERVAL = 21600           # seconds we ask others to wait before sampling us again (BEP 51)
-IN_QPS_MAX = 3000                 # incoming queries answered per second (above: dropped)
+IN_QPS_MAX = 3000                 # incoming queries answered per second (above: dropped); Node.in_qps_max (setting dht_in_qps)
+Q_TYPES = ("ping", "find_node", "get_peers", "announce_peer", "sample_infohashes")   # query names counted one by one
 MAX_PENDING = 4096                # outstanding transactions
 VERSION = b"DS\x04\x09"
 BLOOM_BYTES = 256                 # BEP 33: 2048-bit Bloom filters, k = 2
@@ -268,9 +271,13 @@ class Node(asyncio.DatagramProtocol):
         self.contacted = OrderedDict()          # addresses we sent to recently (to tell unsolicited queries apart)
         self.ext_votes = {}                     # ip -> set of nodes that said it is our address (distinct voters)
         self.ext_ip = None
-        self.stats = Counter()                  # q_in_<type>, q_out_<type>, r_in, timeouts, errors_in, dropped, bytes_in/out
+        self.stats = Counter()                  # q_in_<type|other>, q_out_<type>, r_in, timeouts, dropped, ignored, bytes_in/out
         self.closed = False
         self.utp = None                         # utp.Mux sharing this socket (uTP datagrams go to it)
+        # 5.7 (BEP 43): a read-only node marks its queries "ro": 1, so other nodes do not put it in their routing tables,
+        # and does not answer queries (it still reads the infohash of a get_peers): far fewer packets come in
+        self.read_only = False
+        self.in_qps_max = IN_QPS_MAX
 
     # -------------------------------------------------------------- transport
     def connection_made(self, transport):
@@ -349,7 +356,10 @@ class Node(asyncio.DatagramProtocol):
         if len(self.contacted) > 20000:
             self.contacted.popitem(last=False)
         self.stats["q_out_" + q] += 1
-        self._send({b"t": tid, b"y": b"q", b"q": q.encode(), b"a": a, b"v": VERSION}, addr)
+        msg = {b"t": tid, b"y": b"q", b"q": q.encode(), b"a": a, b"v": VERSION}
+        if self.read_only:
+            msg[b"ro"] = 1                          # BEP 43: top-level key
+        self._send(msg, addr)
         return fut
 
     def _timeout(self, tid):
@@ -422,7 +432,7 @@ class Node(asyncio.DatagramProtocol):
         if now - w[0] >= 1.0:
             w[0], w[1] = now, 0
         w[1] += 1
-        if w[1] > IN_QPS_MAX:
+        if w[1] > self.in_qps_max:
             self.stats["dropped"] += 1
             return
         if now - self._secret_at > TOKEN_ROTATE:
@@ -434,10 +444,16 @@ class Node(asyncio.DatagramProtocol):
         nid = a.get(b"id")
         if not isinstance(nid, bytes) or len(nid) != 20:
             return self._error(tid, addr, 203, "bad id")
-        qs = q.decode("latin-1")[:24]
-        self.stats["q_in_" + qs] += 1
+        qs = q.decode("latin-1")
+        self.stats["q_in_" + (qs if qs in Q_TYPES else "other")] += 1      # bounded keys: the name comes from strangers
         self._event("query_in", addr, addr not in self.contacted)
-        if not a.get(b"ro"):
+        if self.read_only:
+            self.stats["ignored"] += 1              # BEP 43: no answer, the asker forgets us
+            ih = a.get(b"info_hash")
+            if q == b"get_peers" and isinstance(ih, bytes) and len(ih) == 20:
+                self._event("get_peers", ih.hex(), addr)
+            return
+        if msg.get(b"ro") != 1 and a.get(b"ro") != 1:   # BEP 43 (top level; inside "a" from older clients)
             self.table.add(nid, addr, now)
         r = {b"id": self.id}
         if q == b"ping":

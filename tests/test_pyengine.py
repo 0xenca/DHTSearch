@@ -1,7 +1,7 @@
 """The own engine (pyengine/) on 127.0.0.1, no Internet:
 
 - bencoding limits, MSE both ways (RC4 and plain selected, unknown torrent), BEP 42 node ids (spec vectors);
-- DHT: an iterative get_peers through 3 nodes finds a stored peer;
+- DHT: an iterative get_peers through 3 nodes finds a stored peer; a read-only node (BEP 43, 5.7) and the queries/s cap;
 - peer connections: MSE refused -> plain, plain-only peer with "require", lazy bitfield + have = seeder, half bitfield = leecher;
 - OwnEngine in a thread with a worker's RemoteStore: fetch with a known peer (metadata, files, health breakdown, peers),
   a UDP tracker (scrape + announce peers, probe_trackers on), a re-scan without trackers (BEP 33 estimate), a re-scan
@@ -244,6 +244,48 @@ def _protocols(aux):
     aux.call(lookup_case())
     print("DHT: iterative get_peers through 3 nodes finds the stored peer: OK")
 
+    async def read_only_case():                         # 5.7, BEP 43 (setting dht_full_nodes) and the dht_in_qps cap
+        loop = asyncio.get_running_loop()
+
+        class Ev:
+            def __init__(self):
+                self.gp = []
+
+            def dht_get_peers(self, ih, addr):
+                self.gp.append(ih)
+        ev = Ev()
+        full, ro = krpc.Node(None, allow_private=True), krpc.Node(ev, allow_private=True)
+        ro.read_only = True
+        tf, _ = await loop.create_datagram_endpoint(lambda: full, local_addr=("127.0.0.1", 0))
+        tr, _ = await loop.create_datagram_endpoint(lambda: ro, local_addr=("127.0.0.1", 0))
+        fa, ra = tf.get_extra_info("sockname")[:2], tr.get_extra_info("sockname")[:2]
+        try:
+            r = await ro.query(fa, "ping")                  # a read-only node asks as usual (and learns the full one)…
+            assert r[b"id"] == full.id and any(a == fa for _n, a in ro.table.nodes())
+            assert not any(a == ra for _n, a in full.table.nodes()), "…but is not put in the full node's table"
+            ih = os.urandom(20)
+            try:
+                await full.query(ra, "get_peers", {b"info_hash": ih}, timeout=0.5)
+                raise AssertionError("a read-only node answered")
+            except krpc.KRPCError:
+                pass
+            assert ro.stats["ignored"] == 1 and ro.stats["q_in_get_peers"] == 1 and ev.gp == [ih.hex()], (ro.stats, ev.gp)
+            ro.read_only, ro.in_qps_max = False, 2          # full again; at most 2 answered per second
+            ro._in_window = [0.0, 0]
+            res = await asyncio.gather(*(full.query(ra, "ping", timeout=0.5) for _ in range(4)), return_exceptions=True)
+            assert sum(isinstance(x, dict) for x in res) == 2 and ro.stats["dropped"] == 2, (res, ro.stats)
+            try:
+                await ro.query(fa, "x" * 30)                # an unknown query name: counted as "other" (bounded keys)
+                raise AssertionError("an unknown query answered")
+            except krpc.KRPCRemoteError:
+                pass
+        finally:
+            tf.close()
+            tr.close()
+        assert full.stats["q_in_other"] == 1 and not any(k.startswith("q_in_x") for k in full.stats), dict(full.stats)
+    aux.call(read_only_case())
+    print("DHT: read-only node (BEP 43) asks but is not kept and answers nobody; queries/s cap; bounded query names: OK")
+
     info, ih, n = make_torrent(n_files=2, size=70000)
 
     async def wire_cases():
@@ -352,13 +394,58 @@ def _dead_peers():
     job.on_closed(sess("10.9.1.4", "PeerError: bad handshake"), True)
     assert E.peer_key("10.9.1.1", 2000) in eng.dead_peers and len(eng.dead_peers) == 3, list(eng.dead_peers)
     assert eng.mem_diag()["dead_peers"] == 3
+    # 5.7: how outgoing sessions end (Analytics → Connections); incoming ones and handshaken ones are not counted here
+    assert st.counters["conn_fail_timeout"] == 1 and st.counters["conn_fail_other"] == 1, dict(st.counters)
+    assert E.fail_kind(f"connect: [Errno {errno.ECONNREFUSED}] Connect call failed") == "refused"
+    assert E.fail_kind(f"connect: [Errno {errno.ENETUNREACH}] Network is unreachable") == "unreach"
+    assert E.fail_kind("connect: ConnectionResetError") == "other" and E.fail_kind("connect: TimeoutError") == "timeout"
+    job.on_closed(sess("10.9.1.6", f"connect: [Errno {errno.EHOSTUNREACH}] No route to host"), False)
+    s7 = sess("10.9.1.7", "MSEError: refused")
+    s7.transport = "tcp"                                 # opened, no BitTorrent handshake
+    job.on_closed(s7, False)
+    job.on_closed(sess("10.9.1.8", ""), False)           # the probe ended while it was connecting
+    assert (st.counters["conn_fail_unreach"], st.counters["conn_hs_fail"], st.counters["conn_cancelled"]) == (1, 1, 1)
+    job.note("conn_tcp_joined")
+    assert st.counters["conn_tcp_joined"] == 1
+    # 5.7: peer_transport → what peerwire.connect gets (mux or None, TCP allowed)
+    mux = object()
+    eng.utp = mux
+    for mode, want in (("both", (mux, True)), ("utp", (mux, False)), ("tcp", (None, True)), ("bogus", (mux, True))):
+        eng.cfg["utp"] = True
+        eng.apply_setting("peer_transport", mode)
+        assert eng._transport() == want, (mode, eng._transport())
+    eng.cfg["utp"] = False                               # the older cfg switch still means TCP only
+    eng.apply_setting("peer_transport", "utp")
+    assert eng._transport() == (None, True)
+    eng.utp = None
+    # 5.7: workers from dht_full_nodes on run a read-only DHT node (BEP 43); dht_in_qps is this worker's share already
+    eng.node, eng.worker_index = krpc.Node(None, allow_private=True), 2
+    eng.apply_setting("dht_full_nodes", 2)
+    assert eng.node.read_only and eng.live["dht_read_only"]
+    eng.apply_setting("dht_full_nodes", 3)
+    eng.apply_setting("dht_in_qps", 250)
+    assert not eng.node.read_only and eng.node.in_qps_max == 250
+    # the node's query counts become store counters (deltas: nothing is counted twice)
+    eng.node.stats.update({"q_in_get_peers": 5, "q_out_find_node": 7, "ignored": 2, "dropped": 1, "timeouts": 3})
+    eng._dht_counters()
+    eng.node.stats["q_in_get_peers"] += 1
+    eng._dht_counters()
+    got = {k: st.counters[k] for k in ("dht_q_in_get_peers", "dht_q_out_find_node", "dht_q_in_ignored", "dht_q_in_dropped",
+                                        "dht_q_timeouts")}
+    assert got == {"dht_q_in_get_peers": 6, "dht_q_out_find_node": 7, "dht_q_in_ignored": 2, "dht_q_in_dropped": 1,
+                   "dht_q_timeouts": 3}, got
+    from shards import flow_counts
+    fc = flow_counts(dict(st.counters))
+    assert fc["qo"] == 7 and fc["qi"] == 6 + 1 and fc["ft"] == fc["fu"] == 0, fc
+    eng.node = None
     eng.apply_setting("dead_peer_min", 0)                # off: nothing is remembered or skipped
     eng.mark_dead(("10.9.1.5", 1))
     assert not eng.is_dead(("10.9.1.1", 2000), time.time())
     eng._prune_dead(time.time())
     assert not eng.dead_peers
     shutil.rmtree(tmp, ignore_errors=True)
-    print("unreachable peers: errors that mark, TTL, cap, skipped without an attempt, off at 0: OK")
+    print("unreachable peers: errors that mark, TTL, cap, skipped without an attempt, off at 0; 5.7: session endings counted, "
+          "transport modes: OK")
 
 
 def _probe_endings():

@@ -70,6 +70,9 @@ PEX_MAX = 200                    # PEX peers queued per probe
 DEAD_PEER_MIN = 30               # 5.5: minutes an address that did not connect (timeout / refused) is skipped by every probe
 DEAD_PEERS_MAX = 200_000         # addresses remembered (total for all workers: shards.SPLIT_KEYS splits it)
 DEAD_ERRNOS = (errno.ECONNREFUSED, errno.EHOSTUNREACH)   # connect errors that say the peer is gone (not EMFILE, ENETUNREACH…)
+TRANSPORTS = ("both", "utp", "tcp")   # 5.7: cfg peer_transport (uTP first + TCP after tcp_after_s / uTP only / TCP only)
+DHT_OTHER = {"dropped": "dht_q_in_dropped", "ignored": "dht_q_in_ignored", "timeouts": "dht_q_timeouts"}   # node.stats → counters
+DHT_FULL_ALL = 16                     # cfg dht_full_nodes: workers whose DHT node answers others (the rest are read-only, BEP 43)
 
 
 def _now():
@@ -81,6 +84,18 @@ def dead_error(err):
     if not err.startswith("connect: "):
         return False
     return err.startswith("connect: Timeout") or any(err.startswith(f"connect: [Errno {n}]") for n in DEAD_ERRNOS)
+
+
+def fail_kind(err):
+    """Why an outgoing session that never connected failed (5.7, counter conn_fail_<kind>): timeout, refused, unreachable,
+    other. err is peerwire's Session.error ("connect: …")."""
+    if err.startswith("connect: Timeout"):
+        return "timeout"
+    if err.startswith(f"connect: [Errno {errno.ECONNREFUSED}]") or "refused" in err.lower():
+        return "refused"
+    if any(err.startswith(f"connect: [Errno {n}]") for n in (errno.EHOSTUNREACH, errno.ENETUNREACH)):
+        return "unreach"
+    return "other"
 
 
 def peer_key(ip, port):
@@ -161,6 +176,10 @@ class Job:
         return n
 
     # ------------------------------------------------------------- peerwire callbacks
+    def note(self, key):
+        """A connection event counted as it is (peerwire: conn_tcp_joined, conn_mse_retry)."""
+        self.eng.store.counters[key] += 1
+
     def on_transport(self, s, kind, ok):
         if ok:
             self.eng.live_c[kind + "_ok"] += 1
@@ -190,6 +209,8 @@ class Job:
         self.eng.live_c["handshakes"] += 1
         if s.encrypted:
             self.eng.live_c["encrypted"] += 1
+        # 5.7: handshakes by direction and encryption (Analytics → Connections)
+        self.eng.store.counters[f"hs_{'in' if s.incoming else 'out'}_{'mse' if s.encrypted else 'plain'}"] += 1
 
     def meta_known(self):
         """Metadata in hand, or a re-scan that already knows the number of pieces (seeders told by their bitfield)."""
@@ -249,8 +270,17 @@ class Job:
         eng = self.eng
         if not connected and s.error.startswith("connect: Timeout"):
             eng.live_c["connect_timeouts"] += 1
-        if not connected and not s.incoming and dead_error(s.error):
-            eng.mark_dead((s.ip, s.port))
+        if not connected and not s.incoming:
+            # 5.7: how outgoing sessions end without a BitTorrent handshake (Analytics → Connections)
+            if s.transport:
+                key = "conn_hs_fail"                       # the connection opened, the handshake did not happen
+            elif not s.error:
+                key = "conn_cancelled"                     # the probe ended while it was connecting
+            else:
+                key = "conn_fail_" + fail_kind(s.error)
+            eng.store.counters[key] += 1
+            if dead_error(s.error):
+                eng.mark_dead((s.ip, s.port))
         if s.stream is not None and s.transport != "utp":   # uTP datagrams are counted by the Mux
             eng.traffic_rx += s.stream.rx
             eng.traffic_tx += s.stream.tx
@@ -360,6 +390,8 @@ class OwnEngine(threading.Thread):
              "nopeer_giveup": 30, "bep51_buffer": 2000, "use_trackers": True, "probe_trackers": False, "refresh": True,
              "relookup_s": RELOOKUP_S, "fetch_lookups": FETCH_LOOKUPS, "fetch_idle_end_s": FETCH_IDLE_END_S,
              "bep51_rotate": BEP51_ROTATE,
+             "peer_transport": "both", "tcp_after_s": peerwire.UTP_HEADSTART,
+             "dht_full_nodes": DHT_FULL_ALL, "dht_in_qps": krpc.IN_QPS_MAX,
              "encryption": "prefer",
              "utp": True,
              "bootstrap": None, "allow_private": False, "state_file": os.path.join(store.dir, "dht_state.bin")}
@@ -400,6 +432,7 @@ class OwnEngine(threading.Thread):
         self.sample_supported = True
         self.dead_peers = {}              # peer_key(ip, port) -> when it last failed to connect, whole seconds (oldest first)
         self.stale_nodes = set()          # answering BEP 51 nodes whose last bep51_rotate answers brought no new hash
+        self._dht_seen = Counter()        # node.stats already added to the store counters (dht_q_* deltas, 5.7)
 
     # ------------------------------------------------------------------ contract
     def stop(self):
@@ -427,6 +460,26 @@ class OwnEngine(threading.Thread):
         self.cfg[key] = value
         if key == "probe_timeout":
             self._update_timeout()
+        elif key in ("dht_full_nodes", "dht_in_qps"):
+            self._apply_dht()
+
+    def _apply_dht(self):
+        """5.7: the DHT node of workers ≥ dht_full_nodes is read-only (BEP 43); dht_in_qps caps the queries it answers."""
+        nd = self.node
+        if nd is None:
+            return
+        nd.read_only = self.worker_index >= int(self.cfg.get("dht_full_nodes", DHT_FULL_ALL))
+        nd.in_qps_max = max(int(self.cfg.get("dht_in_qps") or krpc.IN_QPS_MAX), 1)
+        self.live["dht_read_only"] = nd.read_only
+
+    def _transport(self):
+        """(mux or None, use_tcp) for peerwire.connect from cfg peer_transport (cfg utp False = TCP only, as before 5.7)."""
+        mode = self.cfg.get("peer_transport", "both")
+        if mode not in TRANSPORTS or self.utp is None:
+            mode = "both" if self.utp is not None else "tcp"
+        if not self.cfg.get("utp", True):
+            mode = "tcp"
+        return (None if mode == "tcp" else self.utp), mode != "utp"
 
     # ------------------------------------------------------------------ dead peers (5.5)
     def _dead_ttl(self):
@@ -489,6 +542,7 @@ class OwnEngine(threading.Thread):
             return
         self.utp = self.node.utp = utp.Mux(self.node.send_raw, self._on_incoming_utp)   # uTP on the DHT socket
         self.utp.start()
+        self._apply_dht()
         self.trk = trk.Client(self.peer_id, port, self.cfg["allow_private"])
         await loop.create_datagram_endpoint(lambda: self.trk, local_addr=("0.0.0.0", 0))
         server = None
@@ -931,6 +985,8 @@ class OwnEngine(threading.Thread):
         self._ctok_t = now
         limit = self._conn_limit()
         dead_on = bool(self.dead_peers)
+        mux, use_tcp = self._transport()
+        tcp_after = float(self.cfg.get("tcp_after_s", peerwire.UTP_HEADSTART))
         jobs = [j for j in self.jobs.values() if j.queue and not j.finished and j.open < JOB_CONNS and j.attempts < JOB_ATTEMPTS]
         random.shuffle(jobs)
         while self._ctokens >= 1 and jobs and self.conns < limit:
@@ -958,8 +1014,7 @@ class OwnEngine(threading.Thread):
                 self._ctokens -= 1
                 self.live_c["connection_attempts"] += 1
                 t = self.loop.create_task(peerwire.connect(job, a[0], a[1], self.peer_id, self.cfg["encryption"],
-                                                           CONNECT_TIMEOUT, SESSION_MAX,
-                                                           self.utp if self.cfg.get("utp", True) else None))
+                                                           CONNECT_TIMEOUT, SESSION_MAX, mux, tcp_after, use_tcp))
                 job.tasks.add(t)
                 t.add_done_callback(lambda t, job=job: self._conn_done(job, t))
                 if job.queue and job.open < JOB_CONNS and job.attempts < JOB_ATTEMPTS:
@@ -975,6 +1030,7 @@ class OwnEngine(threading.Thread):
 
     async def _on_incoming(self, reader, writer):
         self.live_c["incoming_tcp"] += 1
+        self.store.counters["incoming_tcp"] += 1
         if self.conns >= self._conn_limit() or not self.jobs:
             writer.close()
             return
@@ -1156,6 +1212,7 @@ class OwnEngine(threading.Thread):
             rx_bps, tx_bps = max(rx_all - self._prev[3], 0) / dt, max(tx_all - self._prev[4], 0) / dt
             self.store.stats.add_traffic(drx, dtx)
         self._prev = (now, rx, tx, rx_all, tx_all)
+        self._dht_counters()
         lc = self.live_c
         connected = sum(1 for j in self.jobs.values() for s in j.sessions.values() if not s.closed)
         self.live.update({
@@ -1175,6 +1232,17 @@ class OwnEngine(threading.Thread):
             "dht_queries_in": sum(v for k, v in node.stats.items() if k.startswith("q_in_")),
             "dht_timeouts": node.stats["timeouts"], "external_ip_known": bool(node.ext_ip),
         })
+
+    def _dht_counters(self):
+        """5.7: the DHT node's query counts as store counters (persistent, 30-day window): dht_q_in_<type>, dht_q_out_<type>,
+        dht_q_in_dropped (above dht_in_qps), dht_q_in_ignored (read-only node), dht_q_timeouts."""
+        st, seen = self.node.stats, self._dht_seen
+        c = self.store.counters
+        for k in [k for k in st if k.startswith(("q_in_", "q_out_"))] + list(DHT_OTHER):
+            d = st.get(k, 0) - seen[k]
+            if d > 0:
+                c["dht_" + k if k.startswith("q_") else DHT_OTHER[k]] += d
+                seen[k] += d
 
     def _record_point(self, now):
         cpu = self.cpu.sample()

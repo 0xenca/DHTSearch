@@ -2,6 +2,41 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 5.7.0 — 2026-12-16
+
+Fewer connections for the router's table, each knob in its own section of Admin → Settings, and an Analytics section that
+shows every kind of connection. No data format change.
+- **Peer connections** (new section *Peer connections*, live):
+  - *Transport to peers* (`peer_transport`): `both` (uTP first, TCP joins), `utp` (uTP only) or `tcp` (TCP only);
+  - *TCP joins uTP after* (`tcp_after_s`, 1 s as before; 3 or more = TCP only once uTP got no answer);
+  - *Handshake encryption* (`encryption`): `prefer` (MSE, plain once more when refused: a second connection), `plain` or `require`.
+  In production every failed uTP attempt also started a TCP connection one second later: two router table entries per
+  unanswered peer.
+- **DHT node** (new section *DHT node*, live): *Workers with a full DHT node* (`dht_full_nodes`, 16 = all as before). The other
+  workers run a read-only node (BEP 43): `"ro": 1` in their queries, so other nodes do not keep them in their tables, and they
+  answer nobody (they still search, sample and read the infohash of a get_peers). Far fewer DHT queries come in (in production
+  ~270 a second, each a new router table entry), at the cost of fewer get_peers / announce_peer hashes. *DHT queries answered / s*
+  (`dht_in_qps`, 6000 in total, split among the workers; was 3000 per node, fixed). A node now also recognises `ro` at the top
+  level of a query, as BEP 43 says (it only looked inside `a`), and counts unknown query names as `other` (the names come from
+  strangers: their number is now bounded).
+- **Analytics → Connections** (new section, totals of the last 30 days):
+  - *New connections per second*: uTP attempts, TCP connects, DHT queries sent and received;
+  - *uTP and TCP*: attempts, connected, failed, share of the connections made, TCP that joined a uTP attempt, plain retries after
+    a refused MSE, peers connecting to us (TCP and uTP), unreachable addresses skipped, the transport settings in use;
+  - *How outgoing connections end*: handshake done, no answer, refused, no route, other error, opened without a BitTorrent
+    handshake, probe ended first;
+  - *Handshakes*: encrypted or plain, outgoing and incoming;
+  - *DHT node*: queries received and sent by type, not answered (read-only), dropped above the cap, sent without answer, how many
+    nodes are read-only.
+  The *Peer connections open* chart and the probes card (PEX, DHT estimate, swarm reach) move here. *Crawler processes* shows each
+  worker's DHT node (full / read-only).
+- New counters: `conn_fail_timeout`, `conn_fail_refused`, `conn_fail_unreach`, `conn_fail_other`, `conn_hs_fail`, `conn_cancelled`,
+  `conn_tcp_joined`, `conn_mse_retry`, `hs_out_mse`, `hs_out_plain`, `hs_in_mse`, `hs_in_plain`, `incoming_tcp`,
+  `dht_q_in_<type>`, `dht_q_out_<type>`, `dht_q_in_ignored`, `dht_q_in_dropped`, `dht_q_timeouts`. History points `fu`, `ft`, `fi`,
+  `qo`, `qi`.
+- Fix: the history now keeps `dpg` (dead torrents removed). It was sent since 5.2, but the packed history tiers dropped it, so the
+  *Dead torrents removed* chart stayed empty.
+
 ## 5.6.1 — 2026-12-16
 
 Test fix only; the service behaves exactly as 5.6.0.

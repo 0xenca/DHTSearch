@@ -198,8 +198,10 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   `compact_auto_pct` (0–90, default 10) and `compact_hour` (0–23, default 4) are panel-only (dest None, `DEFAULTS`). The tracker list
   source: panel > `--tracker` > `data/trackers.txt` > `DEFAULT_TRACKERS` (resolved in `app.main` before `unit_values`).
 - Groups = the sections (`fieldset.setgroup`) of Admin → Settings, in SPEC order. The user wants **each improvement in its own
-  section** (5.6): *Probe endings*, *Unreachable peers*, *Re-scan intervals*, *BEP 51 sampling*, *get_peers hashes* (constants `PE`,
-  `UP`, `RI`, `B5`, `GP`; `tests/test_settings.py` checks the members). Engine keys passed as they are: `app.ENGINE_KEYS`.
+  section** (5.6): *Probe endings*, *Unreachable peers*, *Re-scan intervals*, *BEP 51 sampling*, *get_peers hashes*, 5.7: *Peer
+  connections*, *DHT node* (constants `PE`, `UP`, `RI`, `B5`, `GP`, `PC`, `DN`; `tests/test_settings.py` checks the members). Engine
+  keys passed as they are: `app.ENGINE_KEYS` (numbers, clamped to SPEC) and `app.CHOICE_KEYS` (str in `settings.CHOICES`, else the
+  first choice). A str setting with `CHOICES` is a `<select>` in the panel (`describe()` → `choices`).
 - Apply: `live` via `Manager.apply_live` (crawler `apply_setting`, store `queue_max`, guard budget, `scraper_pps` hook; `trackers` →
   `set_magnet_trackers(configured=)` + crawler (cfg message to every worker) + hook `scraper` `refresh_trackers()`),
   `restart` (pending until restart; `/api/admin/restart` only under systemd: SIGUSR1 → exit 75 → `Restart=on-failure`),
@@ -222,7 +224,7 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   `settings.json` skipped silently (`engine`).
 - Processes use the **spawn** context + `Pipe`. Workers never import the Store or numpy. Worker i: port `port + i`, `state_file`
   `dht_state-i.bin` (worker 0: `dht_state.bin`; the engine stores `dht_own…`), `SPLIT_KEYS` (`connection_speed`, `connections_limit`,
-  `sample_qps`, `max_probes`) split /N. BEP 51 nodes sharded by `node_shard` = `crc32(addr) % N` (engine `_add_node`); seed nodes sent
+  `sample_qps`, `max_probes`, `dead_peers_max`, `dht_in_qps`) split /N. BEP 51 nodes sharded by `node_shard` = `crc32(addr) % N` (engine `_add_node`); seed nodes sent
   sharded at spawn.
 - **Engine contract** (what a worker runs: `shards.ENGINE` = `pyengine.engine:OwnEngine`, or cfg `engine_class` "module:Class" in
   tests): `Engine(store, cfg)` with `run`, `stop`, `_start_job(ih, kind)`, `jobs`, `live`, `tracker_stats`, `brake`, `apply_setting`,
@@ -337,8 +339,27 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   `conn_<utp|tcp>_<ok|fail>` (outgoing), live `<kind>_ok`. `Stream.read_exactly` is safe to time out and retry (partial data stays buffered).
   `Stream.write` drops writes when the writer `is_closing()` (5.2.1: asyncio logs every write to a lost TCP transport) and never
   raises: `Job.meta_released` calls `_maybe_fetch` on OTHER sessions; a lost session ends at its next read.
-- Analytics card `conns` (`connsTable`): uTP/TCP ok/fail, incoming (TCP, uTP), PEX, unreachable peers skipped, scans reached/seeded,
-  seeders per scan, fail_noconnect share (30-day counters).
+- Peer connections (5.7, settings group *Peer connections*, live, no `TS_*`): `peer_transport` both|utp|tcp → `OwnEngine._transport()`
+  = (mux or None, use_tcp) (cfg `utp` False still = TCP only); `tcp_after_s` (0–5, default `peerwire.UTP_HEADSTART` 1) → `connect(...,
+  tcp_after, use_tcp)` → `_open`: uTP alone `tcp_after` s, then TCP joins (`job.note("conn_tcp_joined")`); `use_tcp=False` never opens TCP
+  (uTP failure = the session's failure). `encryption` prefer|plain|require (cfg existed; now a setting): a plain retry after a refused
+  MSE = `job.note("conn_mse_retry")`. peerwire `_note(job, key)` calls `job.note` only when the job has it (SimpleJob has none).
+- Connection counters (5.7, store counters → 30-day window): `Job.on_closed` for outgoing sessions without a handshake:
+  `conn_hs_fail` (transport opened), `conn_cancelled` (no error: the probe ended while connecting), else `conn_fail_<fail_kind(error)>`
+  timeout|refused|unreach|other; `Job.on_connected` → `hs_<in|out>_<mse|plain>`; `_on_incoming` → `incoming_tcp`.
+- DHT node (5.7, group *DHT node*, live): `dht_full_nodes` (0–16, default 16 = all): `_apply_dht` (at start and on the setting) sets
+  `node.read_only = worker_index >= dht_full_nodes` and `node.in_qps_max` = cfg `dht_in_qps` (SPLIT_KEYS total, default 6000; was
+  `IN_QPS_MAX` 3000 per node). krpc read-only (BEP 43): queries carry top-level `ro: 1`; incoming queries counted (`q_in_*`,
+  `ignored`), `query_in` and the `get_peers` event still fire, no answer. Any node skips `table.add` for `ro` at the top level or in
+  `a`. `q_in_<name>` keys are bounded (`krpc.Q_TYPES`, else `other`). `_dht_counters` (from `_stats`) adds node.stats deltas to the
+  store: `dht_q_in_<type>`, `dht_q_out_<type>`, `dht_q_in_ignored`, `dht_q_in_dropped`, `dht_q_timeouts` (`DHT_OTHER`). Live
+  `dht_read_only` (worker row `dht_ro`, coordinator `dht_read_only_nodes`); `ShardedCrawler.snapshot` adds `peer_transport`,
+  `tcp_after_s`, `encryption` for the UI.
+- Analytics section **Connections** (5.7, `stats.js` sec `conn`): `flows` (line, unit `s`: history `fu`/`ft`/`qo`/`qi` from
+  `shards.flow_counts`, also `fi`), `transport` (`transportCard`), `outcomes` (`outcomeRows`), `hsenc` (`handshakeRows`), `dhtq`
+  (`dhtCard`), `peers` (moved from Network), `conns` (`connsTable`: PEX, BEP 33, scans reached/seeded, seeders per scan,
+  fail_noconnect share, probes ended early, get_peers held; 30-day counters). **A new history key must be in `stats.GAUGES` or
+  `stats.CUMULATIVE`**: the packed tiers keep only `FIELDS` (5.7 found `dpg` dropped since 5.2).
 - Unreachable peers (5.5): `OwnEngine.dead_peers` {`peer_key(ip, port)`: when it failed, int s} in insertion order (re-mark = pop +
   insert). 5.6: one int per address (packed IP << 16 | port; an IP that does not parse is not marked) ≈ 120 B instead of ~450 B with
   tuple keys; `mark_dead`/`is_dead` still take (ip, port).
@@ -349,7 +370,9 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   from the old end every 2 s; cap = cfg `dead_peers_max` (in `SPLIT_KEYS`: a total). Counters `dead_peers_marked`, `dead_peer_skips`
   (store counters: persistent, in the 30-day window); live and `mem_diag` `dead_peers` (summed in `_aggregate`). Settings rows in
   group *Unreachable peers* (live, no `TS_*`; `dead_peers_max` default 200 000 since 5.6, ≤ 2 000 000), CLI `--dead-peer-min`, `--dead-peers-max`, both in `ccfg` and the demo `dcfg`. Engine `_stats`: `incoming_utp`, `utp_conns`, `utp_half_open`, `utp_retransmits`, `utp_syn_rejected`.
-- Tests: `tests/test_pyengine.py` `_dead_peers()` (no network: errors, TTL, cap, skip without an attempt, off at 0), `_probe_endings()`
+- Tests: `tests/test_pyengine.py` `_dead_peers()` (no network: errors, TTL, cap, skip without an attempt, off at 0; 5.7: session
+  endings counted, `_transport()` modes, `_apply_dht`, `_dht_counters`, `flow_counts`), read-only node case in `_protocols`,
+  `tests/test_utp.py` (5.7: uTP only / TCP only / TCP joining noted / plain retry noted), `_probe_endings()`
   (relookup, idle end, live sessions keep a probe, 0 = off), `_bep51_rotation()` (pool size, stale nodes replaced, off at 0);
   `tests/test_utp.py` (two Muxes on 127.0.0.1, lossy/reordering sendto, windows, FIN/linger, RESET, incoming limits, SYN
   timeout, peerwire race), `tests/test_pyengine.py` (localhost only: fake seeders (TCP and/or uTP, PEX), fake UDP tracker, extra DHT
@@ -419,7 +442,7 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   admin `window.onAdminRefresh`). Nothing else may poll on a timer.
 - Analytics: `SECTIONS` + `DEFS` in `stats.js`, cards built once (`makeCard`, `#card-<id>`) and repainted in place (not while
   hovered); kinds: line, bars, top, life (5.5: *The last 30 days*, was *All-time record*), coverage, matrix, workers, conns, dead
-  (5.2: `deaths` line of `dpg`, `dead` = `deadTable`). Totals come from `analytics.window` (see Analytics and uptime).
+  (5.2: `deaths` line of `dpg`, `dead` = `deadTable`), transport, dhtq (5.7). Rate units `UNIT` d/h/m/s. Totals come from `analytics.window` (see Analytics and uptime).
   Range in `#range`, prefs in `localStorage.prefs`.
 - Admin console (`admin.js`): `.console` = side nav (`SUBTABS`, `localStorage.admSub`, `aria-selected`) + one `.console__pane`
   per section; only the visible one loads/refreshes; settings refresh is skipped while the form has unsaved edits (`CFG.dirty`).

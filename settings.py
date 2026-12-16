@@ -30,6 +30,7 @@ PWD_MIN = 10
 PBKDF2_ITER = 200_000
 
 PE, UP, RI, B5, GP = "Probe endings", "Unreachable peers", "Re-scan intervals", "BEP 51 sampling", "get_peers hashes"
+PC, DN = "Peer connections", "DHT node"          # 5.7
 # key, type, min, max, group, apply, installer variable, argparse dest (None = not a service option), label, help
 _S = [
     ("max_probes", int, 1, 5000, "Crawler", "live", "TS_MAX_PROBES", "max_probes", "Simultaneous probes",
@@ -61,6 +62,25 @@ _S = [
     ("dead_peers_max", int, 1000, 2000000, "Unreachable peers", "live", None, "dead_peers_max", "Unreachable peers remembered",
      "How many unreachable addresses are remembered in total (split among the workers; the oldest are forgotten first). "
      "About 120 bytes each (5.6): 200 000 ≈ 24 MB. Kept in memory only."),
+    ("peer_transport", str, None, None, PC, "live", None, "peer_transport", "Transport to peers",
+     "both: uTP first (over the DHT UDP port), TCP joins after “TCP joins uTP after” (at once when uTP fails); utp: uTP "
+     "only; tcp: TCP only. Every TCP that joins a uTP attempt is one more entry in the router's connection table: "
+     "Analytics → Connections counts them and shows how each transport answers."),
+    ("tcp_after_s", float, 0.0, 5.0, PC, "live", None, "tcp_after_s", "TCP joins uTP after (s)",
+     "With “both”: seconds uTP has alone before TCP is also tried for the same peer (1 s before 5.7). 0 = both at once; "
+     "3 or more = TCP only once uTP got no answer (uTP gives up after 3 s): fewer connections, slower to reach "
+     "TCP-only peers."),
+    ("encryption", str, None, None, PC, "live", None, "encryption", "Handshake encryption",
+     "prefer: encrypted (MSE) first and plain once more when the peer refuses it (a second connection to that peer); "
+     "plain: never encrypted (one connection, some peers refuse it); require: encrypted only."),
+    ("dht_full_nodes", int, 0, 16, DN, "live", None, "dht_full_nodes", "Workers with a full DHT node",
+     "Each worker runs a DHT node on its own port. These first ones answer other nodes as usual; the rest are read-only "
+     "(BEP 43): they search and sample like the others, but other nodes do not keep them in their tables and they answer "
+     "nobody, so far fewer packets and router table entries come in. Fewer full nodes = fewer get_peers and "
+     "announce_peer hashes (those queries come to full nodes). 16 = all full (as before 5.7); 0 = all read-only."),
+    ("dht_in_qps", int, 50, 100000, DN, "live", None, "dht_in_qps", "DHT queries answered / s",
+     "Incoming DHT queries answered per second in total (split among the workers); above it they are dropped unanswered. "
+     "Analytics → Connections shows how many arrive and how many are dropped."),
     ("refresh_share", float, 0.0, 0.9, "Health scans", "live", None, "refresh_share", "Re-scan share (base)",
      "Share of probe slots for health re-scans while almost nothing is overdue."),
     ("refresh_share_max", float, 0.0, 0.9, "Health scans", "live", None, "refresh_share_max", "Re-scan share (max)",
@@ -136,7 +156,8 @@ _S = [
 SPEC = {k: {"key": k, "type": t, "min": lo, "max": hi, "group": g, "apply": ap, "env": env, "dest": dest,
             "label": lab, "help": hlp} for k, t, lo, hi, g, ap, env, dest, lab, hlp in _S}
 TRACKERS_KEY = "trackers"      # the only list setting: tracker URLs (trackers.tracker_problem, ≤ trackers.TRACKERS_MAX)
-CHOICES = {}                   # str settings with a fixed list of values ({key: (values…)}: a <select> in the panel)
+CHOICES = {"peer_transport": ("both", "utp", "tcp"),        # str settings with a fixed list of values: a <select> in the
+           "encryption": ("prefer", "plain", "require")}   # panel (the first one is the default)
 OBSOLETE = ("engine",)          # settings of older versions, ignored without a warning (5.0: one engine)
 
 
