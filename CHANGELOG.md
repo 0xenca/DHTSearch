@@ -2,6 +2,33 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 5.6.0 — 2026-12-16
+
+Probes stop waiting for nothing, a configurable BEP 51 node pool, a cap on get_peers hashes, re-scan intervals as settings and
+a smaller memory of unreachable peers. Each one has its own section in Admin → Settings. No data format change.
+- **Probe endings** (`pyengine/engine.py` `_fetch_idle`): in production more than 95 % of the metadata probes' slot time went to
+  probes that failed, most of them waiting the whole timeout (60 s) with nothing left to try. A metadata probe now searches the
+  DHT again *Search the DHT again after* (`relookup_s`, 20 s; was 30 s fixed) seconds from its start once every peer found was
+  tried, up to *DHT lookups per metadata probe* (`fetch_lookups`, 2), and then ends *End when nothing is left to try*
+  (`fetch_idle_end_s`, 5 s; 0 = wait for the timeout as before) seconds after its lookups are done and every peer was tried,
+  closed or refused. A PEX list, an announce or an incoming peer starts the wait again. Counted with its usual reason
+  (`fail_*`) and `probe_idle_end`; Analytics → *Peer connections* shows *Metadata probes ended early*. `probe_timeout` and
+  `nopeer_giveup` move to this section.
+- **BEP 51 node pool** (*BEP 51 sampling* section, with `sample_qps` and `bep51_buffer`): *DHT nodes kept for sampling*
+  (`bep51_nodes_max`, 30,000 in total, split among the workers; was fixed) and *Replace nodes after* (`bep51_rotate`, 3): when
+  the pool is full, an answering node whose last N answers brought no hash new to its worker is replaced by a new node (counter
+  `bep51_nodes_rotated`, live `bep51_nodes_stale`; 0 = never). In production the pool was full and no new node was tried.
+- **get_peers hashes** (`getpeers_share`, 1 = no limit): the hashes seen only in get_peers queries (~2 % get metadata, against ~8 %
+  for BEP 51 samples) take at most this share of the last 1000 metadata probes; the slots left go to the other queues or to
+  re-scans. Counter `getpeers_held`.
+- **Re-scan intervals** (`scan_alive_h` 6, `scan_weak_h` 12, `scan_quiet_h` 6, `scan_claimed_h` 12, `scan_dead_h` 72,
+  `scan_backoff_max_h` 72): were fixed; live (`records.set_intervals`, a new pass at once). `/api/stats` `analytics.checks.intervals_h`
+  carries the ones in force and the coverage card quotes them.
+- **Unreachable peers** (own section): addresses are kept as one int each (`peer_key`), ~120 bytes per entry instead of ~450; the
+  default of `dead_peers_max` rises to 200,000 (up to 2,000,000).
+- Settings `nodes_max` (worker cfg) is now `bep51_nodes_max`; new CLI options `--fetch-lookups`, `--relookup-s`,
+  `--fetch-idle-end-s`, `--bep51-nodes-max`, `--bep51-rotate`, `--getpeers-share`, `--scan-<state>-h`, `--scan-backoff-max-h`.
+
 ## 5.5.0 — 2026-12-15
 
 Unreachable peers, trackers that refuse big scrapes, deleting trackers, and analytics over the last 30 days.

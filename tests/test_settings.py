@@ -244,6 +244,24 @@ assert SET.check("dead_peer_min", 0) == (0, None) and SET.check("dead_peer_min",
 assert SET.SPEC["dead_peer_min"]["apply"] == SET.SPEC["dead_peers_max"]["apply"] == "live" and SET.SPEC["dead_peers_max"]["env"] is None
 import shards as SH
 assert "dead_peers_max" in SH.SPLIT_KEYS and "dead_peer_min" not in SH.SPLIT_KEYS
+# 5.6: every improvement in its own section (group) of Admin → Settings; all live, none an installer question
+SECTIONS = {"Probe endings": {"probe_timeout", "nopeer_giveup", "fetch_lookups", "relookup_s", "fetch_idle_end_s"},
+            "Unreachable peers": {"dead_peer_min", "dead_peers_max"},
+            "Re-scan intervals": {"scan_alive_h", "scan_weak_h", "scan_quiet_h", "scan_claimed_h", "scan_dead_h", "scan_backoff_max_h"},
+            "BEP 51 sampling": {"sample_qps", "bep51_buffer", "bep51_nodes_max", "bep51_rotate"},
+            "get_peers hashes": {"getpeers_share"}}
+for g, keys in SECTIONS.items():
+    assert g in SET.GROUPS and {k for k, s in SET.SPEC.items() if s["group"] == g} == keys, g
+    assert all(SET.SPEC[k]["apply"] == "live" and SET.SPEC[k]["env"] is None and SET.SPEC[k]["dest"] == k for k in keys), g
+assert SET.check("fetch_idle_end_s", 0) == (0, None) and SET.check("relookup_s", 4)[1] and SET.check("fetch_lookups", 5)[1]
+assert SET.check("getpeers_share", "0.3") == (0.3, None) and SET.check("getpeers_share", 1.1)[1]
+assert SET.check("dead_peers_max", 2_000_000) == (2_000_000, None) and "bep51_nodes_max" in SH.SHARED_CAPS
+crN = FakeCr()
+mgrN = SET.Manager(tempfile.mkdtemp(), {}, {}, {"crawler": lambda: crN}, ai_unit={})
+mgrN.update({"fetch_idle_end_s": 8, "relookup_s": 15, "bep51_nodes_max": 90000, "bep51_rotate": 0})
+assert crN.got == {"fetch_idle_end_s": 8, "relookup_s": 15, "bep51_nodes_max": 90000, "bep51_rotate": 0}, crN.got
+assert set(A.ENGINE_KEYS) <= set(SET.SPEC) and set(A.SCAN_KEYS) == SECTIONS["Re-scan intervals"]
+print("5.6 settings: one section per improvement, live, reach the crawler: OK")
 assert SET.check("compact_auto_pct", 10) == (10, None) and SET.check("compact_hour", 24)[1]
 assert TR.tracker_problem(U1) is None and TR.tracker_problem("dht:bep33")
 # precedence: panel > --tracker > data/trackers.txt > built-in (app.main resolves the unit's list before the panel)

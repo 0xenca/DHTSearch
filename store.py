@@ -32,6 +32,7 @@ from collections import Counter, deque
 
 import numpy as np
 
+import records
 import search as _search
 from colstore import (AI_ALLOW, AI_DONE, AI_ERR, AI_HIDE, CATEGORY_LIST, F_DELETED, F_PRIVATE, SRC_LIST, Columns, Names,
                       ext_mask, mask_exts)
@@ -42,7 +43,7 @@ from graves import Graves
 from metalog import MetaLog
 from packing import hh_append, unpack_hh
 from peers import PeerStore
-from records import (BACKOFF_MAX, BACKOFF_STATES, DEAD_AFTER, DEAD_MISS, HH_MAX, REFRESH_INTERVAL, SRC_CODE,
+from records import (BACKOFF_STATES, DEAD_AFTER, DEAD_MISS, HH_MAX, REFRESH_INTERVAL, SRC_CODE,
                      STATES, confirmed_update, confirmed_view, next_miss, UNKNOWN_BASE, UNKNOWN_MAX)
 from segindex import SegIndex
 from slots import Breakdowns, HealthFile, History
@@ -72,6 +73,7 @@ SCAN_CHUNK = 262_144             # rows per step of the whole-catalogue passes (
 EXT_COUNTER_MAX = 4096           # distinct extensions counted for the analytics (only the top ones are shown)
 FORCED_MAX = 1000                # refreshes requested from the admin panel, pending at most
 QUEUES = ("peer", "prio", "getpeers", "other")
+GETPEERS_WINDOW = 1000           # 5.6: getpeers_share is measured over this many fetch probes started
 BANDIT_WINDOW = 4000             # recent probes that weigh in the split between queues
 _PERSISTED = ("failed", "retry")  # hash states written to hashes.jsonl as they change
 
@@ -387,6 +389,9 @@ class Store:
         self._union_cache = (None, -1, None)
         self._load_state()
         self.queue_max = QUEUE_MAX
+        self.getpeers_share = 1.0                           # setting getpeers_share (5.6): see next_pending
+        self._starts = deque(maxlen=GETPEERS_WINDOW)        # the last fetch probes started: True = from the getpeers queue
+        self._starts_gp = 0
         self.purge_dead_days = PURGE_DEAD_DAYS                # setting purge_dead_days (0 = never)
         self._last_dead_purge = time.time() - PURGE_EVERY + PURGE_FIRST
         self._analytics_cache = (0, None)
@@ -1066,11 +1071,30 @@ class Store:
                 x[0] *= 0.5
                 x[1] *= 0.5
 
+    def _getpeers_full(self):
+        """True while the getpeers queue has had its share (getpeers_share) of the last GETPEERS_WINDOW fetch probes."""
+        share = self.getpeers_share
+        if share >= 1:
+            return False
+        return share <= 0 or self._starts_gp >= share * max(len(self._starts), 1)
+
+    def _note_start(self, gp):
+        if len(self._starts) == self._starts.maxlen and self._starts[0]:
+            self._starts_gp -= 1
+        self._starts.append(gp)
+        self._starts_gp += gp
+
     def next_pending(self):
+        """The next hash to fetch: the queues in the order _pick_order draws, newest first. 5.6: the getpeers queue (1.9 %
+        success in production) is skipped once it had getpeers_share of the recent probes: the slot goes to the other
+        queues, or to a re-scan when no hash is waiting (counter getpeers_held)."""
         with self.lock:
             self._release_retries()
             for name in self._pick_order():
                 q, inq = self.queues[name], self._inq[name]
+                if name == "getpeers" and q and self._getpeers_full():
+                    self.counters["getpeers_held"] += 1
+                    continue
                 while q:
                     ih = q.pop()                # most recent first
                     inq.discard(ih)
@@ -1079,6 +1103,7 @@ class Store:
                         h["status"] = "probing"
                         h["qk"] = name
                         self.counters["probes_" + name] += 1            # success rate = metadata_ok_X / probes_X
+                        self._note_start(name == "getpeers")
                         if h.get("ps") == 2:
                             self.counters["probes_prescraped"] += 1
                         self._bandit_add(name, 0)
@@ -1283,7 +1308,7 @@ class Store:
         if back.any():                                                           # = records.state_interval
             m = C["miss"][docs].astype(np.int64)
             k = np.clip(m - 1, 0, 3)
-            iv[back] = np.minimum(iv[back] << k[back], BACKOFF_MAX)
+            iv[back] = np.minimum(iv[back] << k[back], records.BACKOFF_MAX)   # a setting (5.6): read it now
         unk = st == STATE_CODES["unknown"]
         k = np.minimum(C["unk"][docs].astype(np.int64), 8)
         iv[unk] = np.minimum(UNKNOWN_BASE * (2 ** k[unk]), UNKNOWN_MAX)
@@ -1973,6 +1998,14 @@ class Store:
                 self.rescan_refill_s = max(int(rescan_refill_s), 1)
             self._due_next = 0.0
 
+    def set_intervals(self, hours):
+        """Settings scan_<state>_h / scan_backoff_max_h (live, 5.6): records.set_intervals, then a new pass at once."""
+        with self.lock:
+            out = records.set_intervals(hours)
+            self._due_next = 0.0
+            self._analytics_cache = (0, None)
+        return out
+
     def rescan_stats(self):
         """Live figures of the re-scan supply (the coordinator adds them to its live dict)."""
         return {"rescan_lined_up": len(self._due_cache), "rescan_out": len(self._due_out),
@@ -2203,6 +2236,7 @@ class Store:
                        "last_24h": scans_24h, "done": int(self.counters.get("health_checks", 0)),
                        "demand_per_h": int(round(demand)), "rate_per_h": int(round(scans_24h / 24)),
                        "light_scans": int(self.counters.get("light_scans", 0)),
+                       "intervals_h": records.intervals_h(),
                        "backfilled": bool(self.conf_backfilled)},
             "health_states": [{"name": k, "count": int(states[i])} for i, k in enumerate(STATES)],
             "seed_buckets": [{"name": label, "count": int(seed_b[i])} for i, (label, _) in enumerate(SEED_BUCKETS)],

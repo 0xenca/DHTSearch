@@ -44,7 +44,7 @@ FILL_S = 0.1                    # how often the coordinator hands out probes
 LRU_MAX = 200_000               # hashes ALL workers remember having sent (split /N; repeats beyond the 2nd are only counted)
 LRU_MIN = 20_000
 # Totals shared by the workers (each gets 1/N, at least the minimum): what a single process would keep, not N times it.
-SHARED_CAPS = {"nodes_max": (30_000, 2_000),             # DHT nodes known for BEP 51 sampling
+SHARED_CAPS = {"bep51_nodes_max": (30_000, 2_000),       # DHT nodes known for BEP 51 sampling (setting, 5.6)
                "dht_max_torrents": (1000, 200)}          # torrents our DHT node stores peers for (others' announces)
 RESTART_MIN, RESTART_MAX = 5, 300
 STOP_WAIT = 60
@@ -550,6 +550,8 @@ class ShardedCrawler(threading.Thread):
             v = value
             if key in SPLIT_KEYS:
                 v = max(split(value, self.n, w.i), 1) if isinstance(value, int) else round(float(value) / self.n, 3)
+            elif key in SHARED_CAPS:                     # same share as worker_cfg: total // N, at least the minimum
+                v = max(int(value) // max(self.n, 1), SHARED_CAPS[key][1])
             self._send(w, ("cfg", {key: v}))
 
     def child_mem_mb(self):
@@ -918,7 +920,7 @@ class ShardedCrawler(threading.Thread):
         sums = ("rx_bps", "tx_bps", "rx_total", "tx_total", "dht_rx_total", "dht_tx_total", "peers_connected", "peers_half_open",
                 "dht_torrents", "incoming_connections", "connection_attempts", "connect_timeouts", "dht_nodes", "dht_nodes_metric",
                 "dht_replacements", "dht_active_requests", "nodes_known_to_crawl", "bep51_nodes_answering", "bep51_nodes_new",
-                "bep51_nodes_due", "dead_peers")
+                "bep51_nodes_due", "bep51_nodes_stale", "dead_peers")
         for k in sums:
             lv[k] = sum(w.live.get(k, 0) or 0 for w in alive)
         own = self.cpu.sample()

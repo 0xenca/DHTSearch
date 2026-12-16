@@ -19,6 +19,9 @@ import admin
 from version import VERSION_DATE, __version__, info as version_info
 
 TORRENT_HISTORY_DAYS = 30                           # the torrent page shows at most this much health history
+# 5.6 settings handed to the engines as they are (clamped to their settings.SPEC range) and the re-scan intervals (Store)
+ENGINE_KEYS = ("fetch_lookups", "relookup_s", "fetch_idle_end_s", "bep51_nodes_max", "bep51_rotate")
+SCAN_KEYS = ("scan_alive_h", "scan_weak_h", "scan_quiet_h", "scan_claimed_h", "scan_dead_h", "scan_backoff_max_h")
 from store import Store
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -191,7 +194,19 @@ def main():
     p.add_argument("--connection-speed", type=int, default=30, help="peer connection attempts per second, in total (higher = more success and more connections)")
     p.add_argument("--nopeer-giveup", type=int, default=30, help="give up after N s on a probe with no candidate peer at all (0 = never): frees the slot for another hash")
     p.add_argument("--dead-peer-min", type=int, default=30, help="minutes an address that did not connect is skipped by every probe (0 = off)")
-    p.add_argument("--dead-peers-max", type=int, default=60000, help="unreachable addresses remembered, in total (split among the workers)")
+    p.add_argument("--dead-peers-max", type=int, default=200000, help="unreachable addresses remembered, in total (split among the workers; ~120 B each)")
+    p.add_argument("--fetch-lookups", type=int, default=2, help="DHT lookups per metadata probe (1-4): the next one when every peer found was tried")
+    p.add_argument("--relookup-s", type=int, default=20, help="seconds from the start of a metadata probe before it may search the DHT again (5-120)")
+    p.add_argument("--fetch-idle-end-s", type=int, default=5, help="end a metadata probe N s after nothing is left to try (lookups done, peers tried); 0 = wait for the timeout")
+    p.add_argument("--bep51-nodes-max", type=int, default=30000, help="DHT nodes kept for BEP 51 sampling, in total (split among the workers)")
+    p.add_argument("--bep51-rotate", type=int, default=3, help="a node whose last N BEP 51 answers brought nothing new may be replaced when the pool is full (0 = never)")
+    p.add_argument("--getpeers-share", type=float, default=1.0, help="most of the metadata probes that may take hashes seen only in get_peers queries (0-1; 1 = no limit)")
+    p.add_argument("--scan-alive-h", type=int, default=6, help="re-scan interval of alive torrents (hours)")
+    p.add_argument("--scan-weak-h", type=int, default=12, help="re-scan interval of torrents with leechers only (hours)")
+    p.add_argument("--scan-quiet-h", type=int, default=6, help="re-scan interval of quiet torrents (hours, backed off while nobody answers)")
+    p.add_argument("--scan-claimed-h", type=int, default=12, help="re-scan interval of unconfirmed torrents (hours, backed off while nobody answers)")
+    p.add_argument("--scan-dead-h", type=int, default=72, help="re-scan interval of dead torrents (hours)")
+    p.add_argument("--scan-backoff-max-h", type=int, default=72, help="longest back-off of quiet/unconfirmed torrents (hours)")
     p.add_argument("--dht-announce", action="store_true", help=argparse.SUPPRESS)  # ≤ 4.12 (libtorrent): accepted, no effect
     p.add_argument("--bep51-buffer", type=int, default=2000, help="stop requesting BEP 51 samples while at least N sampled hashes are waiting (0 = always request)")
     p.add_argument("--sample-qps", type=float, default=5, help="BEP 51 queries per second (discovery)")
@@ -261,6 +276,8 @@ def main():
     store.queue_max = args.queue_max
     store.purge_dead_days = args.purge_dead_days if args.purge_dead_days <= 0 else max(args.purge_dead_days, 14)
     store.set_rescan(min(max(args.rescan_batch, 256), 50000), min(max(args.rescan_refill_s, 1), 60))
+    store.getpeers_share = min(max(args.getpeers_share, 0.0), 1.0)
+    store.set_intervals({k: min(max(getattr(args, k), SET.SPEC[k]["min"]), SET.SPEC[k]["max"]) for k in SCAN_KEYS})
     STATE["store"] = store
     from aimod import AIModerator
     ai = STATE["ai"] = AIModerator(store, data_dir)
@@ -278,7 +295,7 @@ def main():
         from demo import DemoCrawler
         dcfg = {k: getattr(args, k) for k in ("max_probes", "connection_speed", "connections_limit", "probe_timeout",
                                               "nopeer_giveup", "refresh_share", "refresh_share_max", "sample_qps",
-                                              "bep51_buffer", "workers", "dead_peer_min", "dead_peers_max")}
+                                              "bep51_buffer", "workers", "dead_peer_min", "dead_peers_max") + ENGINE_KEYS}
         crawler = DemoCrawler(store, dict(dcfg, trackers=list(args.tracker)))
         STATE["mode"] = "demo"
     else:
@@ -288,7 +305,8 @@ def main():
                 "refresh_share": args.refresh_share, "refresh_share_max": args.refresh_share_max, "trackers": list(args.tracker),
                 "use_trackers": not args.no_trackers, "probe_trackers": args.probe_trackers, "refresh": not args.no_refresh,
                 "connections_limit": args.connections_limit,
-                "dead_peer_min": min(max(args.dead_peer_min, 0), 1440), "dead_peers_max": min(max(args.dead_peers_max, 1000), 1000000)}
+                "dead_peer_min": min(max(args.dead_peer_min, 0), 1440), "dead_peers_max": min(max(args.dead_peers_max, 1000), 2000000),
+                **{k: min(max(getattr(args, k), SET.SPEC[k]["min"]), SET.SPEC[k]["max"]) for k in ENGINE_KEYS}}
         from memguard import auto_budget_mb
         from shards import ShardedCrawler, resolve_workers
         from sysload import available_cores

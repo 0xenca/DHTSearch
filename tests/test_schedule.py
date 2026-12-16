@@ -149,4 +149,41 @@ mgr.update({"rescan_batch": 3000, "rescan_refill_s": 2})
 assert (st4.rescan_batch, st4.rescan_refill_s) == (3000, 2)
 assert st4._due_next == 0.0, "a changed setting starts the next pass at once"
 print("settings rescan_batch / rescan_refill_s (live, Store.set_rescan): OK")
+
+# 5.6: re-scan intervals are settings (Admin → Re-scan intervals); due() still = records.refresh_due_at
+for k in R.INTERVAL_KEYS:
+    sp = SET.SPEC[k]
+    assert (sp["apply"], sp["env"], sp["group"]) == ("live", None, "Re-scan intervals") and R.DEFAULT_HOURS[k] == {
+        "scan_alive_h": 6, "scan_weak_h": 12, "scan_quiet_h": 6, "scan_claimed_h": 12, "scan_dead_h": 72}[k], sp
+assert R.DEFAULT_HOURS["scan_backoff_max_h"] == 72 and SET.check("scan_alive_h", 0)[1] and SET.check("scan_dead_h", 11)[1]
+mgr5 = SET.Manager(tempfile.mkdtemp(), {}, {}, hooks={"store": lambda: st}, ai_unit={})
+st._due_next = 99.0
+mgr5.update({"scan_alive_h": 12, "scan_claimed_h": 3, "scan_quiet_h": 2, "scan_backoff_max_h": 10})
+assert R.REFRESH_INTERVAL["alive"] == 12 * 3600 and R.BACKOFF_MAX == 10 * 3600 and st._due_next == 0.0
+assert [R.state_interval("claimed", m) for m in (1, 2, 3, 4)] == [3 * 3600, 6 * 3600, 10 * 3600, 10 * 3600]
+for ih, d in zip(recs, st.due(docs).tolist()):
+    assert d == R.refresh_due_at(recs[ih]), (ih, d, R.refresh_due_at(recs[ih]))
+assert st.analytics()["checks"]["intervals_h"]["alive"] == 12 and st.analytics()["checks"]["intervals_h"]["backoff_max"] == 10
+R.set_intervals(R.DEFAULT_HOURS)
+assert R.REFRESH_INTERVAL["alive"] == H6 and R.BACKOFF_MAX == 3 * D
+print("re-scan intervals as settings (live), due() = records.refresh_due_at with them: OK")
+
+# 5.6: getpeers_share caps the share of metadata probes taken from the get_peers queue
+st6 = Store(tempfile.mkdtemp())
+st6.sched = "fixed"                                   # peer, prio, getpeers, other
+for i in range(40):
+    st6.add_hash("%040x" % (0xe00000 + i), "get_peers")
+    st6.add_hash("%040x" % (0xf00000 + i), "bep51")
+take = lambda n: [st6.hashes[ih]["qk"] for ih in (st6.next_pending() for _ in range(n)) if ih]
+assert take(4) == ["getpeers"] * 4, "1 = no limit (as before 5.6)"
+mgr6 = SET.Manager(tempfile.mkdtemp(), {}, {}, hooks={"store": lambda: st6}, ai_unit={})
+mgr6.update({"getpeers_share": 0.5})
+assert st6.getpeers_share == 0.5 and SET.SPEC["getpeers_share"]["group"] == "get_peers hashes"
+got = take(8)                                          # 4 of 4 were get_peers: the others until it is back to half
+assert got == ["other"] * 5 + ["getpeers", "other", "getpeers"] and st6.counters["getpeers_held"] == 6, got
+assert sum(st6._starts) == st6._starts_gp == 6 and len(st6._starts) == 12
+mgr6.update({"getpeers_share": 0})
+assert take(34) == ["other"] * 34 and len(st6.queues["getpeers"]) == 34
+assert st6.next_pending() is None, "nothing else waits: the get_peers queue is held (the slots go to re-scans)"
+print("getpeers_share: get_peers probes capped to their share, held otherwise: OK")
 print("ALL OK (schedule)")

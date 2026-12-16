@@ -64,10 +64,17 @@ def main():
     print("memory trend per worker, KB per probe, public diagnostics (numbers only), periodic trim: OK")
     # long-lived structures are TOTALS shared by the workers, not one full copy per worker (4.10)
     c7 = [S.worker_cfg({"port": 6881, "data_dir": "/d"}, i, 7) for i in range(7)]
-    assert sum(x["nodes_max"] for x in c7) <= 30_000 and c7[0]["nodes_max"] == 30_000 // 7
+    assert sum(x["bep51_nodes_max"] for x in c7) <= 30_000 and c7[0]["bep51_nodes_max"] == 30_000 // 7
     assert c7[0]["lru_max"] == S.LRU_MAX // 7 and c7[0]["dht_max_torrents"] == 200
-    assert S.worker_cfg({"port": 1, "data_dir": "/d"}, 0, 1)["nodes_max"] == 30_000
+    assert S.worker_cfg({"port": 1, "data_dir": "/d"}, 0, 1)["bep51_nodes_max"] == 30_000
     assert S.worker_cfg({"port": 1, "data_dir": "/d"}, 0, 16)["lru_max"] == S.LRU_MIN
+    assert S.worker_cfg({"port": 1, "data_dir": "/d", "bep51_nodes_max": 120_000}, 0, 6)["bep51_nodes_max"] == 20_000
+    sent_cfg = []                                   # 5.6: the live setting gets the same share as worker_cfg
+    fake6 = SimpleNamespace(cfg={}, n=6, workers=[SimpleNamespace(i=i) for i in range(6)],
+                            _send=lambda w, m: sent_cfg.append((w.i, m)) or True)
+    S.ShardedCrawler.apply_setting(fake6, "bep51_nodes_max", 6000)
+    assert [m[1]["bep51_nodes_max"] for _i, m in sent_cfg] == [2000] * 6, sent_cfg
+    print("BEP 51 node pool shared by the workers (start and live): OK")
     lru = S._LRU(3)
     assert [lru.hit("ab" * 20), lru.hit("AB" * 20 if False else "ab" * 20)] == [1, 2] and bytes.fromhex("ab" * 20) in lru.d
     for k in ("01" * 20, "02" * 20, "03" * 20):

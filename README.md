@@ -609,8 +609,12 @@ still opening.
 bar. Before 4.6 only 15 % of the probe slots re-scanned (the pending queue is always full), so with ~800k torrents ~72,000 scans/h were
 needed and ~20,000/h were done. 4.6 closes the gap from both sides:
 
+- **Intervals are settings (5.6).** Admin → Settings → *Re-scan intervals*: alive `scan_alive_h` (6 h), leechers only
+  `scan_weak_h` (12 h), quiet `scan_quiet_h` (6 h), unconfirmed `scan_claimed_h` (12 h), dead `scan_dead_h` (72 h) and the back-off
+  limit `scan_backoff_max_h` (72 h); live, and `--scan-<state>-h`. Alive torrents are most of the demand: a longer interval frees the
+  most slots as the catalogue grows. `analytics.checks.intervals_h` carries the ones in force.
 - **Spacing what never answers.** Column `miss` counts consecutive scans that reached nobody; unconfirmed and quiet torrents back off
-  (×2 per miss, up to 3 days). Reaching anyone resets it. Two thirds of a typical catalogue is "unconfirmed", so this frees most capacity.
+  (×2 per miss, up to the back-off limit, 3 days by default). Reaching anyone resets it. Two thirds of a typical catalogue is "unconfirmed", so this frees most capacity.
 - **Adaptive share of probe slots.** The re-scan share is `--refresh-share` (0.15) while ≤ 2 % of the catalogue is overdue and grows
   linearly to `--refresh-share-max` (0.40) at ≥ 20 % overdue (`live.refresh_share_now`, `live.refresh_target`). Equal values = fixed share.
 - **Most useful first.** Overdue torrents are taken by *relative lateness* (time past due / interval): an alive torrent 6 h late goes
@@ -749,7 +753,9 @@ asked alike), so the sampler learns who does:
 - a node that answered is asked again when it says so (`interval`, up to 6 h, 0–30 % jitter), **before any new node**; after 3
   queries in a row without an answer (retries at 2, 4 and 8 min) it is forgotten;
 - a new node gets **one** query: no answer, or an error answer such as 204 "method unknown", and it is forgotten, making room
-  (30,000 nodes in all, split between workers) for others;
+  (*DHT nodes kept for sampling*, `bep51_nodes_max`, 30,000 in all, split between workers; 5.6: a setting, ~300 bytes each) for others;
+- when the pool is full (5.6), an answering node whose last `bep51_rotate` (3) answers brought no hash new to its worker is replaced
+  by a new node (`bep51_nodes_rotated`; live `bep51_nodes_stale`; 0 = never), so the pool keeps the nodes that still bring hashes;
 - new nodes are taken by client (the `v` tag of their DHT answers, e.g. "LT 2.0"; nodes named in a BEP 51 answer form their own
   group): the client that answers most often first, 10 % of the new-node queries to any client so the rates stay current;
 - the nodes that answered (≤ 5,000 per worker) are saved with the DHT state and asked again within 5 minutes of a restart.
@@ -757,7 +763,8 @@ asked alike), so the sampler learns who does:
 So raising `sample_qps` mostly finds more answering nodes; once found, each costs one query per interval. In `live`:
 `bep51_paused`, `bep51_buffer`, `bep51_nodes_due`, `bep51_nodes_answering`, `bep51_nodes_new`; in `counters`:
 `bep51_paused_ticks`, `bep51_nodes_evicted`, `bep51_nodes_found`, `bep51_unsupported`, `bep51_queries_known`,
-`bep51_queries_new`. Analytics → *BEP 51 sampling* shows the nodes that answer and the new ones to try.
+`bep51_queries_new`, `bep51_nodes_rotated`. Analytics → *BEP 51 sampling* shows the nodes that answer, the new ones to try and the
+replaced ones. Admin → Settings → *BEP 51 sampling* holds `sample_qps`, `bep51_buffer`, `bep51_nodes_max` and `bep51_rotate`.
 
 **Not announcing in the DHT.** A probe looks peers up with `get_peers` (which does not announce) and connects to up to 60 of them; it never
 sends `announce_peer`, so swarms do not keep connecting to a torrent we only probed for a few seconds (≤ 4.3 announced: ~364 ghost
@@ -777,6 +784,14 @@ Knobs that DO increase the load — use them deliberately:
   DHT or announce gave one); frees slots = more probes per hour.
 - `--probe-timeout N` (90) is the MAXIMUM wait for metadata: the effective timeout (`live.probe_timeout_now`) is 1.5 × the 95th
   percentile of how long the last 400 successes took, never below 30 s (fixed until 100 successes are known).
+- **Probe endings (5.6, Admin → Settings → *Probe endings*).** Once every peer found was tried, a probe searches the DHT again
+  `relookup_s` (20) seconds after its start, up to `fetch_lookups` (2) lookups (in production the second one brought ~19 % of the
+  metadata); then it ends `fetch_idle_end_s` (5) seconds after nothing is left to try (lookups done, nothing queued, opening or
+  connected) instead of waiting for the timeout: the slot goes to another hash or a re-scan. A PEX list, an announce or an incoming
+  peer starts the wait again; 0 = wait for the timeout (≤ 5.5). Counter `probe_idle_end` (Analytics → *Peer connections*).
+- **get_peers hashes (5.6, `getpeers_share`, 1 = no limit).** Hashes seen only in someone's get_peers query rarely get metadata
+  (~2 % in production, ~8 % for BEP 51 samples); at most this share of the last 1000 metadata probes takes them, the rest of the
+  slots go to the other queues or to re-scans (`getpeers_held`).
 - Connecting directly to whoever announces (`connect_peer`) adds at most ~1 connection per announce with IP:port (~2/s in production).
 
 In `/api/stats` → `live`: `incoming_connections` (if it stays at 0, the port is not open on the router), `connection_attempts` and
@@ -857,8 +872,9 @@ it did better once uTP and PEX were added here).
 - **Unreachable peers (5.5).** Most connection attempts end in a timeout (the peer left, or is behind a NAT). An address whose
   outgoing connection timed out, was refused or had no route is remembered for `dead_peer_min` minutes (30; 0 = off) and every
   probe skips it without spending an attempt (`dead_peer_skips`; marked: `dead_peers_marked`; remembered now: live `dead_peers`).
-  At most `dead_peers_max` addresses (60,000 in all, split among the workers, the oldest forgotten first; ~200 bytes each, memory
-  only). Both are live settings (Admin → Settings → Crawler, `--dead-peer-min`, `--dead-peers-max`).
+  At most `dead_peers_max` addresses (200,000 in all since 5.6, split among the workers, the oldest forgotten first; one int per
+  address, ~120 bytes each, memory only). Both are live settings (Admin → Settings → *Unreachable peers*, `--dead-peer-min`,
+  `--dead-peers-max`).
 - **Not done**: the IPv6 DHT, HTTP announces, sending PEX. RC4 runs in Python: fine for metadata.
 
 </details>

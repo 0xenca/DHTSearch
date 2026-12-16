@@ -113,7 +113,8 @@ function renderKpis(st, hist) {
       `≈ ${fmtNum(w.peers_seen != null ? w.peers_seen : a.peers_seen)} unique peers (${wt})`),
     UI.figure("Traffic ↓ / ↑", fmtBytes(w.rx_bytes != null ? w.rx_bytes : life.rx_bytes), `↑ ${fmtBytes(w.tx_bytes != null ? w.tx_bytes : life.tx_bytes)} (${wt}) · now ↓ ${fmtRate(lv.rx_bps)} ↑ ${fmtRate(lv.tx_bps)}`),
     UI.figure("BEP 51 sampling", lv.sampling === false ? "off" : fmtNum(cn.bep51_replies), lv.sampling === false ? "disabled (passive only)" : `replies to ${fmtNum(cn.bep51_queries)} queries (${wt})` +
-      (lv.bep51_nodes_answering != null ? ` · ${fmtNum(lv.bep51_nodes_answering)} nodes answer it · ${fmtNum(lv.bep51_nodes_new)} new ones to try` : "")),
+      (lv.bep51_nodes_answering != null ? ` · ${fmtNum(lv.bep51_nodes_answering)} nodes answer it · ${fmtNum(lv.bep51_nodes_new)} new ones to try` : "") +
+      (cn.bep51_nodes_rotated ? ` · ${fmtNum(cn.bep51_nodes_rotated)} replaced for bringing nothing new` : "")),
     memFigure(st.memory),
     lv.cpu == null ? UI.figure("CPU", "—", "not measured yet") : UI.figure("CPU", fmtDec(lv.cpu_pct) + " %",
       `of ${fmtDec(lv.cpu_cores)} core${lv.cpu_cores === 1 ? "" : "s"} · ${fmtDec(lv.cpu)} % of one core · crawler loop ${fmtDec(lv.loop_ms)} ms` +
@@ -395,6 +396,10 @@ function connsTable(d) {
      "Addresses that did not connect (no answer in time, refused, no route) are skipped by every probe for a while (Admin → Settings: Skip unreachable peers for)"],
     ["Metadata probes where nobody accepted", fmtPct(g("fail_noconnect"), g("metadata_ok") + g("fail_nopeers") + g("fail_noconnect") + g("fail_nometa")),
      "Share of the finished metadata probes where every connection attempt failed"],
+    ["Metadata probes ended early", `${fmtNum(g("probe_idle_end"))} · ${fmtPct(g("probe_idle_end"), g("fail_nopeers") + g("fail_noconnect") + g("fail_nometa"))} of the failed ones`,
+     "Failed probes that ended once nothing was left to try (DHT searches done, every peer tried) instead of waiting for the timeout: their slot went to another hash or a re-scan"],
+    ["get_peers hashes held back", fmtNum(g("getpeers_held")),
+     "Times a slot skipped the get_peers queue because it already had its share of the metadata probes (Admin → Settings: get_peers hashes)"],
   ];
   return h("dl", { class: "facts" }, rows.map(([label, v, tip]) => [h("dt", { title: tip || null }, label), h("dd", null, v)]));
 }
@@ -439,18 +444,28 @@ function lifeTable(life, a, st) {
   ];
   return h("dl", { class: "facts facts--wide" }, rows.map(([k, v]) => [h("dt", null, k), h("dd", null, v)]));
 }
-const COV_PARTS = [["ok", "Up to date", "var(--st-alive)", "scanned within the interval of its state (alive 6 h, weak 12 h, unconfirmed 12 h growing to 3 d while nobody answers, dead 3 d…)"],
+const COV_PARTS = [["ok", "Up to date", "var(--st-alive)", "scanned within the interval of its state"],
                    ["soon", "Due within 1 h", "var(--c1)", "its next scan is due within the hour"],
                    ["overdue", "Overdue", "var(--c4)", "its next scan is past due: waiting for a free probe slot"],
                    ["never", "Never scanned", "var(--c2)", "only its metadata was fetched; seeders/peers never measured"]];
+// the re-scan intervals in force (analytics checks.intervals_h, 5.6: they are settings), e.g. "alive 6 h, weak 12 h…"
+const fmtHours = v => v >= 48 && v % 24 === 0 ? `${v / 24} d` : `${fmtDec(v)} h`;
+function intervalsText(iv) {
+  if (!iv) return "";
+  const parts = [["alive", "alive"], ["weak", "leechers only"], ["quiet", "quiet"], ["claimed", "unconfirmed"], ["dead", "dead"]]
+    .filter(([k]) => iv[k] != null).map(([k, l]) => `${l} ${fmtHours(iv[k])}`);
+  return parts.join(", ") + (iv.backoff_max != null ? `; quiet and unconfirmed ones spaced out up to ${fmtHours(iv.backoff_max)} while nobody answers` : "");
+}
 function coverage(c, lv) {
   if (!c) return UI.empty("No data yet");
+  const ivText = intervalsText(c.intervals_h);
+  const helpOf = (k, help) => k === "ok" && ivText ? `${help} (${ivText})` : help;
   const cv = c.coverage, tot = Math.max(COV_PARTS.reduce((x, [k]) => x + (cv[k] || 0), 0), 1);
   const pct = k => (cv[k] || 0) / tot * 100;
   return h("div", { class: "stack" },
     h("div", { class: "stackbar", role: "img", "aria-label": COV_PARTS.map(([k, l]) => `${l} ${fmtDec(pct(k))} %`).join(", ") },
-      COV_PARTS.map(([k, l, col, help]) => pct(k) > 0 ? h("i", { style: `flex-basis:${pct(k).toFixed(2)}%;background:${col}`, title: `${l}: ${fmtNum(cv[k])} torrents (${fmtDec(pct(k))} %) — ${help}` }) : null)),
-    h("div", { class: "keys" }, COV_PARTS.map(([k, l, col, help]) => h("div", { class: "keys__item", title: help },
+      COV_PARTS.map(([k, l, col, help]) => pct(k) > 0 ? h("i", { style: `flex-basis:${pct(k).toFixed(2)}%;background:${col}`, title: `${l}: ${fmtNum(cv[k])} torrents (${fmtDec(pct(k))} %) — ${helpOf(k, help)}` }) : null)),
+    h("div", { class: "keys" }, COV_PARTS.map(([k, l, col, help]) => h("div", { class: "keys__item", title: helpOf(k, help) },
       h("i", { style: `background:${col}` }), h("span", null, l), h("b", null, fmtNum(cv[k] || 0)), h("small", null, fmtDec(pct(k)) + " %")))),
     c.demand_per_h ? UI.note(`Needed ≈ ${fmtNum(c.demand_per_h)} scans/h to keep everything up to date · doing ≈ ${fmtNum(c.rate_per_h)}/h` +
       (lv.refresh_target != null ? ` · ${fmtNum(lv.refresh_target)} of ${fmtNum(lv.max_probes_now)} probe slots re-scan now (${fmtDec((lv.refresh_share_now || 0) * 100)} %: the share grows while scans are overdue)` : "") +
@@ -458,7 +473,7 @@ function coverage(c, lv) {
       (c.light_scans ? ` · ${fmtNum(c.light_scans)} light tracker-only refreshes (batch scrape) of dead, quiet and unanswered torrents` : "")) : null,
     UI.note(`${fmtNum(c.last_24h)} torrents scanned in the last 24 h · ${fmtNum(c.done_30d != null ? c.done_30d : c.done)} scans ${c.window_text || "in total"}. ` +
       "A scan looks the swarm up in the DHT (peers + a BEP 33 seeders estimate) and connects to the peers until the lookup ends (≥ 6 s); only peers that accept the connection count. " +
-      "Torrents nobody answers are spaced out (12 h → 3 d)." + (c.backfilled ? "" : " Filling the confirmed figures of the existing catalogue…")));
+      (ivText ? `Re-scanned by state: ${ivText}.` : "Torrents nobody answers are spaced out.") + (c.backfilled ? "" : " Filling the confirmed figures of the existing catalogue…")));
 }
 function scanMatrix(c) {
   if (!c) return UI.empty("No data yet");

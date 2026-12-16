@@ -58,13 +58,17 @@ JOB_ATTEMPTS = 100               # connection attempts per probe
 META_FETCHERS = 2                # peers asked for the metadata at once (the others only report their bitfield)
 CONNECT_TIMEOUT = 7.0
 SESSION_MAX = 40.0
-RELOOKUP_S = 30                  # a fetch probe without candidates looks the DHT up again after this
+# 5.6: a fetch looks the DHT up again (cfg relookup_s, fetch_lookups lookups in all) when nothing is left to try, and ends
+# once nothing is left to try for cfg fetch_idle_end_s (lookups done, nothing queued, open or connected) instead of waiting
+# for its timeout: in production nearly all of the fetch slot time went to probes waiting for nothing.
+RELOOKUP_S, FETCH_LOOKUPS, FETCH_IDLE_END_S = 20, 2, 5
+BEP51_ROTATE = 3                 # 5.6: answers in a row without a new hash that make a node replaceable (cfg bep51_rotate)
 STATUS_WAIT = 4.0                # s a connected peer is kept to learn whether it is a seeder
 SETTLE_MIN_S = 6.0               # connecting time a probe keeps after the DHT lookup / trackers answered (uTP head start + TCP)
 PEX_WAIT = 3.0                   # s a peer that speaks ut_pex is kept (its first PEX message comes ~1 s after the handshake)
 PEX_MAX = 200                    # PEX peers queued per probe
 DEAD_PEER_MIN = 30               # 5.5: minutes an address that did not connect (timeout / refused) is skipped by every probe
-DEAD_PEERS_MAX = 60_000          # addresses remembered (total for all workers: shards.SPLIT_KEYS splits it)
+DEAD_PEERS_MAX = 200_000         # addresses remembered (total for all workers: shards.SPLIT_KEYS splits it)
 DEAD_ERRNOS = (errno.ECONNREFUSED, errno.EHOSTUNREACH)   # connect errors that say the peer is gone (not EMFILE, ENETUNREACH…)
 
 
@@ -77,6 +81,16 @@ def dead_error(err):
     if not err.startswith("connect: "):
         return False
     return err.startswith("connect: Timeout") or any(err.startswith(f"connect: [Errno {n}]") for n in DEAD_ERRNOS)
+
+
+def peer_key(ip, port):
+    """An address as one int (packed IP << 16 | port): ~4x less memory than an (ip, port) tuple key (5.6). None if the IP
+    does not parse."""
+    try:
+        b = socket.inet_aton(ip) if ":" not in ip else socket.inet_pton(socket.AF_INET6, ip)
+    except (OSError, TypeError, ValueError):
+        return None
+    return int.from_bytes(b, "big") << 16 | (int(port) & 0xFFFF)
 
 
 def client_tag(v):
@@ -126,6 +140,8 @@ class Job:
         self.t_conn = {}                # session -> when its handshake finished
         self.no_utp = set()             # (ip, port) that ignored a uTP SYN: TCP directly
         self.pex_n = 0                  # PEX peers queued
+        self.active = set()             # sessions handshaken and not closed yet (incoming ones too: they do not count in open)
+        self.idle_at = 0.0              # since when nothing is left to try (fetch_idle_end_s)
 
     # ------------------------------------------------------------- candidates
     def add_peers(self, peers, front=False, counter=None):
@@ -167,6 +183,7 @@ class Job:
             self.pex_n += self.add_peers(fresh[:room], counter="pex_connects")
 
     def on_connected(self, s):
+        self.active.add(s)
         self.peer_ips.add((s.ip, s.port))
         self.sessions[(s.ip, s.port)] = s
         self.t_conn[s] = self.eng.loop.time()
@@ -228,6 +245,7 @@ class Job:
 
     def on_closed(self, s, connected):
         self.fetchers.discard(s)
+        self.active.discard(s)
         eng = self.eng
         if not connected and s.error.startswith("connect: Timeout"):
             eng.live_c["connect_timeouts"] += 1
@@ -340,6 +358,8 @@ class OwnEngine(threading.Thread):
         c = {"port": 6881, "max_probes": 60, "probe_timeout": 90, "adaptive_timeout": True, "health_window": 18,
              "refresh_window": 20, "sample_qps": 10, "connection_speed": 30, "connections_limit": 3000,
              "nopeer_giveup": 30, "bep51_buffer": 2000, "use_trackers": True, "probe_trackers": False, "refresh": True,
+             "relookup_s": RELOOKUP_S, "fetch_lookups": FETCH_LOOKUPS, "fetch_idle_end_s": FETCH_IDLE_END_S,
+             "bep51_rotate": BEP51_ROTATE,
              "encryption": "prefer",
              "utp": True,
              "bootstrap": None, "allow_private": False, "state_file": os.path.join(store.dir, "dht_state.bin")}
@@ -351,7 +371,7 @@ class OwnEngine(threading.Thread):
         self.stop_evt = threading.Event()
         self.jobs = {}
         self.by_bytes = {}
-        self.known_nodes = {}             # (ip, port) -> [due, fails, tag, answered]; see BEP51_*
+        self.known_nodes = {}             # (ip, port) -> [due, fails, tag, answered, stale]; see BEP51_*
         self.node_heap = []               # (due, addr) of the nodes that answered sample_infohashes
         self.fresh = {}                   # tag -> deque of new nodes not asked yet
         self.tag_stats = {}               # tag -> [new nodes asked, of them answered]
@@ -378,7 +398,8 @@ class OwnEngine(threading.Thread):
         self._scrape_q = []               # ih_bytes waiting for this tick's batched scrape
         self._bg = set()                  # background tasks (kept referenced)
         self.sample_supported = True
-        self.dead_peers = {}              # (ip, port) -> when it last failed to connect (oldest first); see DEAD_PEER_*
+        self.dead_peers = {}              # peer_key(ip, port) -> when it last failed to connect, whole seconds (oldest first)
+        self.stale_nodes = set()          # answering BEP 51 nodes whose last bep51_rotate answers brought no new hash
 
     # ------------------------------------------------------------------ contract
     def stop(self):
@@ -414,23 +435,25 @@ class OwnEngine(threading.Thread):
     def mark_dead(self, a, now=None):
         """An address that did not connect (timeout, refused, no route): skipped by every probe for dead_peer_min minutes.
         Oldest first in insertion order; the cap (dead_peers_max, this worker's share) drops the oldest."""
-        if self._dead_ttl() <= 0:
+        k = peer_key(*a)
+        if self._dead_ttl() <= 0 or k is None:
             return
         d = self.dead_peers
-        d.pop(a, None)
-        d[a] = time.time() if now is None else now
+        d.pop(k, None)
+        d[k] = int(time.time() if now is None else now)
         self.store.counters["dead_peers_marked"] += 1
         cap = max(int(self.cfg.get("dead_peers_max", DEAD_PEERS_MAX) or 0), 0)
         while len(d) > cap:
             del d[next(iter(d))]
 
     def is_dead(self, a, now):
-        t = self.dead_peers.get(a)
+        k = peer_key(*a)
+        t = self.dead_peers.get(k)
         if t is None:
             return False
         if now - t < self._dead_ttl():
             return True
-        del self.dead_peers[a]
+        del self.dead_peers[k]
         return False
 
     def _prune_dead(self, now):
@@ -594,28 +617,44 @@ class OwnEngine(threading.Thread):
         stale = node.table.stale(time.time(), 16)
         if stale:
             await asyncio.gather(*[node.query(a, "ping") for a in stale], return_exceptions=True)
-        if len(self.known_nodes) < self._nodes_max():
+        if len(self.known_nodes) < self._nodes_max() or self.stale_nodes:
             await node.lookup(os.urandom(20), "find_node", max_queries=60)        # new nodes for BEP 51
 
     def _nodes_max(self):
-        return int(self.cfg.get("nodes_max") or NODES_MAX)
+        return int(self.cfg.get("bep51_nodes_max") or NODES_MAX)
+
+    def _make_room(self):
+        """Pool full: forgets one answering node whose last bep51_rotate answers brought no new hash (5.6), so a new
+        node can be tried. False if there is none."""
+        rot = int(self.cfg.get("bep51_rotate", BEP51_ROTATE) or 0)
+        while self.stale_nodes:
+            t = self.stale_nodes.pop()
+            e = self.known_nodes.get(t)
+            if e is None or not rot or e[4] < rot:
+                continue
+            self._forget_node(t)
+            self.store.counters["bep51_nodes_rotated"] += 1
+            return True
+        return False
 
     def _add_node(self, addr, tag="?"):
         """A node for BEP 51 sampling, waiting for its one query among the new nodes of its client (`tag`)."""
         t = (addr[0], int(addr[1]))
         if t in self.known_nodes or t[0] in self.ext_ips or not krpc.is_global(t[0], self.cfg["allow_private"]):
             return
-        if not 0 < t[1] < 65536 or len(self.known_nodes) >= self._nodes_max():
+        if not 0 < t[1] < 65536:
             return
         if self.worker_count > 1:
             from shards import node_shard
             if node_shard(f"{t[0]}:{t[1]}", self.worker_count) != self.worker_index:
                 return
+        if len(self.known_nodes) >= self._nodes_max() and not self._make_room():
+            return
         if tag not in self.tag_stats:
             if len(self.tag_stats) >= BEP51_TAGS_MAX:
                 tag = "*"
             self.tag_stats.setdefault(tag, [0, 0])
-        self.known_nodes[t] = [-1.0, 0, tag, False]
+        self.known_nodes[t] = [-1.0, 0, tag, False, 0]
         self.fresh.setdefault(tag, deque()).append(t)
         self.store.note_node(f"{t[0]}:{t[1]}")
 
@@ -627,10 +666,11 @@ class OwnEngine(threading.Thread):
                     or not krpc.is_global(t[0], self.cfg["allow_private"])):
                 continue
             due = now + random.uniform(0, 300)
-            self.known_nodes[t] = [due, 0, "?", True]
+            self.known_nodes[t] = [due, 0, "?", True, 0]
             heapq.heappush(self.node_heap, (due, t))
 
     def _forget_node(self, t):
+        self.stale_nodes.discard(t)
         if self.known_nodes.pop(t, None) is not None:
             self.store.counters["bep51_nodes_evicted"] += 1
 
@@ -722,10 +762,11 @@ class OwnEngine(threading.Thread):
         st = self.store
         st.counters["bep51_replies"] += 1
         samples = r.get(b"samples")
+        new = 0
         if isinstance(samples, bytes):
             for i in range(0, min(len(samples), 20 * 200) - 19, 20):
                 st.counters["bep51_hashes"] += 1
-                st.add_hash(samples[i:i + 20].hex(), "bep51")
+                new += bool(st.add_hash(samples[i:i + 20].hex(), "bep51"))
         for _nid, a in krpc.unpack_nodes(r.get(b"nodes"))[:16]:
             self._add_node(a, "~")                         # "~": nodes a BEP 51 answer pointed to
         if e is None:
@@ -734,6 +775,12 @@ class OwnEngine(threading.Thread):
             e[3] = True
             self.tag_stats[e[2]][1] += 1
             st.counters["bep51_nodes_found"] += 1
+        e[4] = 0 if new else min(e[4] + 1, 255)            # 5.6: answers in a row that brought no new hash
+        rot = int(self.cfg.get("bep51_rotate", BEP51_ROTATE) or 0)
+        if rot and e[4] >= rot:
+            self.stale_nodes.add(t)
+        else:
+            self.stale_nodes.discard(t)
         interval = r.get(b"interval")
         interval = interval if isinstance(interval, int) and interval > 0 else 60
         nxt = time.time() + min(max(interval, 60), 21600) * random.uniform(1.0, 1.3)
@@ -997,11 +1044,40 @@ class OwnEngine(threading.Thread):
                 self.store.counters["probe_nopeers"] += 1
                 self.store.counters["fail_nopeers"] += 1
                 self.store.mark_failed(ih)
-            elif (job.kind == "fetch" and not job.saved and not job.queue and not job.open and job.lookups < 2
-                  and now - job.started >= RELOOKUP_S and job.lookup_task is not None and job.lookup_task.done()):
-                self._lookup(job)                        # nothing left to try: look the DHT up once more
+            elif job.kind == "fetch" and not job.saved:
+                done = self._fetch_idle(job, now)
             if done:
                 self._close_job(job)
+
+    def _fetch_idle(self, job, now):
+        """A fetch with nothing left to try (DHT lookup done, nothing queued, opening or connected): looks the DHT up
+        again after relookup_s (fetch_lookups lookups in all), then ends after fetch_idle_end_s more of the same (5.6;
+        0 = waits for its timeout as before). Anything new (PEX, an announce, an incoming peer) starts the wait again.
+        True when the probe ended (counted as failed)."""
+        c = self.cfg
+        idle = (not job.queue and not job.open and not job.active and not job.fetchers
+                and job.lookup_task is not None and job.lookup_task.done())
+        if not idle:
+            job.idle_at = 0.0
+            return False
+        if job.lookups < int(c.get("fetch_lookups", FETCH_LOOKUPS) or 1):
+            job.idle_at = 0.0
+            if now - job.started >= float(c.get("relookup_s", RELOOKUP_S) or RELOOKUP_S):
+                self._lookup(job)                        # nothing left to try: look the DHT up once more
+            return False
+        wait = float(c.get("fetch_idle_end_s", FETCH_IDLE_END_S) or 0)
+        if wait <= 0:
+            return False
+        if not job.idle_at:
+            job.idle_at = now
+            return False
+        if now - job.idle_at < wait:
+            return False
+        st = self.store
+        st.counters[self._fail_reason(job)] += 1
+        st.counters["probe_idle_end"] += 1
+        st.mark_failed(job.ih)
+        return True
 
     @staticmethod
     def _settled(job, now):
@@ -1127,7 +1203,8 @@ class OwnEngine(threading.Thread):
                 "trk_pending": len(tk.pending) if tk else 0, "trk_urls": len(tk.t) if tk else 0,
                 "sessions": sum(len(j.sessions) for j in self.jobs.values()),
                 "utp_conns": len(self.utp.conns) if self.utp else 0, "dead_peers": len(self.dead_peers),
-                "bep51_new": sum(len(q) for q in self.fresh.values()), "bep51_tags": len(self.tag_stats)}
+                "bep51_new": sum(len(q) for q in self.fresh.values()), "bep51_tags": len(self.tag_stats),
+                "bep51_stale": len(self.stale_nodes)}
 
     def snapshot(self):
         lv = dict(self.live)
@@ -1139,6 +1216,7 @@ class OwnEngine(threading.Thread):
         fresh = sum(len(q) for q in self.fresh.values())
         lv["bep51_nodes_answering"], lv["bep51_nodes_new"] = len(ans), fresh
         lv["bep51_nodes_due"] = sum(1 for e in ans if e[0] <= now) + fresh
+        lv["bep51_nodes_stale"] = len(self.stale_nodes)
         q = getattr(self.store, "queues", {}).get("other")
         lv["bep51_buffer"] = [len(q) if q is not None else 0, int(self.cfg.get("bep51_buffer") or 0)]
         lv["sampling"] = True

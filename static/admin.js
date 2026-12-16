@@ -883,7 +883,7 @@
     E.psum.textContent = d.torrents ? `${fmtNum(d.total)} IPs in ${fmtNum(d.torrents_with_peers)} of ${fmtNum(d.torrents)} hidden torrents with recorded peers` + (d.truncated ? " · showing 2,000" : "") : "";
     if (!d.results.length) {
       E.pbox.replaceChildren(UI.empty(!d.torrents ? "Nothing is hidden" : d.torrents_with_peers ? "No peer matches these filters" : "No peers seen yet",
-        !d.torrents || d.torrents_with_peers ? null : "They are recorded every time the crawler probes these torrents (alive ones every 6 h). Use \"Probe peers now\" in Hidden to probe them right away."));
+        !d.torrents || d.torrents_with_peers ? null : "They are recorded every time the crawler probes these torrents (at each re-scan: Settings → Re-scan intervals). Use \"Probe peers now\" in Hidden to probe them right away."));
       return;
     }
     E.pbox.replaceChildren(UI.table(["IP", "Ports", "Role", "In hidden", "Elsewhere", "Client", "Source", "Last seen"], d.results.map(r => h("tr", null,

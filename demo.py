@@ -280,6 +280,8 @@ class DemoCrawler(threading.Thread):
                 if self.rng.random() < 0.25:
                     why = self.rng.choice(["fail_nopeers"] * 5 + ["fail_noconnect"] * 3 + ["fail_nometa"] * 2)
                     self.store.counters[why] += 1
+                    if self.rng.random() < 0.6:
+                        self.store.counters["probe_idle_end"] += 1       # 5.6: ended once nothing was left to try
                     self.store.mark_failed(ih)
                     continue
                 b = self.rng.choice(["lt10", "lt10", "lt10", "lt20", "lt20", "lt30", "lt45", "lt60", "lt90"])
@@ -295,6 +297,7 @@ class DemoCrawler(threading.Thread):
             self.store.counters["bep51_replies"] += int(q * 0.6)
             self.store.counters["dead_peers_marked"] += self.rng.randint(0, 6)
             self.store.counters["dead_peer_skips"] += self.rng.randint(0, 9)
+            self.store.counters["bep51_nodes_rotated"] += int(self.rng.random() < 0.3)
             self.store.stats.add_traffic(rx, tx)
             self.rx_total += rx
             self.tx_total += tx
@@ -305,6 +308,7 @@ class DemoCrawler(threading.Thread):
                 "peers_half_open": self.rng.randint(0, 8),
                 "active_probes": len(self.pending), "sampling": True,
                 "bep51_nodes_answering": int(900 + 300 * wave), "bep51_nodes_new": self.rng.randint(2000, 4000),
+                "bep51_nodes_stale": self.rng.randint(0, 40),
                 "dead_peers": int(4000 + 1500 * wave),
             })
             if now - last_pt >= 10 or not last_pt:
