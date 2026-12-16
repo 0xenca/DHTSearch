@@ -482,6 +482,15 @@ function dhtCard(d) {
         return h("tr", null, h("th", { class: "is-left mono" }, name), h("td", null, fmtNum(i)), bar(i, rin, C.c4), h("td", null, fmtNum(o)), bar(o, rout, C.c3));
       }).filter(Boolean),
        h("tr", null, h("th", { class: "is-left" }, "Total"), h("td", { class: "is-strong" }, fmtNum(rin)), h("td"), h("td", { class: "is-strong" }, fmtNum(rout)), h("td"))]),
+    // 5.8: what the lookups did not send
+    h("dl", { class: "facts" },
+      h("dt", { title: "Nodes that let a query time out are skipped by every lookup for a while: queries not sent (Admin → Settings → Unresponsive DHT nodes)" },
+        "Silent nodes skipped"),
+        h("dd", null, `${fmtNum(g("dht_q_skipped_bad"))} queries not sent (${fmtPct(g("dht_q_skipped_bad"), rout + g("dht_q_skipped_bad"))} of the lookups' queries) · ${fmtNum(g("dht_bad_marked"))} marked · ${fmtNum(lv.dht_bad || 0)} remembered now`),
+      h("dt", { title: "Metadata searches that stopped once enough nodes gave peers, instead of asking every close node (Admin → Settings → DHT lookups)" },
+        "Searches ended early"), h("dd", null, fmtNum(g("dht_lookups_early"))),
+      h("dt", { title: "Queries a search no longer waited for (it had ended): not counted as unanswered" },
+        "Left behind when a search ended"), h("dd", null, fmtNum(g("dht_q_cancelled")))),
     UI.note(`Totals ${d.wt || "since the start"}. Every query to or from a different node is a new entry in a router's connection table.`));
 }
 // 5.2: torrents removed after days without any sign of life (tombstones) and how long they lived, by category

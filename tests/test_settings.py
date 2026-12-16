@@ -251,7 +251,9 @@ SECTIONS = {"Probe endings": {"probe_timeout", "nopeer_giveup", "fetch_lookups",
             "BEP 51 sampling": {"sample_qps", "bep51_buffer", "bep51_nodes_max", "bep51_rotate"},
             "get_peers hashes": {"getpeers_share"},
             "Peer connections": {"peer_transport", "tcp_after_s", "encryption"},                  # 5.7
-            "DHT node": {"dht_full_nodes", "dht_in_qps"}}
+            "DHT node": {"dht_full_nodes", "dht_in_qps"},
+            "Unresponsive DHT nodes": {"dht_bad_min", "dht_bad_max"},                             # 5.8
+            "DHT lookups": {"lookup_enough"}}
 for g, keys in SECTIONS.items():
     assert g in SET.GROUPS and {k for k, s in SET.SPEC.items() if s["group"] == g} == keys, g
     assert all(SET.SPEC[k]["apply"] == "live" and SET.SPEC[k]["env"] is None and SET.SPEC[k]["dest"] == k for k in keys), g
@@ -276,6 +278,15 @@ crN.got.clear()
 mgrN.update({"peer_transport": "utp", "tcp_after_s": 3, "encryption": "plain", "dht_full_nodes": 1, "dht_in_qps": 1200})
 assert crN.got == {"peer_transport": "utp", "tcp_after_s": 3.0, "encryption": "plain", "dht_full_nodes": 1, "dht_in_qps": 1200}, crN.got
 print("5.7 settings: Peer connections and DHT node sections, choices, live to the crawler: OK")
+# 5.8: silent DHT nodes (the memory is a total split among the workers) and the early end of a metadata search
+assert SET.check("dht_bad_min", 0) == (0, None) and SET.check("dht_bad_min", 241)[1] and SET.check("dht_bad_max", 999)[1]
+assert SET.check("lookup_enough", 0) == (0, None) and SET.check("lookup_enough", 9)[1]
+assert "dht_bad_max" in SH.SPLIT_KEYS and "dht_bad_min" not in SH.SPLIT_KEYS and "lookup_enough" not in SH.SPLIT_KEYS
+assert {"dht_bad_min", "dht_bad_max", "lookup_enough"} <= set(A.ENGINE_KEYS)
+crN.got.clear()
+mgrN.update({"dht_bad_min": 30, "dht_bad_max": 50000, "lookup_enough": 0})
+assert crN.got == {"dht_bad_min": 30, "dht_bad_max": 50000, "lookup_enough": 0}, crN.got
+print("5.8 settings: Unresponsive DHT nodes and DHT lookups sections, live to the crawler: OK")
 assert SET.check("compact_auto_pct", 10) == (10, None) and SET.check("compact_hour", 24)[1]
 assert TR.tracker_problem(U1) is None and TR.tracker_problem("dht:bep33")
 # precedence: panel > --tracker > data/trackers.txt > built-in (app.main resolves the unit's list before the panel)

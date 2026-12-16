@@ -887,9 +887,19 @@ it did better once uTP and PEX were added here).
   nobody; it still searches and samples, and reads the infohash of a get_peers it gets). Fewer full nodes = far fewer packets in, but
   fewer get_peers / announce_peer hashes. `dht_in_qps` (6000 in all, split among the workers): incoming queries answered per second,
   the rest dropped. CLI `--dht-full-nodes`, `--dht-in-qps`. The Crawler processes card shows each worker's node (full / read-only).
+- **Unresponsive DHT nodes (5.8, Admin → Settings → *Unresponsive DHT nodes*, live).** Most get_peers queries a lookup sends get no
+  answer, and the same dead nodes keep coming back in other nodes' answers. A node that let a query time out is skipped by every
+  lookup for `dht_bad_min` minutes (15; 0 = off) without a packet sent; any answer from it forgets it at once. `dht_bad_max`
+  (200 000 in total, split among the workers, ~120 B each). CLI `--dht-bad-min`, `--dht-bad-max`.
+- **DHT lookups (5.8, Admin → Settings → *DHT lookups*, live).** `lookup_enough` (3; 0 = off): a metadata probe's DHT search ends
+  once that many nodes answered with peers (the closest nodes store the same announcements); a second search still comes when every
+  peer was tried (`fetch_lookups`). Health re-scans always ask every close node. CLI `--lookup-enough`. Analytics → Connections →
+  *DHT node* counts the queries not sent (`dht_q_skipped_bad`), nodes marked (`dht_bad_marked`), searches ended early
+  (`dht_lookups_early`) and queries a finished search no longer waited for (`dht_q_cancelled`, not counted as unanswered).
 - **Router connection table.** Each new address (a peer, a DHT node) is an entry in the router's table until its timeout. To lower
-  them: `tcp_after_s` 3 (TCP only when uTP fails), `encryption` plain, fewer `dht_full_nodes`, a longer `dead_peer_min`, a lower
-  `sample_qps`; on the router, shorter UDP timeouts. Analytics → *Connections* shows the effect per second.
+  them: `tcp_after_s` 3 (TCP only when uTP fails), `encryption` plain, fewer `dht_full_nodes`, `dht_bad_min` and `lookup_enough`
+  (5.8), a longer `dead_peer_min`, a lower `sample_qps`; on the router, shorter UDP timeouts (above all `udp-stream-timeout`: a node
+  that answers or pings back keeps its entry for the stream timeout). Analytics → *Connections* shows the effect per second.
 - **Reachability**: incoming = TCP and uTP peers plus DHT queries from nodes it never wrote to (they only arrive if the port is reachable).
 - **Unreachable peers (5.5).** Most connection attempts end in a timeout (the peer left, or is behind a NAT). An address whose
   outgoing connection timed out, was refused or had no route is remembered for `dead_peer_min` minutes (30; 0 = off) and every
@@ -1037,7 +1047,7 @@ python tests/test_install_sizing.py    # installer sizing by cores / memory, pan
 python tests/test_install_files.py     # installer: required files list = repository, incomplete copy, roll-back by stage (bash)
 python tests/test_settings.py          # 4.7 panel settings: validation, live apply, admin API, password, tools.py settings
 python tests/test_advisor.py           # suggestions, forecast, scaling, auto-tune, sizing parity with install.sh
-python tests/test_pyengine.py          # crawler engine on 127.0.0.1: bencode, MSE, BEP 42, DHT lookups, read-only DHT node, peer wire, probes, PEX, uTP in/out, BEP 51 sampling, unreachable peers, transport modes, sharded
+python tests/test_pyengine.py          # crawler engine on 127.0.0.1: bencode, MSE, BEP 42, DHT lookups, read-only DHT node, silent DHT nodes and early lookup end, peer wire, probes, PEX, uTP in/out, BEP 51 sampling, unreachable peers, transport modes, sharded
 python tests/test_utp.py               # 5.0 uTP: headers, transfers with loss and reordering, windows, FIN/linger, RESET, incoming limits, TCP race
 python tests/test_purge.py             # 4.12 signs of life, dead candidates, daily deletion, alive_at backfill, setting; 5.2 tombstones, revived
 python tests/test_compact.py           # 4.12 compaction: every field kept, failures restore the data, admin request; 5.2 automatic compaction

@@ -307,7 +307,9 @@ class DemoCrawler(threading.Thread):
             for k, lo, hi in (("dht_q_out_get_peers", 20, 60), ("dht_q_out_find_node", 5, 20), ("dht_q_out_sample_infohashes", 0, 8),
                               ("dht_q_out_ping", 0, 4), ("dht_q_in_get_peers", 5, 30), ("dht_q_in_find_node", 5, 25),
                               ("dht_q_in_ping", 2, 10), ("dht_q_in_announce_peer", 0, 3), ("dht_q_in_sample_infohashes", 0, 2),
-                              ("dht_q_in_other", 0, 1), ("dht_q_in_ignored", 0, 12), ("dht_q_in_dropped", 0, 1), ("dht_q_timeouts", 8, 30)):
+                              ("dht_q_in_other", 0, 1), ("dht_q_in_ignored", 0, 12), ("dht_q_in_dropped", 0, 1), ("dht_q_timeouts", 8, 30),
+                              ("dht_q_skipped_bad", 4, 15), ("dht_bad_marked", 6, 20), ("dht_lookups_early", 0, 2),
+                              ("dht_q_cancelled", 0, 4)):
                 self.store.counters[k] += self.rng.randint(lo, hi)        # 5.7: the DHT node's queries
             self.store.stats.add_traffic(rx, tx)
             self.rx_total += rx
@@ -366,7 +368,7 @@ class DemoCrawler(threading.Thread):
                           "loop_ms": round(8 + 6 * i + self.rng.random() * 4, 1), "cpu": round(25 + 20 * i + self.rng.random() * 10, 1),
                           "cpu_brake": 1.0, "rx_bps": 120000 + 9000 * i, "tx_bps": 60000 + 4000 * i, "mem_mb": 95 + 7 * i,
                           "incoming": 0 if i == n - 1 else 40 + i, "peers": 300 + 20 * i, "dht_ro": i > 0, "error": None} for i in range(n)]
-        lv.update(workers_alive=n, workers_total=n, dispatch_ms=round(4 + self.rng.random() * 3, 1), dht_read_only_nodes=n - 1,
+        lv.update(workers_alive=n, workers_total=n, dispatch_ms=round(4 + self.rng.random() * 3, 1), dht_read_only_nodes=n - 1, dht_bad=40000 + int(self.rng.random() * 5000),
                   peer_transport=self.cfg.get("peer_transport", "both"), tcp_after_s=self.cfg.get("tcp_after_s", 1.0),
                   encryption=self.cfg.get("encryption", "prefer"))
         return lv

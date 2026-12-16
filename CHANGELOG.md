@@ -2,6 +2,24 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 5.8.0 — 2026-12-16
+
+Fewer DHT queries for the same results: the lookups stop asking nodes that do not answer and stop once enough nodes gave
+peers. Each knob in its own section of Admin → Settings (live). No data format change.
+- **Unresponsive DHT nodes** (new section): a node that let a query time out is remembered for *Skip silent DHT nodes for*
+  (`dht_bad_min`, 15 min; 0 = off) and every lookup treats it as failed **without sending anything**; a node that answers
+  anything is forgotten at once. *Silent DHT nodes remembered* (`dht_bad_max`, 200 000 in total, split among the workers, ~120
+  bytes each, oldest forgotten first). In production ~70 % of the get_peers sent got no answer: the same dead nodes come back in
+  other nodes' answers, each costs a router table entry and holds a lookup slot for 4 s.
+- **DHT lookups** (new section): *Stop a metadata search after nodes with peers* (`lookup_enough`, 3; 0 = off as before): a metadata
+  probe's get_peers search ends once that many nodes answered with peers instead of asking all 8 closest nodes (they store the same
+  announcements). Health re-scans always ask every close node (their DHT figures and BEP 33 estimate are a measurement).
+- A query the lookup no longer waits for (it ended) is counted apart (`dht_q_cancelled`), no longer as a node that did not answer:
+  the "got no answer" share of Analytics → Connections → DHT node is now about the nodes alone.
+- Analytics → Connections → *DHT node*: queries not sent to silent nodes (and their share), nodes marked and remembered now,
+  searches ended early, queries left behind. Counters `dht_q_skipped_bad`, `dht_bad_marked`, `dht_lookups_early`,
+  `dht_q_cancelled`; live and memory diagnostics `dht_bad`. CLI `--dht-bad-min`, `--dht-bad-max`, `--lookup-enough`.
+
 ## 5.7.0 — 2026-12-16
 
 Fewer connections for the router's table, each knob in its own section of Admin → Settings, and an Analytics section that

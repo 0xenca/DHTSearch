@@ -62,7 +62,7 @@ TREND_S = 60                    # coordinator: one (memory, finished probes) sam
 TREND_N = 61                    # …kept for an hour: growth per hour (`mb_h`) and KB kept per finished probe
 TREND_MIN_S = 600               # no growth figure before 10 min of samples (start-up fills caches)
 SPLIT_KEYS = ("connection_speed", "connections_limit", "sample_qps", "max_probes", "dead_peers_max",
-              "dht_in_qps")         # totals divided among the workers
+              "dht_in_qps", "dht_bad_max")         # totals divided among the workers
 ENGINE = "pyengine.engine:OwnEngine"   # cfg "engine_class" ("module:Class") replaces it in tests (tests/fake_engine.py)
 KNOWN_CONNECT_AGE = 86400       # a re-scan connects straight to announcers/seeders seen in the last 24 h…
 KNOWN_CONNECT_MAX = 8           # …at most this many
@@ -924,7 +924,7 @@ class ShardedCrawler(threading.Thread):
         sums = ("rx_bps", "tx_bps", "rx_total", "tx_total", "dht_rx_total", "dht_tx_total", "peers_connected", "peers_half_open",
                 "dht_torrents", "incoming_connections", "connection_attempts", "connect_timeouts", "dht_nodes", "dht_nodes_metric",
                 "dht_replacements", "dht_active_requests", "nodes_known_to_crawl", "bep51_nodes_answering", "bep51_nodes_new",
-                "bep51_nodes_due", "bep51_nodes_stale", "dead_peers")
+                "bep51_nodes_due", "bep51_nodes_stale", "dead_peers", "dht_bad")
         for k in sums:
             lv[k] = sum(w.live.get(k, 0) or 0 for w in alive)
         own = self.cpu.sample()

@@ -9,7 +9,9 @@
 - BEP 33 (DHT scrape): get_peers with scrape=1 is answered with Bloom filters of the seeds (BFsd) and the other peers
   (BFpe) we store, and our own lookups can ask for them (the union estimates the size of the swarm on the DHT);
 - BEP 43 (5.7): a read-only node (Node.read_only) puts "ro": 1 in its queries and answers nobody, so other nodes do not
-  keep it in their routing tables: it looks up and samples like the others with far fewer packets coming in.
+  keep it in their routing tables: it looks up and samples like the others with far fewer packets coming in;
+- 5.8: nodes that did not answer a query are remembered for a while (Node.bad, setting dht_bad_min) and lookups skip
+  them without sending anything; a get_peers lookup may end once `enough` nodes gave peers (setting lookup_enough).
 
 IPv4 only. Everything received is untrusted: malformed messages are dropped, sizes are bounded.
 """
@@ -39,6 +41,8 @@ PEER_TTL = 1800
 SAMPLE_INTERVAL = 21600           # seconds we ask others to wait before sampling us again (BEP 51)
 IN_QPS_MAX = 3000                 # incoming queries answered per second (above: dropped); Node.in_qps_max (setting dht_in_qps)
 Q_TYPES = ("ping", "find_node", "get_peers", "announce_peer", "sample_infohashes")   # query names counted one by one
+BAD_MIN = 15                      # 5.8: minutes a node that did not answer is skipped by lookups (Node.bad_ttl; 0 = off)
+BAD_MAX = 200_000                 # nodes remembered (Node.bad_max; the engine passes this worker's share of dht_bad_max)
 MAX_PENDING = 4096                # outstanding transactions
 VERSION = b"DS\x04\x09"
 BLOOM_BYTES = 256                 # BEP 33: 2048-bit Bloom filters, k = 2
@@ -150,6 +154,16 @@ def bloom_size(bf):
 def bloom_estimate(bf):
     """Distinct addresses in a filter as an integer (an empty filter is 0)."""
     return 0 if not any(bf) else int(round(bloom_size(bf)))
+
+
+def addr_key(ip, port):
+    """An address as one int (packed IP << 16 | port): ~4x less memory than an (ip, port) tuple key. None if the IP
+    does not parse."""
+    try:
+        b = socket.inet_aton(ip) if ":" not in ip else socket.inet_pton(socket.AF_INET6, ip)
+    except (OSError, TypeError, ValueError):
+        return None
+    return int.from_bytes(b, "big") << 16 | (int(port) & 0xFFFF)
 
 
 def pack_addr(addr):
@@ -271,13 +285,18 @@ class Node(asyncio.DatagramProtocol):
         self.contacted = OrderedDict()          # addresses we sent to recently (to tell unsolicited queries apart)
         self.ext_votes = {}                     # ip -> set of nodes that said it is our address (distinct voters)
         self.ext_ip = None
-        self.stats = Counter()                  # q_in_<type|other>, q_out_<type>, r_in, timeouts, dropped, ignored, bytes_in/out
+        self.stats = Counter()                  # q_in_<type|other>, q_out_<type>, r_in, timeouts, cancelled, dropped, ignored,
+        #                                         bad_marked, bad_skipped, lookup_early, bytes_in/out
         self.closed = False
         self.utp = None                         # utp.Mux sharing this socket (uTP datagrams go to it)
         # 5.7 (BEP 43): a read-only node marks its queries "ro": 1, so other nodes do not put it in their routing tables,
         # and does not answer queries (it still reads the infohash of a get_peers): far fewer packets come in
         self.read_only = False
         self.in_qps_max = IN_QPS_MAX
+        # 5.8: nodes that let a query time out: addr_key -> when (int s), oldest first; lookups skip them for bad_ttl s
+        self.bad = {}
+        self.bad_ttl = BAD_MIN * 60
+        self.bad_max = BAD_MAX
 
     # -------------------------------------------------------------- transport
     def connection_made(self, transport):
@@ -367,11 +386,53 @@ class Node(asyncio.DatagramProtocol):
         if p is None:
             return
         fut, addr, _ = p
+        if fut.cancelled():                        # the lookup ended before the answer: says nothing about the node
+            self.stats["cancelled"] += 1
+            return
         self.stats["timeouts"] += 1
-        if not fut.cancelled():                    # a cancelled lookup query says nothing about the node
-            self.table.fail(addr)
+        self.table.fail(addr)
+        self.mark_bad(addr)
         if not fut.done():
             fut.set_exception(KRPCError("timeout"))
+
+    # -------------------------------------------------------------- nodes that do not answer (5.8)
+    def mark_bad(self, addr, now=None):
+        """A node let a query time out: lookups skip it for bad_ttl seconds (oldest forgotten first past bad_max)."""
+        if self.bad_ttl <= 0:
+            return
+        k = addr_key(addr[0], addr[1])
+        if k is None:
+            return
+        b = self.bad
+        b.pop(k, None)
+        b[k] = int(now if now is not None else time.time())
+        self.stats["bad_marked"] += 1
+        while len(b) > max(self.bad_max, 1):
+            del b[next(iter(b))]
+
+    def is_bad(self, addr, now):
+        if not self.bad:
+            return False
+        k = addr_key(addr[0], addr[1])
+        t = self.bad.get(k)
+        if t is None:
+            return False
+        if now - t >= self.bad_ttl:
+            del self.bad[k]
+            return False
+        return True
+
+    def prune_bad(self, now):
+        """Forgets the nodes whose time is up (all of them when the setting is 0)."""
+        b = self.bad
+        if self.bad_ttl <= 0:
+            b.clear()
+            return
+        while b:
+            k = next(iter(b))
+            if now - b[k] < self.bad_ttl:
+                break
+            del b[k]
 
     def _on_reply(self, msg, addr, is_err):
         tid = msg.get(b"t")
@@ -381,6 +442,8 @@ class Node(asyncio.DatagramProtocol):
         del self.pending[tid]
         fut, _, timer = p
         timer.cancel()
+        if self.bad:                               # it answers after all
+            self.bad.pop(addr_key(addr[0], addr[1]), None)
         if fut.done():
             return
         if is_err:
@@ -546,8 +609,9 @@ class Node(asyncio.DatagramProtocol):
 
     # -------------------------------------------------------------- iterative lookups
     async def lookup(self, target, q="get_peers", alpha=8, max_queries=100, time_limit=20.0, seeds=(), on_values=None,
-                     on_scrape=None):
-        """Iterative find_node / get_peers towards target: ends when the K closest nodes known have all been asked.
+                     on_scrape=None, enough=0):
+        """Iterative find_node / get_peers towards target: ends when the K closest nodes known have all been asked, or
+        (enough > 0, 5.8) once `enough` nodes answered with peers. Nodes in `bad` count as failed without a query.
         Calls on_values(list of (ip, port)) as peers arrive and, with on_scrape (get_peers asks scrape=1, BEP 33),
         on_scrape(BFsd, BFpe) for every answer carrying both filters. Returns the number of queries sent."""
         loop = asyncio.get_running_loop()
@@ -563,10 +627,18 @@ class Node(asyncio.DatagramProtocol):
         key = b"info_hash" if q == "get_peers" else b"target"
         extra = {b"scrape": 1} if on_scrape is not None and q == "get_peers" else {}
         far = 1 << 161
+        gave = 0                                    # nodes that answered with peers
         try:
             while loop.time() < end:
-                best = sorted((x for x in cand.items() if x[0] not in failed),
-                              key=lambda x: _dist(x[1], target) if x[1] else far)[:K]
+                now = time.time()
+                while True:
+                    best = sorted((x for x in cand.items() if x[0] not in failed),
+                                  key=lambda x: _dist(x[1], target) if x[1] else far)[:K]
+                    skip = [a for a, _ in best if a not in asked and self.is_bad(a, now)]
+                    if not skip:
+                        break
+                    failed.update(skip)             # did not answer a moment ago: not asked again (5.8)
+                    self.stats["bad_skipped"] += len(skip)
                 todo = [a for a, _ in best if a not in asked]
                 if not todo and not running:
                     break
@@ -593,12 +665,16 @@ class Node(asyncio.DatagramProtocol):
                     if on_values is not None and b"values" in r:
                         ps = [p for p in unpack_peers(r[b"values"]) if is_global(p[0], self.allow_private)]
                         if ps:
+                            gave += 1
                             on_values(ps)
                     if on_scrape is not None:
                         sd, pe = r.get(b"BFsd"), r.get(b"BFpe")
                         if isinstance(sd, bytes) and isinstance(pe, bytes) and len(sd) == len(pe) == BLOOM_BYTES:
                             on_scrape(sd, pe)
                 if sent >= max_queries and not running:
+                    break
+                if 0 < enough <= gave:
+                    self.stats["lookup_early"] += 1     # enough nodes gave peers: the rest would mostly repeat them
                     break
         finally:
             for f in running:

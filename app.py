@@ -21,7 +21,8 @@ from version import VERSION_DATE, __version__, info as version_info
 TORRENT_HISTORY_DAYS = 30                           # the torrent page shows at most this much health history
 # 5.6 settings handed to the engines as they are (clamped to their settings.SPEC range) and the re-scan intervals (Store)
 ENGINE_KEYS = ("fetch_lookups", "relookup_s", "fetch_idle_end_s", "bep51_nodes_max", "bep51_rotate",
-               "tcp_after_s", "dht_full_nodes", "dht_in_qps")          # numbers passed to the engine as they are (clamped)
+               "tcp_after_s", "dht_full_nodes", "dht_in_qps",          # numbers passed to the engine as they are (clamped)
+               "dht_bad_min", "dht_bad_max", "lookup_enough")
 CHOICE_KEYS = ("peer_transport", "encryption")                        # 5.7: one of settings.CHOICES (else the default)
 SCAN_KEYS = ("scan_alive_h", "scan_weak_h", "scan_quiet_h", "scan_claimed_h", "scan_dead_h", "scan_backoff_max_h")
 from store import Store
@@ -207,6 +208,9 @@ def main():
     p.add_argument("--encryption", default="prefer", help="peer handshake: prefer (MSE, plain once more if refused), plain or require")
     p.add_argument("--dht-full-nodes", type=int, default=16, help="workers whose DHT node answers others; the rest are read-only (BEP 43)")
     p.add_argument("--dht-in-qps", type=int, default=6000, help="incoming DHT queries answered per second, in total (split among the workers)")
+    p.add_argument("--dht-bad-min", type=int, default=15, help="minutes a DHT node that did not answer is skipped by lookups (0 = off)")
+    p.add_argument("--dht-bad-max", type=int, default=200000, help="silent DHT nodes remembered, in total (split among the workers; ~120 B each)")
+    p.add_argument("--lookup-enough", type=int, default=3, help="a metadata probe's DHT search ends once this many nodes gave peers (0 = off)")
     p.add_argument("--getpeers-share", type=float, default=1.0, help="most of the metadata probes that may take hashes seen only in get_peers queries (0-1; 1 = no limit)")
     p.add_argument("--scan-alive-h", type=int, default=6, help="re-scan interval of alive torrents (hours)")
     p.add_argument("--scan-weak-h", type=int, default=12, help="re-scan interval of torrents with leechers only (hours)")

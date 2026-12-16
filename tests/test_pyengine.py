@@ -286,6 +286,46 @@ def _protocols(aux):
     aux.call(read_only_case())
     print("DHT: read-only node (BEP 43) asks but is not kept and answers nobody; queries/s cap; bounded query names: OK")
 
+    async def silent_and_enough_case():                 # 5.8: settings dht_bad_min / dht_bad_max and lookup_enough
+        loop = asyncio.get_running_loop()
+        a = krpc.Node(None, allow_private=True)
+        ta, _ = await loop.create_datagram_endpoint(lambda: a, local_addr=("127.0.0.1", 0))
+        mute, _ = await loop.create_datagram_endpoint(asyncio.DatagramProtocol, local_addr=("127.0.0.1", 0))
+        ma = mute.get_extra_info("sockname")[:2]
+        ih = os.urandom(20)
+        holders, ts = [], [ta, mute]
+        for i in range(3):                              # three nodes that store peers for ih
+            n = krpc.Node(None, allow_private=True)
+            t, _ = await loop.create_datagram_endpoint(lambda n=n: n, local_addr=("127.0.0.1", 0))
+            ts.append(t)
+            n._store(ih, ("127.0.0.1", 6100 + i), time.time())
+            holders.append(t.get_extra_info("sockname")[:2])
+        try:
+            try:
+                await a.query(ma, "ping", timeout=0.3)
+                raise AssertionError("a mute socket answered")
+            except krpc.KRPCError:
+                pass
+            assert a.is_bad(ma, time.time()) and a.stats["bad_marked"] == 1 and a.stats["timeouts"] == 1, dict(a.stats)
+            for h in holders:
+                await a.query(h, "ping")                # a knows the three holders
+            q0 = a.stats["q_out_get_peers"]
+            found = []
+            sent = await a.lookup(ih, "get_peers", alpha=1, time_limit=5, seeds=[ma], on_values=found.extend, enough=1)
+            assert sent == 1 and len(found) == 1 and a.stats["lookup_early"] == 1, (sent, found, dict(a.stats))
+            assert a.stats["bad_skipped"] >= 1 and a.stats["q_out_get_peers"] == q0 + 1, "the mute node was not asked"
+            found = []
+            sent = await a.lookup(ih, "get_peers", alpha=1, time_limit=5, on_values=found.extend)   # enough=0: all asked
+            assert sent >= 3 and len(set(found)) == 3 and a.stats["lookup_early"] == 1, (sent, found)
+            a.mark_bad(holders[0])
+            await a.query(holders[0], "ping")           # it answers: forgotten at once
+            assert not a.is_bad(holders[0], time.time()) and len(a.bad) == 1
+        finally:
+            for t in ts:
+                t.close()
+    aux.call(silent_and_enough_case())
+    print("DHT: silent nodes skipped by lookups without a query, forgotten when they answer; early end with enough nodes: OK")
+
     info, ih, n = make_torrent(n_files=2, size=70000)
 
     async def wire_cases():
@@ -437,6 +477,26 @@ def _dead_peers():
     from shards import flow_counts
     fc = flow_counts(dict(st.counters))
     assert fc["qo"] == 7 and fc["qi"] == 6 + 1 and fc["ft"] == fc["fu"] == 0, fc
+    # 5.8: silent DHT nodes (TTL, cap, off at 0) and their counters
+    nd, t0 = eng.node, time.time()
+    eng.apply_setting("dht_bad_min", 10)
+    eng.apply_setting("dht_bad_max", 2)
+    assert nd.bad_ttl == 600 and nd.bad_max == 2
+    for i in range(3):
+        nd.mark_bad((f"10.8.0.{i}", 6881), now=t0 + i)
+    assert len(nd.bad) == 2 and not nd.is_bad(("10.8.0.0", 6881), t0 + 5), "the cap forgets the oldest"
+    assert nd.is_bad(("10.8.0.2", 6881), t0 + 5) and not nd.is_bad(("10.8.0.2", 6881), t0 + 2 + 600), "expired"
+    nd.prune_bad(t0 + 1 + 600)
+    assert not nd.bad
+    nd.mark_bad(("10.8.0.9", 6881))
+    eng.apply_setting("dht_bad_min", 0)                  # off: forgotten, nothing marked
+    nd.mark_bad(("10.8.0.10", 6881))
+    assert not nd.bad and not nd.is_bad(("10.8.0.9", 6881), time.time())
+    nd.stats.update({"bad_skipped": 4, "lookup_early": 2, "cancelled": 1})
+    eng._dht_counters()
+    assert (st.counters["dht_q_skipped_bad"], st.counters["dht_lookups_early"], st.counters["dht_q_cancelled"],
+            st.counters["dht_bad_marked"]) == (4, 2, 1, 4), dict(st.counters)
+    assert flow_counts(dict(st.counters))["qo"] == 7, "skipped queries were never sent"
     eng.node = None
     eng.apply_setting("dead_peer_min", 0)                # off: nothing is remembered or skipped
     eng.mark_dead(("10.9.1.5", 1))
@@ -445,7 +505,7 @@ def _dead_peers():
     assert not eng.dead_peers
     shutil.rmtree(tmp, ignore_errors=True)
     print("unreachable peers: errors that mark, TTL, cap, skipped without an attempt, off at 0; 5.7: session endings counted, "
-          "transport modes: OK")
+          "transport modes; 5.8: silent DHT nodes: OK")
 
 
 def _probe_endings():

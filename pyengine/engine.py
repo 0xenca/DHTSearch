@@ -71,7 +71,10 @@ DEAD_PEER_MIN = 30               # 5.5: minutes an address that did not connect 
 DEAD_PEERS_MAX = 200_000         # addresses remembered (total for all workers: shards.SPLIT_KEYS splits it)
 DEAD_ERRNOS = (errno.ECONNREFUSED, errno.EHOSTUNREACH)   # connect errors that say the peer is gone (not EMFILE, ENETUNREACH…)
 TRANSPORTS = ("both", "utp", "tcp")   # 5.7: cfg peer_transport (uTP first + TCP after tcp_after_s / uTP only / TCP only)
-DHT_OTHER = {"dropped": "dht_q_in_dropped", "ignored": "dht_q_in_ignored", "timeouts": "dht_q_timeouts"}   # node.stats → counters
+DHT_OTHER = {"dropped": "dht_q_in_dropped", "ignored": "dht_q_in_ignored", "timeouts": "dht_q_timeouts",   # node.stats → counters
+             "cancelled": "dht_q_cancelled", "bad_marked": "dht_bad_marked", "bad_skipped": "dht_q_skipped_bad",
+             "lookup_early": "dht_lookups_early"}                                                          # (5.8)
+LOOKUP_ENOUGH = 3                     # 5.8: a metadata probe's get_peers lookup ends once this many nodes gave peers (0 = off)
 DHT_FULL_ALL = 16                     # cfg dht_full_nodes: workers whose DHT node answers others (the rest are read-only, BEP 43)
 
 
@@ -98,14 +101,7 @@ def fail_kind(err):
     return "other"
 
 
-def peer_key(ip, port):
-    """An address as one int (packed IP << 16 | port): ~4x less memory than an (ip, port) tuple key (5.6). None if the IP
-    does not parse."""
-    try:
-        b = socket.inet_aton(ip) if ":" not in ip else socket.inet_pton(socket.AF_INET6, ip)
-    except (OSError, TypeError, ValueError):
-        return None
-    return int.from_bytes(b, "big") << 16 | (int(port) & 0xFFFF)
+peer_key = krpc.addr_key        # an address as one int (5.6; shared with the DHT node's unresponsive nodes since 5.8)
 
 
 def client_tag(v):
@@ -392,6 +388,7 @@ class OwnEngine(threading.Thread):
              "bep51_rotate": BEP51_ROTATE,
              "peer_transport": "both", "tcp_after_s": peerwire.UTP_HEADSTART,
              "dht_full_nodes": DHT_FULL_ALL, "dht_in_qps": krpc.IN_QPS_MAX,
+             "dht_bad_min": krpc.BAD_MIN, "dht_bad_max": krpc.BAD_MAX, "lookup_enough": LOOKUP_ENOUGH,
              "encryption": "prefer",
              "utp": True,
              "bootstrap": None, "allow_private": False, "state_file": os.path.join(store.dir, "dht_state.bin")}
@@ -460,14 +457,18 @@ class OwnEngine(threading.Thread):
         self.cfg[key] = value
         if key == "probe_timeout":
             self._update_timeout()
-        elif key in ("dht_full_nodes", "dht_in_qps"):
+        elif key in ("dht_full_nodes", "dht_in_qps", "dht_bad_min", "dht_bad_max"):
             self._apply_dht()
 
     def _apply_dht(self):
-        """5.7: the DHT node of workers ≥ dht_full_nodes is read-only (BEP 43); dht_in_qps caps the queries it answers."""
+        """5.7: the DHT node of workers ≥ dht_full_nodes is read-only (BEP 43); dht_in_qps caps the queries it answers.
+        5.8: dht_bad_min / dht_bad_max = how long and how many nodes that did not answer lookups skip (0 min = off)."""
         nd = self.node
         if nd is None:
             return
+        nd.bad_ttl = max(int(self.cfg.get("dht_bad_min", krpc.BAD_MIN) or 0), 0) * 60
+        nd.bad_max = max(int(self.cfg.get("dht_bad_max", krpc.BAD_MAX) or 0), 1)
+        nd.prune_bad(time.time())
         nd.read_only = self.worker_index >= int(self.cfg.get("dht_full_nodes", DHT_FULL_ALL))
         nd.in_qps_max = max(int(self.cfg.get("dht_in_qps") or krpc.IN_QPS_MAX), 1)
         self.live["dht_read_only"] = nd.read_only
@@ -577,6 +578,7 @@ class OwnEngine(threading.Thread):
                     if now - t_stats >= 2:
                         t_stats = now
                         self._prune_dead(now)
+                        self.node.prune_bad(now)
                         self._stats(now)
                     if now - t_pt >= 10:
                         t_pt = now
@@ -906,8 +908,12 @@ class OwnEngine(threading.Thread):
             if not job.finished:
                 x = time.time() + 1
                 job.settle_at = min(job.settle_at or x, x)
+        # 5.8: a metadata probe stops asking once lookup_enough nodes gave peers; a re-scan asks every close node (its DHT
+        # figures and BEP 33 estimate are a measurement)
+        enough = int(self.cfg.get("lookup_enough", LOOKUP_ENOUGH) or 0) if job.kind == "fetch" else 0
         job.lookup_task = self._spawn(self.node.lookup(job.ih_bytes, "get_peers", on_values=values, on_scrape=scrape,
-                                                       time_limit=min(25.0, max(job.deadline - time.time(), 5.0))))
+                                                       time_limit=min(25.0, max(job.deadline - time.time(), 5.0)),
+                                                       enough=enough))
         job.lookup_task.add_done_callback(done)
 
     async def _announce(self, job, url):
@@ -1227,7 +1233,7 @@ class OwnEngine(threading.Thread):
             "utp_conns": len(self.utp.conns), "utp_half_open": self.utp.half_open,
             "utp_retransmits": ux["retransmits"], "utp_syn_rejected": ux["syn_rejected"],
             "connection_attempts": lc["connection_attempts"], "connect_timeouts": lc["connect_timeouts"],
-            "dead_peers": len(self.dead_peers),
+            "dead_peers": len(self.dead_peers), "dht_bad": len(node.bad),
             "handshakes": lc["handshakes"], "encrypted": lc["encrypted"],
             "dht_queries_in": sum(v for k, v in node.stats.items() if k.startswith("q_in_")),
             "dht_timeouts": node.stats["timeouts"], "external_ip_known": bool(node.ext_ip),
@@ -1235,7 +1241,8 @@ class OwnEngine(threading.Thread):
 
     def _dht_counters(self):
         """5.7: the DHT node's query counts as store counters (persistent, 30-day window): dht_q_in_<type>, dht_q_out_<type>,
-        dht_q_in_dropped (above dht_in_qps), dht_q_in_ignored (read-only node), dht_q_timeouts."""
+        dht_q_in_dropped (above dht_in_qps), dht_q_in_ignored (read-only node), dht_q_timeouts; 5.8: dht_q_cancelled (the
+        lookup ended first), dht_bad_marked, dht_q_skipped_bad (not sent: the node did not answer lately), dht_lookups_early."""
         st, seen = self.node.stats, self._dht_seen
         c = self.store.counters
         for k in [k for k in st if k.startswith(("q_in_", "q_out_"))] + list(DHT_OTHER):
@@ -1271,6 +1278,7 @@ class OwnEngine(threading.Thread):
                 "trk_pending": len(tk.pending) if tk else 0, "trk_urls": len(tk.t) if tk else 0,
                 "sessions": sum(len(j.sessions) for j in self.jobs.values()),
                 "utp_conns": len(self.utp.conns) if self.utp else 0, "dead_peers": len(self.dead_peers),
+                "dht_bad": len(nd.bad) if nd else 0,
                 "bep51_new": sum(len(q) for q in self.fresh.values()), "bep51_tags": len(self.tag_stats),
                 "bep51_stale": len(self.stale_nodes)}
 

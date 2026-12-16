@@ -199,7 +199,8 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   source: panel > `--tracker` > `data/trackers.txt` > `DEFAULT_TRACKERS` (resolved in `app.main` before `unit_values`).
 - Groups = the sections (`fieldset.setgroup`) of Admin → Settings, in SPEC order. The user wants **each improvement in its own
   section** (5.6): *Probe endings*, *Unreachable peers*, *Re-scan intervals*, *BEP 51 sampling*, *get_peers hashes*, 5.7: *Peer
-  connections*, *DHT node* (constants `PE`, `UP`, `RI`, `B5`, `GP`, `PC`, `DN`; `tests/test_settings.py` checks the members). Engine
+  connections*, *DHT node*, 5.8: *Unresponsive DHT nodes*, *DHT lookups* (constants `PE`, `UP`, `RI`, `B5`, `GP`, `PC`, `DN`, `BN`,
+  `LK`; `tests/test_settings.py` checks the members). Engine
   keys passed as they are: `app.ENGINE_KEYS` (numbers, clamped to SPEC) and `app.CHOICE_KEYS` (str in `settings.CHOICES`, else the
   first choice). A str setting with `CHOICES` is a `<select>` in the panel (`describe()` → `choices`).
 - Apply: `live` via `Manager.apply_live` (crawler `apply_setting`, store `queue_max`, guard budget, `scraper_pps` hook; `trackers` →
@@ -224,7 +225,7 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   `settings.json` skipped silently (`engine`).
 - Processes use the **spawn** context + `Pipe`. Workers never import the Store or numpy. Worker i: port `port + i`, `state_file`
   `dht_state-i.bin` (worker 0: `dht_state.bin`; the engine stores `dht_own…`), `SPLIT_KEYS` (`connection_speed`, `connections_limit`,
-  `sample_qps`, `max_probes`, `dead_peers_max`, `dht_in_qps`) split /N. BEP 51 nodes sharded by `node_shard` = `crc32(addr) % N` (engine `_add_node`); seed nodes sent
+  `sample_qps`, `max_probes`, `dead_peers_max`, `dht_in_qps`, `dht_bad_max`) split /N. BEP 51 nodes sharded by `node_shard` = `crc32(addr) % N` (engine `_add_node`); seed nodes sent
   sharded at spawn.
 - **Engine contract** (what a worker runs: `shards.ENGINE` = `pyengine.engine:OwnEngine`, or cfg `engine_class` "module:Class" in
   tests): `Engine(store, cfg)` with `run`, `stop`, `_start_job(ih, kind)`, `jobs`, `live`, `tracker_stats`, `brake`, `apply_setting`,
@@ -355,6 +356,17 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   store: `dht_q_in_<type>`, `dht_q_out_<type>`, `dht_q_in_ignored`, `dht_q_in_dropped`, `dht_q_timeouts` (`DHT_OTHER`). Live
   `dht_read_only` (worker row `dht_ro`, coordinator `dht_read_only_nodes`); `ShardedCrawler.snapshot` adds `peer_transport`,
   `tcp_after_s`, `encryption` for the UI.
+- Silent DHT nodes (5.8, group *Unresponsive DHT nodes*, live): `krpc.Node.bad` {`krpc.addr_key(ip, port)` (= engine `peer_key`):
+  when, int s} oldest first; `_timeout` of a query NOT cancelled → `table.fail` + `mark_bad` (counter `bad_marked`); a cancelled one
+  (its lookup ended) only counts `cancelled` (before 5.8 it counted as a timeout); `_on_reply` from the address pops it. `lookup`
+  moves bad candidates of the K best into `failed` without a query (`bad_skipped`) and recomputes the best (so a lookup does not end
+  just because its best were all silent). `bad_ttl` = cfg `dht_bad_min` × 60 (0 = off: `prune_bad` clears, nothing marked),
+  `bad_max` = cfg `dht_bad_max` (SPLIT_KEYS total), set by `_apply_dht`; `prune_bad` every 2 s with `_prune_dead`. Live / `mem_diag`
+  `dht_bad` (summed). `node.query` itself never consults `bad` (pings and BEP 51 sampling still go).
+- DHT lookups (5.8, group *DHT lookups*, live): `lookup(..., enough=)` ends once `enough` nodes answered with global peers (counter
+  `lookup_early`; running queries are cancelled by the `finally`); `_lookup` passes cfg `lookup_enough` (default `LOOKUP_ENOUGH` 3)
+  for `kind == "fetch"` only, 0 for re-scans. Store counters via `DHT_OTHER`: `dht_q_cancelled`, `dht_bad_marked`,
+  `dht_q_skipped_bad`, `dht_lookups_early` (shown in `dhtCard`; skipped queries are not in `qo`: never sent).
 - Analytics section **Connections** (5.7, `stats.js` sec `conn`): `flows` (line, unit `s`: history `fu`/`ft`/`qo`/`qi` from
   `shards.flow_counts`, also `fi`), `transport` (`transportCard`), `outcomes` (`outcomeRows`), `hsenc` (`handshakeRows`), `dhtq`
   (`dhtCard`), `peers` (moved from Network), `conns` (`connsTable`: PEX, BEP 33, scans reached/seeded, seeders per scan,
@@ -371,7 +383,9 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   (store counters: persistent, in the 30-day window); live and `mem_diag` `dead_peers` (summed in `_aggregate`). Settings rows in
   group *Unreachable peers* (live, no `TS_*`; `dead_peers_max` default 200 000 since 5.6, ≤ 2 000 000), CLI `--dead-peer-min`, `--dead-peers-max`, both in `ccfg` and the demo `dcfg`. Engine `_stats`: `incoming_utp`, `utp_conns`, `utp_half_open`, `utp_retransmits`, `utp_syn_rejected`.
 - Tests: `tests/test_pyengine.py` `_dead_peers()` (no network: errors, TTL, cap, skip without an attempt, off at 0; 5.7: session
-  endings counted, `_transport()` modes, `_apply_dht`, `_dht_counters`, `flow_counts`), read-only node case in `_protocols`,
+  endings counted, `_transport()` modes, `_apply_dht`, `_dht_counters`, `flow_counts`; 5.8: silent nodes TTL/cap/off and their
+  counters), read-only node case and (5.8) `silent_and_enough_case` (mute socket skipped without a query, early end with
+  `alpha=1`, an answer forgets a node) in `_protocols`,
   `tests/test_utp.py` (5.7: uTP only / TCP only / TCP joining noted / plain retry noted), `_probe_endings()`
   (relookup, idle end, live sessions keep a probe, 0 = off), `_bep51_rotation()` (pool size, stale nodes replaced, off at 0);
   `tests/test_utp.py` (two Muxes on 127.0.0.1, lossy/reordering sendto, windows, FIN/linger, RESET, incoming limits, SYN

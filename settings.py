@@ -31,6 +31,7 @@ PBKDF2_ITER = 200_000
 
 PE, UP, RI, B5, GP = "Probe endings", "Unreachable peers", "Re-scan intervals", "BEP 51 sampling", "get_peers hashes"
 PC, DN = "Peer connections", "DHT node"          # 5.7
+BN, LK = "Unresponsive DHT nodes", "DHT lookups"   # 5.8
 # key, type, min, max, group, apply, installer variable, argparse dest (None = not a service option), label, help
 _S = [
     ("max_probes", int, 1, 5000, "Crawler", "live", "TS_MAX_PROBES", "max_probes", "Simultaneous probes",
@@ -81,6 +82,19 @@ _S = [
     ("dht_in_qps", int, 50, 100000, DN, "live", None, "dht_in_qps", "DHT queries answered / s",
      "Incoming DHT queries answered per second in total (split among the workers); above it they are dropped unanswered. "
      "Analytics → Connections shows how many arrive and how many are dropped."),
+    ("dht_bad_min", int, 0, 240, BN, "live", None, "dht_bad_min", "Skip silent DHT nodes for (min)",
+     "A DHT node that let a query time out is not asked again by any lookup for this many minutes: the lookup treats it as "
+     "failed without sending anything (in production ~70 % of the get_peers sent got no answer, and the same dead nodes "
+     "keep coming back in other nodes' answers). Fewer packets and router table entries, and lookups do not wait 4 s for "
+     "them. A node that answers anything is forgotten at once. 0 = off (as before 5.8)."),
+    ("dht_bad_max", int, 1000, 2000000, BN, "live", None, "dht_bad_max", "Silent DHT nodes remembered",
+     "How many silent nodes are remembered in total (split among the workers; the oldest are forgotten first). About "
+     "120 bytes each: 200 000 ≈ 24 MB. Kept in memory only."),
+    ("lookup_enough", int, 0, 8, LK, "live", None, "lookup_enough", "Stop a metadata search after nodes with peers",
+     "A metadata probe's DHT search ends once this many nodes answered with peers, instead of asking every one of the 8 "
+     "closest nodes: those store the same announcements, so the rest mostly repeat the same peers. The probe is already "
+     "connecting to them, and a second search still comes when every peer was tried (“DHT lookups per metadata probe”). "
+     "Health re-scans always ask every close node (their DHT figures are a measurement). 0 = off (as before 5.8)."),
     ("refresh_share", float, 0.0, 0.9, "Health scans", "live", None, "refresh_share", "Re-scan share (base)",
      "Share of probe slots for health re-scans while almost nothing is overdue."),
     ("refresh_share_max", float, 0.0, 0.9, "Health scans", "live", None, "refresh_share_max", "Re-scan share (max)",
