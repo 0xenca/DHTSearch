@@ -24,7 +24,7 @@ assert R.scan_base({"checked_at": 5, "health_at": 9}) == 5 and R.scan_base({"hea
 print("rules: backoff 12 h -> 3 d, miss counter, adaptive share: OK")
 
 # --- store: miss counter, vectorized due() = records.refresh_due_at, priorities
-st = Store(tempfile.mkdtemp())
+st = st1 = Store(tempfile.mkdtemp())                  # st1: the 5.6 intervals check below reuses its torrents
 now = int(time.time())
 H = lambda i: "%040x" % (0xd00000 + i)
 def det(at, cs=0, cp=0):
@@ -156,6 +156,7 @@ for k in R.INTERVAL_KEYS:
     assert (sp["apply"], sp["env"], sp["group"]) == ("live", None, "Re-scan intervals") and R.DEFAULT_HOURS[k] == {
         "scan_alive_h": 6, "scan_weak_h": 12, "scan_quiet_h": 6, "scan_claimed_h": 12, "scan_dead_h": 72}[k], sp
 assert R.DEFAULT_HOURS["scan_backoff_max_h"] == 72 and SET.check("scan_alive_h", 0)[1] and SET.check("scan_dead_h", 11)[1]
+st = st1                                               # (st was reassigned to st3/st4 above)
 mgr5 = SET.Manager(tempfile.mkdtemp(), {}, {}, hooks={"store": lambda: st}, ai_unit={})
 st._due_next = 99.0
 mgr5.update({"scan_alive_h": 12, "scan_claimed_h": 3, "scan_quiet_h": 2, "scan_backoff_max_h": 10})

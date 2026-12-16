@@ -2,6 +2,13 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 5.6.1 — 2026-12-16
+
+Test fix only; the service behaves exactly as 5.6.0.
+- `tests/test_schedule.py`: the 5.6 re-scan intervals check used the last Store the file had opened instead of the first one
+  (the variable `st` had been reassigned earlier), so it compared torrents that were not the ones it had set up and failed. It
+  now keeps that Store as `st1`. The whole suite (every `tests/test_*.py` except `test_migration_perf.py`) passes.
+
 ## 5.6.0 — 2026-12-16
 
 Probes stop waiting for nothing, a configurable BEP 51 node pool, a cap on get_peers hashes, re-scan intervals as settings and
