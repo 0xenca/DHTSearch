@@ -251,6 +251,9 @@ def main():
     p.add_argument("--workers", type=int, default=int(os.environ.get("TS_WORKERS") or 0),
                    help="crawler worker processes, each with its own engine (one core each) and DHT port "
                         "(--dht-port + i). 0 = auto: cores - 1 (1-8, ~150 MB each from the memory budget). Also TS_WORKERS")
+    p.add_argument("--no-cpu-balance", dest="cpu_balance", action="store_false",
+                   help="even probe shares for every worker (by default they move towards the workers with less CPU)")
+    p.add_argument("--cpu-balance-min", type=int, default=5, help="minutes between two CPU balancing steps (1-60)")
     p.add_argument("--engine", default=None, help=argparse.SUPPRESS)    # ≤ 4.12 units: accepted and ignored (5.0: one engine)
     p.add_argument("--demo", action="store_true", help="synthetic data, no network")
     p.add_argument("--selftest", action="store_true", help="checks the crawler engine on 127.0.0.1 and exits")
@@ -316,6 +319,7 @@ def main():
                 "refresh_share": args.refresh_share, "refresh_share_max": args.refresh_share_max, "trackers": list(args.tracker),
                 "use_trackers": not args.no_trackers, "probe_trackers": args.probe_trackers, "refresh": not args.no_refresh,
                 "connections_limit": args.connections_limit,
+                "cpu_balance": bool(args.cpu_balance), "cpu_balance_min": min(max(args.cpu_balance_min, 1), 60),
                 "dead_peer_min": min(max(args.dead_peer_min, 0), 1440), "dead_peers_max": min(max(args.dead_peers_max, 1000), 2000000),
                 **{k: min(max(getattr(args, k), SET.SPEC[k]["min"]), SET.SPEC[k]["max"]) for k in ENGINE_KEYS},
                 **{k: getattr(args, k) if getattr(args, k) in SET.CHOICES[k] else SET.CHOICES[k][0] for k in CHOICE_KEYS}}

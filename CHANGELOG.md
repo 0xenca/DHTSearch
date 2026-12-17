@@ -2,6 +2,20 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 5.9.0 — 2026-12-17
+
+The workers no longer get the same number of probes whatever their CPU: the probes move, a small step at a time, towards
+the workers with less CPU. No data format change.
+- **Worker balance** (new section of Admin → Settings, live): *Balance probes by CPU* (`cpu_balance`, on) and *Rebalance every*
+  (`cpu_balance_min`, 5 min). With read-only DHT nodes (5.7) the worker with the full node also answers other nodes and used
+  ~100 % of its core while the others had room. Every period the coordinator compares each worker's mean CPU with the
+  average: more than 10 % above → its weight ×0.9, more than 10 % below → ×1.1 (weights scaled to average 1, kept between
+  0.25 and 2.5). Its share of the probes and of *Connection attempts / s* and *Connections at once* follows its weight (the
+  totals do not change). Off = even shares, as before. A restarted worker gets its weighted share at once.
+- Analytics → System → *Crawler processes*: column *Share* (part of the probes each worker gets) and a chip saying whether the
+  balance is on. Counter `cpu_balance_steps`; each step is logged with the CPU and the new shares. CLI `--no-cpu-balance`,
+  `--cpu-balance-min`.
+
 ## 5.8.0 — 2026-12-16
 
 Fewer DHT queries for the same results: the lookups stop asking nodes that do not answer and stop once enough nodes gave

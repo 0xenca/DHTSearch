@@ -90,6 +90,54 @@ def main():
     assert rs.ev[-1][0] == "h", "DHT-only peers are not sent unless kept"
     print("helpers: auto workers, splits, worker ports/state files, node sharding, remote store events: OK")
 
+    # 5.9: CPU balance (settings cpu_balance, cpu_balance_min): weights move one small step towards the idle workers
+    assert S.weighted_split(10, [1, 1, 1], 0) == S.split(10, 3, 0) == 4 and S.weighted_split(9.0, [1, 1, 1], 2) == 3.0
+    assert S.weighted_split(100, [0.6, 1.2, 1.2], 0) == 20 and S.weighted_split(100, [0.6, 1.2, 1.2], 1) == 40
+    wb = S.balance_weights([1.0, 1.0, 1.0], [90.0, 50.0, 50.0])
+    assert wb[0] < 1 < wb[1] == wb[2] and abs(sum(wb) - 3) < 1e-3, wb
+    assert S.balance_weights([1.0, 1.0], [50.0, 52.0]) == [1.0, 1.0], "within the tolerance: no move"
+    wb = [1.0, 1.0, 1.0]
+    for _ in range(60):
+        wb = S.balance_weights(wb, [100.0, 10.0, 10.0])
+    assert min(wb) >= S.BALANCE_MIN and max(wb) <= S.BALANCE_MAX, wb
+
+    class FakeStore:
+        def __init__(self):
+            from collections import Counter
+            self.dir, self.counters = tempfile.mkdtemp(), Counter()
+    sent = {0: [], 1: [], 2: []}
+
+    class Conn:
+        def __init__(self, i):
+            self.i = i
+
+        def send(self, m):
+            sent[self.i].append(m)
+    cb = S.ShardedCrawler(FakeStore(), {"max_probes": 300, "connection_speed": 90, "connections_limit": 3000,
+                                        "cpu_balance": True, "cpu_balance_min": 5}, 3)
+    for w in cb.workers:
+        w.alive, w.conn, w.live = True, Conn(w.i), {"cpu": 90.0 if w.i == 0 else 50.0}
+    t0 = 1000.0
+    cb._balance_t = t0
+    cb._balance(t0 + 2)                                  # a reading: too early for a step
+    assert all(w.weight == 1.0 for w in cb.workers) and cb.live["cpu_balance"]
+    cb._balance(t0 + 301)
+    assert cb.workers[0].weight < 1 < cb.workers[1].weight and cb.store.counters["cpu_balance_steps"] == 1
+    c0, c1 = sent[0][-1][1], sent[1][-1][1]
+    assert c0["max_probes"] < 100 < c1["max_probes"] and c0["connection_speed"] < 30 < c1["connection_speed"], (c0, c1)
+    assert c0["connections_limit"] < 1000 < c1["connections_limit"]
+    rows = cb.workers_report()
+    assert rows[0]["share"] < rows[1]["share"] and abs(sum(r["share"] for r in rows) - 1) < 0.01, rows
+    cb.apply_setting("max_probes", 600)                  # a live total: split by the weights
+    assert sent[0][-1] == ("cfg", {"max_probes": S.weighted_split(600, [w.weight for w in cb.workers], 0)}), sent[0][-1]
+    n0 = len(sent[0])
+    cb.apply_setting("cpu_balance", False)               # coordinator only: nothing sent…
+    assert len(sent[0]) == n0
+    cb._balance(t0 + 302)                                # …until the next check: even shares again
+    assert all(w.weight == 1.0 for w in cb.workers) and sent[0][-1][1]["max_probes"] == S.split(600, 3, 0)
+    assert not cb.live["cpu_balance"]
+    print("CPU balance: weights, one step per period, shares of the probes and connection budget, off = even: OK")
+
     # known peers of a re-scan: announcers / seeders seen < 24 h, global addresses only, ≤ KNOWN_CONNECT_MAX
     now = time.time()
     rows = [{"ip": "8.8.8.8", "port": 1, "src": "a", "role": -1, "last": now}, {"ip": "10.0.0.1", "port": 2, "src": "a", "role": 1, "last": now},

@@ -199,8 +199,8 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   source: panel > `--tracker` > `data/trackers.txt` > `DEFAULT_TRACKERS` (resolved in `app.main` before `unit_values`).
 - Groups = the sections (`fieldset.setgroup`) of Admin → Settings, in SPEC order. The user wants **each improvement in its own
   section** (5.6): *Probe endings*, *Unreachable peers*, *Re-scan intervals*, *BEP 51 sampling*, *get_peers hashes*, 5.7: *Peer
-  connections*, *DHT node*, 5.8: *Unresponsive DHT nodes*, *DHT lookups* (constants `PE`, `UP`, `RI`, `B5`, `GP`, `PC`, `DN`, `BN`,
-  `LK`; `tests/test_settings.py` checks the members). Engine
+  connections*, *DHT node*, 5.8: *Unresponsive DHT nodes*, *DHT lookups*, 5.9: *Worker balance* (constants `PE`, `UP`, `RI`, `B5`,
+  `GP`, `PC`, `DN`, `BN`, `LK`, `WB`; `tests/test_settings.py` checks the members). Engine
   keys passed as they are: `app.ENGINE_KEYS` (numbers, clamped to SPEC) and `app.CHOICE_KEYS` (str in `settings.CHOICES`, else the
   first choice). A str setting with `CHOICES` is a `<select>` in the panel (`describe()` → `choices`).
 - Apply: `live` via `Manager.apply_live` (crawler `apply_setting`, store `queue_max`, guard budget, `scraper_pps` hook; `trackers` →
@@ -225,7 +225,8 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   `settings.json` skipped silently (`engine`).
 - Processes use the **spawn** context + `Pipe`. Workers never import the Store or numpy. Worker i: port `port + i`, `state_file`
   `dht_state-i.bin` (worker 0: `dht_state.bin`; the engine stores `dht_own…`), `SPLIT_KEYS` (`connection_speed`, `connections_limit`,
-  `sample_qps`, `max_probes`, `dead_peers_max`, `dht_in_qps`, `dht_bad_max`) split /N. BEP 51 nodes sharded by `node_shard` = `crc32(addr) % N` (engine `_add_node`); seed nodes sent
+  `sample_qps`, `max_probes`, `dead_peers_max`, `dht_in_qps`, `dht_bad_max`) split /N (5.9: `BALANCE_KEYS` `max_probes`,
+  `connection_speed`, `connections_limit` split by the CPU weights instead, see CPU balance). BEP 51 nodes sharded by `node_shard` = `crc32(addr) % N` (engine `_add_node`); seed nodes sent
   sharded at spawn.
 - **Engine contract** (what a worker runs: `shards.ENGINE` = `pyengine.engine:OwnEngine`, or cfg `engine_class` "module:Class" in
   tests): `Engine(store, cfg)` with `run`, `stop`, `_start_job(ih, kind)`, `jobs`, `live`, `tracker_stats`, `brake`, `apply_setting`,
@@ -250,6 +251,15 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
 - Sizing per worker (bash `suggest_sizing CORES MEM [W]`, `auto_workers CORES MEM`; Python `advisor.suggest_sizing(cores, budget, workers)`):
   probes `clamp(125·cores, 150, 600·W)` ≤ budget, attempts/s `clamp(40·cores, 30, 300·W)`, connections `clamp(3·budget, 3000, 6000·W)`.
   `install.sh` validates the DHT range (≤ 65535, not the web/AI port, UDP free) and opens it (ufw `a:b`, firewalld `a-b`).
+- CPU balance (5.9, settings group *Worker balance* `WB`, live, coordinator only: `ShardedCrawler.apply_setting` returns early for
+  `cpu_balance`/`cpu_balance_min`): `Worker.weight` (1 = even), `_balance(now)` every `LIVE_S` adds `w.live["cpu"]` to
+  `cpu_sum`/`cpu_n`; every `cpu_balance_min` × 60 s `balance_weights(weights, mean cpu)` (pure: > `BALANCE_TOL` 10 % above the
+  mean ×(1 − `BALANCE_STEP`), below ×(1 + step), scaled to average 1, in [`BALANCE_MIN` 0.25, `BALANCE_MAX` 2.5]); skipped while a
+  worker has no reading or all are < `BALANCE_MIN_CPU` 10 %. `_set_weights` sends every alive worker `cfg` with `_share(key)` =
+  `weighted_split(total, weights, i)` (equal weights = `split`, same numbers as before) for `BALANCE_KEYS`; `_fill` caps use
+  `weighted_split(maxp, alive weights)`; `_spawn` sends the weighted cfg when weights are not all 1. Off or n = 1 → weights 1
+  again. Counter `cpu_balance_steps`, live `cpu_balance`, worker rows `share`. CLI `--no-cpu-balance` (dest `cpu_balance`),
+  `--cpu-balance-min`, both in `ccfg`.
 - Tests: `tests/test_shards.py` runs 3 real worker processes with `tests/fake_engine.py` (ports 7000–7002, no network).
 - Memory (4.10): `worker_cfg` adds the shared caps (`SHARED_CAPS`: `bep51_nodes_max` 30 000 (a setting since 5.6; was cfg
   `nodes_max`), `dht_max_torrents` 1000, split /N with minimums; `ShardedCrawler.apply_setting` splits a live SHARED_CAPS key the same way) and `lru_max` (`LRU_MAX // N`, ≥ `LRU_MIN`); `_LRU` keys are 20 bytes.

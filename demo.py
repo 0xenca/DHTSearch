@@ -367,8 +367,9 @@ class DemoCrawler(threading.Thread):
                           "uptime": int(now - self.t0), "dht_nodes": 180 + 37 * i, "probes": int(lv.get("active_probes", 40) / n),
                           "loop_ms": round(8 + 6 * i + self.rng.random() * 4, 1), "cpu": round(25 + 20 * i + self.rng.random() * 10, 1),
                           "cpu_brake": 1.0, "rx_bps": 120000 + 9000 * i, "tx_bps": 60000 + 4000 * i, "mem_mb": 95 + 7 * i,
-                          "incoming": 0 if i == n - 1 else 40 + i, "peers": 300 + 20 * i, "dht_ro": i > 0, "error": None} for i in range(n)]
-        lv.update(workers_alive=n, workers_total=n, dispatch_ms=round(4 + self.rng.random() * 3, 1), dht_read_only_nodes=n - 1, dht_bad=40000 + int(self.rng.random() * 5000),
+                          "incoming": 0 if i == n - 1 else 40 + i, "peers": 300 + 20 * i, "dht_ro": i > 0,
+                          "share": round((0.7 if i == 0 else 1.0) / (0.7 + (n - 1)), 3), "error": None} for i in range(n)]
+        lv.update(workers_alive=n, workers_total=n, dispatch_ms=round(4 + self.rng.random() * 3, 1), dht_read_only_nodes=n - 1, cpu_balance=n > 1, dht_bad=40000 + int(self.rng.random() * 5000),
                   peer_transport=self.cfg.get("peer_transport", "both"), tcp_after_s=self.cfg.get("tcp_after_s", 1.0),
                   encryption=self.cfg.get("encryption", "prefer"))
         return lv

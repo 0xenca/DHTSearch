@@ -896,6 +896,11 @@ it did better once uTP and PEX were added here).
   peer was tried (`fetch_lookups`). Health re-scans always ask every close node. CLI `--lookup-enough`. Analytics → Connections →
   *DHT node* counts the queries not sent (`dht_q_skipped_bad`), nodes marked (`dht_bad_marked`), searches ended early
   (`dht_lookups_early`) and queries a finished search no longer waited for (`dht_q_cancelled`, not counted as unanswered).
+- **Worker balance (5.9, Admin → Settings → *Worker balance*, live).** Workers do not cost the same CPU (the one with a full DHT
+  node answers other nodes too). With `cpu_balance` on (default), every `cpu_balance_min` minutes (5) the probes move one
+  step (10 %) from the workers whose mean CPU is more than 10 % above the average to those below it; their share of
+  `connection_speed` and `connections_limit` moves with them (the totals stay the same). The *Crawler processes* card shows
+  each worker's share. CLI `--no-cpu-balance`, `--cpu-balance-min`.
 - **Router connection table.** Each new address (a peer, a DHT node) is an entry in the router's table until its timeout. To lower
   them: `tcp_after_s` 3 (TCP only when uTP fails), `encryption` plain, fewer `dht_full_nodes`, `dht_bad_min` and `lookup_enough`
   (5.8), a longer `dead_peer_min`, a lower `sample_qps`; on the router, shorter UDP timeouts (above all `udp-stream-timeout`: a node
@@ -1054,7 +1059,7 @@ python tests/test_compact.py           # 4.12 compaction: every field kept, fail
 python tests/test_bep33.py             # 5.2 DHT scrape: Bloom filter spec vector, estimates, seed flag, lookup with scrape=1 on 127.0.0.1
 python tests/test_graves.py            # 5.2 tombstones: sorted segments, binary search, merge, truncated names, broken segment set aside
 python tests/test_static.py            # 5.2.1 static checks, nothing imported: undefined globals, missing imports/attributes of own modules
-python tests/test_shards.py            # 4.8 worker processes (3 real processes, fake engine): dispatch, kill/restart, telemetry, stop
+python tests/test_shards.py            # 4.8 worker processes (3 real processes, fake engine): dispatch, kill/restart, telemetry, CPU balance, stop
 N=20000 python tests/test_migration_perf.py   # migration from the old format and performance
 ```
 

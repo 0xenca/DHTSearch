@@ -32,6 +32,7 @@ PBKDF2_ITER = 200_000
 PE, UP, RI, B5, GP = "Probe endings", "Unreachable peers", "Re-scan intervals", "BEP 51 sampling", "get_peers hashes"
 PC, DN = "Peer connections", "DHT node"          # 5.7
 BN, LK = "Unresponsive DHT nodes", "DHT lookups"   # 5.8
+WB = "Worker balance"                                # 5.9
 # key, type, min, max, group, apply, installer variable, argparse dest (None = not a service option), label, help
 _S = [
     ("max_probes", int, 1, 5000, "Crawler", "live", "TS_MAX_PROBES", "max_probes", "Simultaneous probes",
@@ -95,6 +96,13 @@ _S = [
      "closest nodes: those store the same announcements, so the rest mostly repeat the same peers. The probe is already "
      "connecting to them, and a second search still comes when every peer was tried (“DHT lookups per metadata probe”). "
      "Health re-scans always ask every close node (their DHT figures are a measurement). 0 = off (as before 5.8)."),
+    ("cpu_balance", bool, None, None, WB, "live", None, "cpu_balance", "Balance probes by CPU",
+     "The workers do not cost the same: the one with a full DHT node also answers other nodes. On: every “Rebalance every” "
+     "minutes the probes (with their share of “Connection attempts / s” and “Connections at once”) move one small step "
+     "(10 %) from the workers whose mean CPU is more than 10 % above the average to those below it, until they are even. "
+     "Off: even shares (as before 5.9). Analytics → System → Crawler processes shows each worker's share."),
+    ("cpu_balance_min", int, 1, 60, WB, "live", None, "cpu_balance_min", "Rebalance every (min)",
+     "Minutes of CPU readings behind each balancing step (one step at a time: small moves, no swinging)."),
     ("refresh_share", float, 0.0, 0.9, "Health scans", "live", None, "refresh_share", "Re-scan share (base)",
      "Share of probe slots for health re-scans while almost nothing is overdue."),
     ("refresh_share_max", float, 0.0, 0.9, "Health scans", "live", None, "refresh_share_max", "Re-scan share (max)",

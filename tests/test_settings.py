@@ -253,7 +253,8 @@ SECTIONS = {"Probe endings": {"probe_timeout", "nopeer_giveup", "fetch_lookups",
             "Peer connections": {"peer_transport", "tcp_after_s", "encryption"},                  # 5.7
             "DHT node": {"dht_full_nodes", "dht_in_qps"},
             "Unresponsive DHT nodes": {"dht_bad_min", "dht_bad_max"},                             # 5.8
-            "DHT lookups": {"lookup_enough"}}
+            "DHT lookups": {"lookup_enough"},
+            "Worker balance": {"cpu_balance", "cpu_balance_min"}}                               # 5.9
 for g, keys in SECTIONS.items():
     assert g in SET.GROUPS and {k for k, s in SET.SPEC.items() if s["group"] == g} == keys, g
     assert all(SET.SPEC[k]["apply"] == "live" and SET.SPEC[k]["env"] is None and SET.SPEC[k]["dest"] == k for k in keys), g
@@ -287,6 +288,13 @@ crN.got.clear()
 mgrN.update({"dht_bad_min": 30, "dht_bad_max": 50000, "lookup_enough": 0})
 assert crN.got == {"dht_bad_min": 30, "dht_bad_max": 50000, "lookup_enough": 0}, crN.got
 print("5.8 settings: Unresponsive DHT nodes and DHT lookups sections, live to the crawler: OK")
+# 5.9: CPU balance between the workers (decided by the coordinator: not split, not an engine key)
+assert SET.check("cpu_balance", "off") == (False, None) and SET.check("cpu_balance_min", 0)[1] and SET.check("cpu_balance_min", 61)[1]
+assert "cpu_balance_min" not in SH.SPLIT_KEYS and "cpu_balance_min" not in A.ENGINE_KEYS and "max_probes" in SH.BALANCE_KEYS
+crN.got.clear()
+mgrN.update({"cpu_balance": False, "cpu_balance_min": 10})
+assert crN.got == {"cpu_balance": False, "cpu_balance_min": 10}, crN.got
+print("5.9 settings: Worker balance section, live to the crawler: OK")
 assert SET.check("compact_auto_pct", 10) == (10, None) and SET.check("compact_hour", 24)[1]
 assert TR.tracker_problem(U1) is None and TR.tracker_problem("dht:bep33")
 # precedence: panel > --tracker > data/trackers.txt > built-in (app.main resolves the unit's list before the panel)
