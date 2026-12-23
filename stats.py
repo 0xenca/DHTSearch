@@ -43,7 +43,7 @@ WINDOW_DAYS = WINDOW // 86400
 DAY_HLL_P = 12                   # unique nodes/peers of one UTC day: 4 KiB each (~1.6 %); the union of 30 days = the 30-day figure
 log = logging.getLogger("stats")
 _POW = [2.0 ** -i for i in range(80)]
-FIELDS = ("t",) + GAUGES + CUMULATIVE + ("rxb", "txb")
+FIELDS = ("t",) + GAUGES + CUMULATIVE
 _K = len(FIELDS)
 _NAN = float("nan")
 

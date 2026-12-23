@@ -2,6 +2,13 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 5.9.1 — 2026-12-23
+
+- History points in memory no longer store the traffic counters (`rxb`, `txb`) twice: 272 bytes per point instead of 288.
+  No data format change.
+- `tests/test_lowmem.py` measures the packed history against its real number of fields (5.7 added six counters and the
+  old fixed limit of 250 bytes no longer held).
+
 ## 5.9.0 — 2026-12-17
 
 The workers no longer get the same number of probes whatever their CPU: the probes move, a small step at a time, towards
