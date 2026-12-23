@@ -642,7 +642,7 @@
     } catch {}
   }
   /* ---------------------------------------------------------------- trackers (setting "trackers", edited here) */
-  const TRK = { data: null, draft: [], dirty: false, tests: {} };
+  const TRK = { data: null, draft: [], dirty: false, tests: {}, deleted: new Set() };   // deleted: rows hidden until reload
   function buildTrackers() {
     E.trNotes = h("div", { class: "stack" });
     E.trBox = h("div", { class: "note" }, "Loading…");
@@ -654,7 +654,7 @@
       if (!/^(udp|https?):\/\/[^\s/]+/i.test(u)) { toast("A tracker URL starts with udp://, http:// or https://", true); return; }
       if (TRK.draft.includes(u)) { toast("Already in the list", true); return; }
       if (TRK.data && TRK.draft.length >= TRK.data.max) { toast(`At most ${TRK.data.max} trackers`, true); return; }
-      TRK.draft.push(u); E.trUrl.value = ""; trMark(); renderTrackers();
+      TRK.draft.push(u); TRK.deleted.delete(u); E.trUrl.value = ""; trMark(); renderTrackers();
     };
     E.trSilent = UI.btn("Remove the silent ones", { kind: "ghost", sm: true, title: "Takes out of the list the trackers in use that gave no answer in the last 24 h", onclick: () => {
       const silent = (TRK.data.rows || []).filter(r => r.silent && TRK.draft.includes(r.url)).map(r => r.url);
@@ -668,7 +668,7 @@
       try { await req("POST", "/api/admin/config", { changes: { trackers: TRK.draft } }); TRK.dirty = false; toast("Trackers saved · applied now"); await loadTrackers(); }
       catch (e) { toast(e.message, true); } finally { busy(E.trSave, false); trMark(); }
     } });
-    E.trUndo = UI.btn("Discard", { kind: "ghost", disabled: true, onclick: () => { TRK.draft = [...TRK.data.in_use]; trMark(); renderTrackers(); } });
+    E.trUndo = UI.btn("Discard", { kind: "ghost", disabled: true, onclick: () => { TRK.draft = [...TRK.data.in_use]; TRK.deleted.clear(); trMark(); renderTrackers(); } });
     E.trReset = UI.btn("Back to the unit's list", { kind: "quiet", sm: true, title: "Forget the list saved here: --tracker, data/trackers.txt or the built-in list", onclick: async () => {
       if (!confirm("Forget the list saved in the panel and go back to the unit's (--tracker, data/trackers.txt or the built-in list)?")) return;
       try { await req("POST", "/api/admin/config/reset", { keys: ["trackers"] }); TRK.dirty = false; toast("Trackers: back to the unit's list"); await loadTrackers(); }
@@ -680,6 +680,8 @@
         "(70 torrents per UDP packet) and in magnet links, and by every scan only with ", h("b", null, "Ask trackers in every scan"), " (Settings → Health scans). ",
         "A tracker that fails rests 10 min, then 1 h, then 6 h, so the silent ones cost almost nothing; one answer brings it back. ",
         h("b", null, "Answering"), " = an answer in the last 24 h. ", h("b", null, "Test"), " asks it about one indexed torrent now. ",
+        h("b", null, "Delete"), " takes a tracker out of the list and out of this table (it comes back only if you add it again). ",
+        "A tracker that refuses big scrapes (\u201cExceeded maximum number of torrents\u201d) is sent smaller packets: ", h("b", null, "Per packet"), ". ",
         "Changes apply at once when saved; nothing changes until you click Save."),
       E.trNotes, addForm, E.trBox,
       h("div", { class: "savebar" }, E.trDirty, E.trReset, h("span", { class: "spacer" }), E.trUndo, E.trSave))];
@@ -714,7 +716,7 @@
         ? UI.alert("bad", "No tracker answered the batch scrape in the last 24 h: check that the server can get out over UDP (firewall/router).") : null,
     ].filter(Boolean));
     const byUrl = Object.fromEntries((d.rows || []).map(r => [r.url, r]));
-    const urls = [...TRK.draft, ...(d.rows || []).map(r => r.url).filter(u => !TRK.draft.includes(u))];
+    const urls = [...TRK.draft, ...(d.rows || []).map(r => r.url).filter(u => !TRK.draft.includes(u) && !TRK.deleted.has(u))];
     if (!urls.length) { E.trBox.replaceChildren(UI.empty("No trackers", "Add one above.")); return; }
     const status = (r, inUse) => {
       if (!r) return UI.tag("new", "accent", "Not asked yet (saved lists are used within a minute)");
@@ -724,8 +726,10 @@
       return inUse ? UI.tag("waiting", "", "No answer yet") : UI.tag("not in use", "", "Seen in .torrent files asked by scans");
     };
     E.trBox.replaceChildren(UI.table([["In use", "Uncheck to take it out of the list (then Save)"], ["Tracker", null, "is-left"], "Status", "Last answer",
-      ["Batch OK / failed", "Batch scrape rounds (70 torrents each) that got an answer / did not"], ["Scans OK / failed", "Scrapes from health scans (only with Ask trackers in every scan)"],
-      ["Last error", null, "is-left"], ["Test", "One scrape now"]],
+      ["Batch OK / failed", "Batch scrape rounds that got an answer / did not"],
+      ["Per packet", "Torrents asked per batch scrape packet: 70, fewer for a tracker that refused big scrapes"],
+      ["Scans OK / failed", "Scrapes from health scans (only with Ask trackers in every scan)"],
+      ["Last error", null, "is-left"], ["Test", "One scrape now"], ["", "Delete"]],
       urls.slice(0, 80).map(u => {
         const r = byUrl[u], inUse = TRK.draft.includes(u), b = (r && r.batch) || null, p = (r && r.probe) || null, t = TRK.tests[u];
         const tg = h("input", { type: "checkbox", checked: inUse, "aria-label": "Use " + u });
@@ -736,16 +740,23 @@
         };
         const test = UI.btn("Test", { kind: "ghost", sm: true });
         test.onclick = () => testTracker(u, test);
+        const del = UI.btn("Delete", { kind: "danger", sm: true, title: "Take it out of the list and out of this table (then Save)" });
+        del.onclick = () => {
+          if (inUse && TRK.draft.length <= 1) { toast("Keep at least one tracker (or set Batch scrape packets / s to 0)", true); return; }
+          TRK.draft = TRK.draft.filter(x => x !== u); TRK.deleted.add(u); trMark(); renderTrackers();
+        };
         return h("tr", { class: inUse ? "" : "is-muted" },
           h("td", null, h("label", { class: "toggle toggle--bare" }, tg, h("span", { class: "toggle__track", "aria-hidden": "true" }))),
           h("td", { class: "is-left mono", title: u }, u),
           h("td", null, status(r, inUse)),
           h("td", null, r && r.last_ok ? fmtRel(r.last_ok) : "—"),
           h("td", null, b ? `${fmtNum(b.ok)} / ${fmtNum(b.err)}` : "—"),
+          h("td", { class: b && b.batch != null && b.batch < 70 ? "is-bad" : null }, b && b.batch != null ? fmtNum(b.batch) : "—"),
           h("td", null, p ? `${fmtNum(p.scrape_ok)} / ${fmtNum(p.scrape_fail)}` : "—"),
           h("td", { class: "is-left is-bad", title: (r && r.last_error) || "" }, r && r.last_error ? r.last_error.slice(0, 50) : "—"),
           h("td", { class: "is-left" }, test, t ? h("span", { class: "note " + (t.ok ? "is-ok" : "is-bad") },
-            " " + (t.ok ? `ok · ${fmtNum(t.ms)} ms · ${fmtNum(t.seeders)} seeders` : (t.error || "failed").slice(0, 60))) : null));
+            " " + (t.ok ? `ok · ${fmtNum(t.ms)} ms · ${fmtNum(t.seeders)} seeders` : (t.error || "failed").slice(0, 60))) : null),
+          h("td", null, del));
       }), "tbl--left"));
   }
 
@@ -872,7 +883,7 @@
     E.psum.textContent = d.torrents ? `${fmtNum(d.total)} IPs in ${fmtNum(d.torrents_with_peers)} of ${fmtNum(d.torrents)} hidden torrents with recorded peers` + (d.truncated ? " · showing 2,000" : "") : "";
     if (!d.results.length) {
       E.pbox.replaceChildren(UI.empty(!d.torrents ? "Nothing is hidden" : d.torrents_with_peers ? "No peer matches these filters" : "No peers seen yet",
-        !d.torrents || d.torrents_with_peers ? null : "They are recorded every time the crawler probes these torrents (alive ones every 6 h). Use \"Probe peers now\" in Hidden to probe them right away."));
+        !d.torrents || d.torrents_with_peers ? null : "They are recorded every time the crawler probes these torrents (at each re-scan: Settings → Re-scan intervals). Use \"Probe peers now\" in Hidden to probe them right away."));
       return;
     }
     E.pbox.replaceChildren(UI.table(["IP", "Ports", "Role", "In hidden", "Elsewhere", "Client", "Source", "Last seen"], d.results.map(r => h("tr", null,

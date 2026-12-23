@@ -239,6 +239,62 @@ for bad in ([], "", [U1, U1], ["ftp://x.example/announce"], ["udp://nohost.examp
     v, err = SET.check("trackers", bad)
     assert v is None and err.startswith("trackers:"), (bad, err)
 assert SET.check("probe_trackers", "on") == (True, None) and SET.SPEC["probe_trackers"]["apply"] == "live"
+# 5.5: unreachable peers (live; the memory is a total split among the workers)
+assert SET.check("dead_peer_min", 0) == (0, None) and SET.check("dead_peer_min", 1441)[1] and SET.check("dead_peers_max", 999)[1]
+assert SET.SPEC["dead_peer_min"]["apply"] == SET.SPEC["dead_peers_max"]["apply"] == "live" and SET.SPEC["dead_peers_max"]["env"] is None
+import shards as SH
+assert "dead_peers_max" in SH.SPLIT_KEYS and "dead_peer_min" not in SH.SPLIT_KEYS
+# 5.6: every improvement in its own section (group) of Admin → Settings; all live, none an installer question
+SECTIONS = {"Probe endings": {"probe_timeout", "nopeer_giveup", "fetch_lookups", "relookup_s", "fetch_idle_end_s"},
+            "Unreachable peers": {"dead_peer_min", "dead_peers_max"},
+            "Re-scan intervals": {"scan_alive_h", "scan_weak_h", "scan_quiet_h", "scan_claimed_h", "scan_dead_h", "scan_backoff_max_h"},
+            "BEP 51 sampling": {"sample_qps", "bep51_buffer", "bep51_nodes_max", "bep51_rotate"},
+            "get_peers hashes": {"getpeers_share"},
+            "Peer connections": {"peer_transport", "tcp_after_s", "encryption"},                  # 5.7
+            "DHT node": {"dht_full_nodes", "dht_in_qps"},
+            "Unresponsive DHT nodes": {"dht_bad_min", "dht_bad_max"},                             # 5.8
+            "DHT lookups": {"lookup_enough"},
+            "Worker balance": {"cpu_balance", "cpu_balance_min"}}                               # 5.9
+for g, keys in SECTIONS.items():
+    assert g in SET.GROUPS and {k for k, s in SET.SPEC.items() if s["group"] == g} == keys, g
+    assert all(SET.SPEC[k]["apply"] == "live" and SET.SPEC[k]["env"] is None and SET.SPEC[k]["dest"] == k for k in keys), g
+assert SET.check("fetch_idle_end_s", 0) == (0, None) and SET.check("relookup_s", 4)[1] and SET.check("fetch_lookups", 5)[1]
+assert SET.check("getpeers_share", "0.3") == (0.3, None) and SET.check("getpeers_share", 1.1)[1]
+assert SET.check("dead_peers_max", 2_000_000) == (2_000_000, None) and "bep51_nodes_max" in SH.SHARED_CAPS
+crN = FakeCr()
+mgrN = SET.Manager(tempfile.mkdtemp(), {}, {}, {"crawler": lambda: crN}, ai_unit={})
+mgrN.update({"fetch_idle_end_s": 8, "relookup_s": 15, "bep51_nodes_max": 90000, "bep51_rotate": 0})
+assert crN.got == {"fetch_idle_end_s": 8, "relookup_s": 15, "bep51_nodes_max": 90000, "bep51_rotate": 0}, crN.got
+assert set(A.ENGINE_KEYS) <= set(SET.SPEC) and set(A.SCAN_KEYS) == SECTIONS["Re-scan intervals"]
+print("5.6 settings: one section per improvement, live, reach the crawler: OK")
+# 5.7: peer transport and the DHT node (choices are a <select> in the panel; dht_in_qps is a total split among the workers)
+assert set(A.CHOICE_KEYS) == set(SET.CHOICES) == {"peer_transport", "encryption"} and SET.CHOICES["peer_transport"][0] == "both"
+assert SET.check("peer_transport", " utp ") == ("utp", None) and SET.check("peer_transport", "udp")[1].startswith("peer_transport: one of")
+assert SET.check("encryption", "plain") == ("plain", None) and SET.check("encryption", "")[1]
+assert SET.check("tcp_after_s", "3") == (3.0, None) and SET.check("tcp_after_s", 5.1)[1] and SET.check("dht_full_nodes", 17)[1]
+assert SET.check("dht_in_qps", 49)[1] and "dht_in_qps" in SH.SPLIT_KEYS and "dht_full_nodes" not in SH.SPLIT_KEYS
+desc = {r["key"]: r for r in mgrN.describe()}
+assert desc["peer_transport"]["choices"] == ["both", "utp", "tcp"] and desc["encryption"]["choices"] == ["prefer", "plain", "require"]
+crN.got.clear()
+mgrN.update({"peer_transport": "utp", "tcp_after_s": 3, "encryption": "plain", "dht_full_nodes": 1, "dht_in_qps": 1200})
+assert crN.got == {"peer_transport": "utp", "tcp_after_s": 3.0, "encryption": "plain", "dht_full_nodes": 1, "dht_in_qps": 1200}, crN.got
+print("5.7 settings: Peer connections and DHT node sections, choices, live to the crawler: OK")
+# 5.8: silent DHT nodes (the memory is a total split among the workers) and the early end of a metadata search
+assert SET.check("dht_bad_min", 0) == (0, None) and SET.check("dht_bad_min", 241)[1] and SET.check("dht_bad_max", 999)[1]
+assert SET.check("lookup_enough", 0) == (0, None) and SET.check("lookup_enough", 9)[1]
+assert "dht_bad_max" in SH.SPLIT_KEYS and "dht_bad_min" not in SH.SPLIT_KEYS and "lookup_enough" not in SH.SPLIT_KEYS
+assert {"dht_bad_min", "dht_bad_max", "lookup_enough"} <= set(A.ENGINE_KEYS)
+crN.got.clear()
+mgrN.update({"dht_bad_min": 30, "dht_bad_max": 50000, "lookup_enough": 0})
+assert crN.got == {"dht_bad_min": 30, "dht_bad_max": 50000, "lookup_enough": 0}, crN.got
+print("5.8 settings: Unresponsive DHT nodes and DHT lookups sections, live to the crawler: OK")
+# 5.9: CPU balance between the workers (decided by the coordinator: not split, not an engine key)
+assert SET.check("cpu_balance", "off") == (False, None) and SET.check("cpu_balance_min", 0)[1] and SET.check("cpu_balance_min", 61)[1]
+assert "cpu_balance_min" not in SH.SPLIT_KEYS and "cpu_balance_min" not in A.ENGINE_KEYS and "max_probes" in SH.BALANCE_KEYS
+crN.got.clear()
+mgrN.update({"cpu_balance": False, "cpu_balance_min": 10})
+assert crN.got == {"cpu_balance": False, "cpu_balance_min": 10}, crN.got
+print("5.9 settings: Worker balance section, live to the crawler: OK")
 assert SET.check("compact_auto_pct", 10) == (10, None) and SET.check("compact_hour", 24)[1]
 assert TR.tracker_problem(U1) is None and TR.tracker_problem("dht:bep33")
 # precedence: panel > --tracker > data/trackers.txt > built-in (app.main resolves the unit's list before the panel)

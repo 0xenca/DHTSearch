@@ -157,7 +157,7 @@ window.paintHome = st => {
     UI.figure("Indexed size", fmtBytes(a.bytes_indexed), null, null, "Sum of the size of every torrent"),
     UI.figure("Seeder reached", fmtDec(alive / tot * 100) + " %", null, "ok", `${fmtNum(alive)} torrents where the crawler connected to a seeder in the latest scan`));
   HOME.live.replaceChildren(h("i", { class: "pulse", "aria-hidden": "true" }),
-    lv.dht_nodes != null ? `Crawling now · ${fmtNum(lv.dht_nodes)} DHT nodes in the routing table · ${fmtCompact(a.hashes_discovered)} infohashes discovered · ${fmtNum(lv.active_probes || 0)} metadata downloads in flight`
+    lv.dht_nodes != null ? `Crawling now · ${fmtNum(lv.dht_nodes)} DHT nodes in the routing table · ${fmtCompact(a.window ? a.window.hashes_discovered : a.hashes_discovered)} infohashes discovered${a.window ? ` (${winText(a)})` : ""} · ${fmtNum(lv.active_probes || 0)} metadata downloads in flight`
       : "The crawler is starting…");
   const cats = [...(a.categories || [])].sort((x, y) => y.count - x.count);
   HOME.cats.replaceChildren(...cats.map((c, i) => h("button", { type: "button", class: "cat-tile" + (i === 0 ? " is-lead" : ""), style: `--share:${(c.count / tot * 100).toFixed(1)}%`,

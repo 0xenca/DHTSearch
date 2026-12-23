@@ -29,6 +29,10 @@ FILE, PWD_FILE, AUTOTUNE_LOG = "settings.json", "admin_password.hash", "autotune
 PWD_MIN = 10
 PBKDF2_ITER = 200_000
 
+PE, UP, RI, B5, GP = "Probe endings", "Unreachable peers", "Re-scan intervals", "BEP 51 sampling", "get_peers hashes"
+PC, DN = "Peer connections", "DHT node"          # 5.7
+BN, LK = "Unresponsive DHT nodes", "DHT lookups"   # 5.8
+WB = "Worker balance"                                # 5.9
 # key, type, min, max, group, apply, installer variable, argparse dest (None = not a service option), label, help
 _S = [
     ("max_probes", int, 1, 5000, "Crawler", "live", "TS_MAX_PROBES", "max_probes", "Simultaneous probes",
@@ -40,26 +44,112 @@ _S = [
     ("workers", int, 0, 16, "Crawler", "restart", "TS_WORKERS", "workers", "Worker processes",
      "Crawler processes, one engine (one core) and one DHT port each (DHT port + i: forward the whole range, UDP and TCP). "
      "0 = auto (cores - 1, up to 8, ~150 MB each)."),
-    ("probe_timeout", int, 20, 600, "Crawler", "live", None, "probe_timeout", "Max metadata wait (s)",
+    ("probe_timeout", int, 20, 600, "Probe endings", "live", None, "probe_timeout", "Max metadata wait (s)",
      "Longest wait for metadata; the effective timeout adapts to recent successes (≥ 30 s)."),
-    ("nopeer_giveup", int, 0, 600, "Crawler", "live", None, "nopeer_giveup", "Give up without peers (s)",
+    ("nopeer_giveup", int, 0, 600, "Probe endings", "live", None, "nopeer_giveup", "Give up without peers (s)",
      "Abandon a probe that has no candidate peer at all after this many seconds (0 = never)."),
+    ("fetch_lookups", int, 1, 4, PE, "live", None, "fetch_lookups", "DHT lookups per metadata probe",
+     "How many times a metadata probe searches the DHT for peers: the first at the start, the others when every peer found "
+     "so far has been tried (after “Search the DHT again after”). In production a second search brought ~19 % of the metadata."),
+    ("relookup_s", int, 5, 120, PE, "live", None, "relookup_s", "Search the DHT again after (s)",
+     "Seconds from the start of a metadata probe before it may search the DHT again, once nothing is left to try "
+     "(was 30 s fixed before 5.6). Lower = the metadata of late swarms comes sooner and the slot is freed sooner."),
+    ("fetch_idle_end_s", int, 0, 60, PE, "live", None, "fetch_idle_end_s", "End when nothing is left to try (s)",
+     "A metadata probe ends this many seconds after its DHT searches are done and every peer it found was tried, closed or "
+     "refused, instead of waiting for “Max metadata wait”: the slot goes to another hash or a re-scan. Anything new (a PEX "
+     "list, an announce, an incoming peer) starts the wait again. 0 = wait for the timeout (as before 5.6)."),
+    ("dead_peer_min", int, 0, 1440, "Unreachable peers", "live", None, "dead_peer_min", "Skip unreachable peers for (min)",
+     "An address that did not connect (no answer in time, refused, no route) is skipped by every probe for this many "
+     "minutes: connection attempts go to peers that may answer. 0 = off (every probe tries every address)."),
+    ("dead_peers_max", int, 1000, 2000000, "Unreachable peers", "live", None, "dead_peers_max", "Unreachable peers remembered",
+     "How many unreachable addresses are remembered in total (split among the workers; the oldest are forgotten first). "
+     "About 120 bytes each (5.6): 200 000 ≈ 24 MB. Kept in memory only."),
+    ("peer_transport", str, None, None, PC, "live", None, "peer_transport", "Transport to peers",
+     "both: uTP first (over the DHT UDP port), TCP joins after “TCP joins uTP after” (at once when uTP fails); utp: uTP "
+     "only; tcp: TCP only. Every TCP that joins a uTP attempt is one more entry in the router's connection table: "
+     "Analytics → Connections counts them and shows how each transport answers."),
+    ("tcp_after_s", float, 0.0, 5.0, PC, "live", None, "tcp_after_s", "TCP joins uTP after (s)",
+     "With “both”: seconds uTP has alone before TCP is also tried for the same peer (1 s before 5.7). 0 = both at once; "
+     "3 or more = TCP only once uTP got no answer (uTP gives up after 3 s): fewer connections, slower to reach "
+     "TCP-only peers."),
+    ("encryption", str, None, None, PC, "live", None, "encryption", "Handshake encryption",
+     "prefer: encrypted (MSE) first and plain once more when the peer refuses it (a second connection to that peer); "
+     "plain: never encrypted (one connection, some peers refuse it); require: encrypted only."),
+    ("dht_full_nodes", int, 0, 16, DN, "live", None, "dht_full_nodes", "Workers with a full DHT node",
+     "Each worker runs a DHT node on its own port. These first ones answer other nodes as usual; the rest are read-only "
+     "(BEP 43): they search and sample like the others, but other nodes do not keep them in their tables and they answer "
+     "nobody, so far fewer packets and router table entries come in. Fewer full nodes = fewer get_peers and "
+     "announce_peer hashes (those queries come to full nodes). 16 = all full (as before 5.7); 0 = all read-only."),
+    ("dht_in_qps", int, 50, 100000, DN, "live", None, "dht_in_qps", "DHT queries answered / s",
+     "Incoming DHT queries answered per second in total (split among the workers); above it they are dropped unanswered. "
+     "Analytics → Connections shows how many arrive and how many are dropped."),
+    ("dht_bad_min", int, 0, 240, BN, "live", None, "dht_bad_min", "Skip silent DHT nodes for (min)",
+     "A DHT node that let a query time out is not asked again by any lookup for this many minutes: the lookup treats it as "
+     "failed without sending anything (in production ~70 % of the get_peers sent got no answer, and the same dead nodes "
+     "keep coming back in other nodes' answers). Fewer packets and router table entries, and lookups do not wait 4 s for "
+     "them. A node that answers anything is forgotten at once. 0 = off (as before 5.8)."),
+    ("dht_bad_max", int, 1000, 2000000, BN, "live", None, "dht_bad_max", "Silent DHT nodes remembered",
+     "How many silent nodes are remembered in total (split among the workers; the oldest are forgotten first). About "
+     "120 bytes each: 200 000 ≈ 24 MB. Kept in memory only."),
+    ("lookup_enough", int, 0, 8, LK, "live", None, "lookup_enough", "Stop a metadata search after nodes with peers",
+     "A metadata probe's DHT search ends once this many nodes answered with peers, instead of asking every one of the 8 "
+     "closest nodes: those store the same announcements, so the rest mostly repeat the same peers. The probe is already "
+     "connecting to them, and a second search still comes when every peer was tried (“DHT lookups per metadata probe”). "
+     "Health re-scans always ask every close node (their DHT figures are a measurement). 0 = off (as before 5.8)."),
+    ("cpu_balance", bool, None, None, WB, "live", None, "cpu_balance", "Balance probes by CPU",
+     "The workers do not cost the same: the one with a full DHT node also answers other nodes. On: every “Rebalance every” "
+     "minutes the probes (with their share of “Connection attempts / s” and “Connections at once”) move one small step "
+     "(10 %) from the workers whose mean CPU is more than 10 % above the average to those below it, until they are even. "
+     "Off: even shares (as before 5.9). Analytics → System → Crawler processes shows each worker's share."),
+    ("cpu_balance_min", int, 1, 60, WB, "live", None, "cpu_balance_min", "Rebalance every (min)",
+     "Minutes of CPU readings behind each balancing step (one step at a time: small moves, no swinging)."),
     ("refresh_share", float, 0.0, 0.9, "Health scans", "live", None, "refresh_share", "Re-scan share (base)",
      "Share of probe slots for health re-scans while almost nothing is overdue."),
     ("refresh_share_max", float, 0.0, 0.9, "Health scans", "live", None, "refresh_share_max", "Re-scan share (max)",
      "Share reached when ≥ 20 % of the catalogue is overdue (linear in between)."),
+    ("rescan_batch", int, 256, 50000, "Health scans", "live", None, "rescan_batch", "Overdue re-scans picked per pass",
+     "How many of the most overdue torrents each pass over the catalogue lines up for re-scanning (scans already running are "
+     "left out). With many overdue torrents, re-scans can start at most this many per pass: raise it if “Re-scans running” "
+     "stays below its target (Analytics → Health scans shows the re-scans running, lined up and the last pass). Bigger = a "
+     "longer pass over the catalogue."),
+    ("rescan_refill_s", int, 1, 60, "Health scans", "live", None, "rescan_refill_s", "Seconds between passes",
+     "Shortest time between two passes over the catalogue looking for overdue torrents (each pass reads every torrent's "
+     "schedule). Lower = re-scans line up faster, more CPU in the main process."),
     ("batch_scrape_pps", float, 0.0, 20.0, "Health scans", "live", None, "batch_scrape_pps", "Batch scrape packets / s",
      "UDP scrape packets (70 torrents each) per second to each tracker; 0 = off."),
     ("probe_trackers", bool, None, None, "Health scans", "live", None, "probe_trackers", "Ask trackers in every scan",
      "Off (default): scans ask the DHT (BEP 33 estimate + the peers it gives) and end when the DHT search ends. On: each "
      "scan also scrapes and announces to the trackers in use (slower scans, more traffic)."),
+    ("scan_alive_h", int, 1, 168, RI, "live", None, "scan_alive_h", "Alive: re-scan every (h)",
+     "Torrents with a seeder reached by connecting. They are most of the scan demand: a longer interval frees the most slots."),
+    ("scan_weak_h", int, 1, 168, RI, "live", None, "scan_weak_h", "Leechers only: re-scan every (h)",
+     "Torrents where only leechers were reached."),
+    ("scan_quiet_h", int, 1, 168, RI, "live", None, "scan_quiet_h", "Quiet: re-scan every (h)",
+     "Scanned, nobody reached, nothing claimed (doubled per scan that reaches nobody, up to the back-off limit)."),
+    ("scan_claimed_h", int, 1, 168, RI, "live", None, "scan_claimed_h", "Unconfirmed: re-scan every (h)",
+     "Nobody reached, but the DHT estimate or trackers claim a swarm (doubled per scan that reaches nobody, up to the limit)."),
+    ("scan_dead_h", int, 12, 720, RI, "live", None, "scan_dead_h", "Dead: re-scan every (h)",
+     "No sign of life for 7 days and the last 3 scans reached nobody."),
+    ("scan_backoff_max_h", int, 6, 720, RI, "live", None, "scan_backoff_max_h", "Back-off limit (h)",
+     "Longest interval of quiet and unconfirmed torrents after scans that reached nobody."),
     ("trackers", list, None, None, "Trackers", "live", None, "tracker", "Trackers in use",
      "Used by the batch scrape and in magnet links (and in scans with “Ask trackers in every scan”). Edit them in "
      "Admin → Trackers. Without a panel list: --tracker, then data/trackers.txt, then the built-in list."),
-    ("sample_qps", float, 0.0, 100.0, "Discovery", "live", None, "sample_qps", "BEP 51 queries / s",
+    ("sample_qps", float, 0.0, 100.0, "BEP 51 sampling", "live", None, "sample_qps", "BEP 51 queries / s",
      "DHT sampling queries per second (discovery of new infohashes)."),
-    ("bep51_buffer", int, 0, 100000, "Discovery", "live", None, "bep51_buffer", "BEP 51 buffer",
+    ("bep51_buffer", int, 0, 100000, "BEP 51 sampling", "live", None, "bep51_buffer", "BEP 51 buffer",
      "Stop sampling while this many sampled hashes wait (0 = always sample)."),
+    ("bep51_nodes_max", int, 2000, 500000, B5, "live", None, "bep51_nodes_max", "DHT nodes kept for sampling",
+     "Nodes remembered for BEP 51 sampling in total (split among the workers). When full, no new node is tried unless "
+     "rotation makes room. About 300 bytes each: 100 000 ≈ 30 MB. Lowering it forgets nobody (new ones wait)."),
+    ("bep51_rotate", int, 0, 20, B5, "live", None, "bep51_rotate", "Replace nodes after (answers without news)",
+     "A node whose last N answers brought no hash new to its worker may be replaced by a new node when the pool is full: "
+     "the pool keeps the nodes that still bring hashes. 0 = never replace answering nodes."),
+    ("getpeers_share", float, 0.0, 1.0, GP, "live", None, "getpeers_share", "Most of the metadata probes",
+     "Hashes someone searched for in the DHT (get_peers) are the least productive source (~2 % get metadata, against ~8 % "
+     "for BEP 51 samples). At most this share of the last 1000 metadata probes takes them; the slots left go to the other "
+     "queues, or to re-scans when no other hash waits. 1 = no limit (as before 5.6), 0 = never probe them (the batch "
+     "scrape still promotes those the trackers know)."),
     ("queue_max", int, 100, 100000, "Discovery", "live", None, "queue_max", "Queue size (each)",
      "Pending infohashes kept per queue (4 queues); the oldest are dropped when full."),
     ("mem_budget", int, 0, 65536, "Memory", "live", "TS_MEM_BUDGET", "mem_budget", "Memory budget (MB)",
@@ -88,7 +178,8 @@ _S = [
 SPEC = {k: {"key": k, "type": t, "min": lo, "max": hi, "group": g, "apply": ap, "env": env, "dest": dest,
             "label": lab, "help": hlp} for k, t, lo, hi, g, ap, env, dest, lab, hlp in _S}
 TRACKERS_KEY = "trackers"      # the only list setting: tracker URLs (trackers.tracker_problem, ≤ trackers.TRACKERS_MAX)
-CHOICES = {}                   # str settings with a fixed list of values ({key: (values…)}: a <select> in the panel)
+CHOICES = {"peer_transport": ("both", "utp", "tcp"),        # str settings with a fixed list of values: a <select> in the
+           "encryption": ("prefer", "plain", "require")}   # panel (the first one is the default)
 OBSOLETE = ("engine",)          # settings of older versions, ignored without a warning (5.0: one engine)
 
 
@@ -414,6 +505,18 @@ class Manager:
             st = self._hook("store")
             if st is not None:
                 st.purge_dead_days = int(value)
+        elif key in ("rescan_batch", "rescan_refill_s"):
+            st = self._hook("store")
+            if st is not None:
+                st.set_rescan(**{key: int(value)})
+        elif key.startswith("scan_") and key.endswith("_h"):
+            st = self._hook("store")
+            if st is not None:
+                st.set_intervals({key: int(value)})
+        elif key == "getpeers_share":
+            st = self._hook("store")
+            if st is not None:
+                st.getpeers_share = float(value)
         elif key == "batch_scrape_pps":
             fn = self.hooks.get("scraper_pps")
             if fn:

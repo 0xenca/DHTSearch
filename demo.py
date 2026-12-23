@@ -11,6 +11,7 @@ import threading
 import time
 
 from memstat import process_memory
+from shards import flow_counts
 from trackers import DHT_SCRAPE_URL
 
 
@@ -233,6 +234,11 @@ class DemoCrawler(threading.Thread):
     def run(self):
         last_pt = 0.0
         self._seed_graves(time.time())
+        stt = self.store.stats                      # 5.5: a mark 30 days back, so the demo shows a full "last 30 days" window
+        with stt.lock:
+            if len(stt.days) <= 1 and (not stt.days or stt.days[0]["t"] > time.time() - 86400):
+                stt.days.insert(0, {"t": int(time.time() - 30 * 86400 + 3600), "c": {}, "s": {}, "rx": 0, "tx": 0})
+                stt._win_cache = (0.0, None)
         while not self.stop_evt.is_set():
             now = time.time()
             wave = 0.6 + 0.4 * math.sin((now - self.t0) / 40)
@@ -270,11 +276,18 @@ class DemoCrawler(threading.Thread):
                 cn["scans_seeded"] += seeded
                 cn["seeds_reached"] += seeded * self.rng.randint(1, 6)
                 for k, lo, hi in (("conn_utp_ok", 1, 6), ("conn_utp_fail", 0, 5), ("conn_tcp_ok", 0, 4), ("conn_tcp_fail", 0, 6),
-                                  ("pex_msgs", 0, 3), ("pex_peers", 0, 20), ("pex_connects", 0, 4), ("incoming_utp", 0, 1)):
+                                  ("pex_msgs", 0, 3), ("pex_peers", 0, 20), ("pex_connects", 0, 4), ("incoming_utp", 0, 1),
+                                  # 5.7: Analytics → Connections (session endings, handshakes, TCP joining uTP)
+                                  ("conn_fail_timeout", 2, 9), ("conn_fail_refused", 0, 3), ("conn_fail_unreach", 0, 1),
+                                  ("conn_fail_other", 0, 1), ("conn_hs_fail", 0, 2), ("conn_cancelled", 0, 2),
+                                  ("hs_out_mse", 0, 3), ("hs_out_plain", 0, 3), ("hs_in_mse", 0, 1), ("hs_in_plain", 0, 1),
+                                  ("conn_tcp_joined", 0, 6), ("conn_mse_retry", 0, 2), ("incoming_tcp", 0, 1)):
                     cn[k] += self.rng.randint(lo, hi)
                 if self.rng.random() < 0.25:
                     why = self.rng.choice(["fail_nopeers"] * 5 + ["fail_noconnect"] * 3 + ["fail_nometa"] * 2)
                     self.store.counters[why] += 1
+                    if self.rng.random() < 0.6:
+                        self.store.counters["probe_idle_end"] += 1       # 5.6: ended once nothing was left to try
                     self.store.mark_failed(ih)
                     continue
                 b = self.rng.choice(["lt10", "lt10", "lt10", "lt20", "lt20", "lt30", "lt45", "lt60", "lt90"])
@@ -288,6 +301,16 @@ class DemoCrawler(threading.Thread):
             q = self.rng.randint(0, 8)
             self.store.counters["bep51_queries"] += q
             self.store.counters["bep51_replies"] += int(q * 0.6)
+            self.store.counters["dead_peers_marked"] += self.rng.randint(0, 6)
+            self.store.counters["dead_peer_skips"] += self.rng.randint(0, 9)
+            self.store.counters["bep51_nodes_rotated"] += int(self.rng.random() < 0.3)
+            for k, lo, hi in (("dht_q_out_get_peers", 20, 60), ("dht_q_out_find_node", 5, 20), ("dht_q_out_sample_infohashes", 0, 8),
+                              ("dht_q_out_ping", 0, 4), ("dht_q_in_get_peers", 5, 30), ("dht_q_in_find_node", 5, 25),
+                              ("dht_q_in_ping", 2, 10), ("dht_q_in_announce_peer", 0, 3), ("dht_q_in_sample_infohashes", 0, 2),
+                              ("dht_q_in_other", 0, 1), ("dht_q_in_ignored", 0, 12), ("dht_q_in_dropped", 0, 1), ("dht_q_timeouts", 8, 30),
+                              ("dht_q_skipped_bad", 4, 15), ("dht_bad_marked", 6, 20), ("dht_lookups_early", 0, 2),
+                              ("dht_q_cancelled", 0, 4)):
+                self.store.counters[k] += self.rng.randint(lo, hi)        # 5.7: the DHT node's queries
             self.store.stats.add_traffic(rx, tx)
             self.rx_total += rx
             self.tx_total += tx
@@ -297,6 +320,9 @@ class DemoCrawler(threading.Thread):
                 "peers_connected": int(30 * wave + self.rng.randint(0, 10)),
                 "peers_half_open": self.rng.randint(0, 8),
                 "active_probes": len(self.pending), "sampling": True,
+                "bep51_nodes_answering": int(900 + 300 * wave), "bep51_nodes_new": self.rng.randint(2000, 4000),
+                "bep51_nodes_stale": self.rng.randint(0, 40),
+                "dead_peers": int(4000 + 1500 * wave),
             })
             if now - last_pt >= 10 or not last_pt:
                 last_pt = now
@@ -313,6 +339,7 @@ class DemoCrawler(threading.Thread):
                                   "loop_ms": round(self.rng.uniform(5, 60), 1), "cpu_brake": 1.0,
                                   "refresh_share_now": round(share, 3), "refresh_target": int(round(150 * share)),
                                   "max_probes_now": 150, "probe_timeout_now": 60})
+                self.live.update(self.store.rescan_stats())
                 a = self.store.analytics()
                 lv = self.live
                 self.store.record_point({
@@ -326,7 +353,7 @@ class DemoCrawler(threading.Thread):
                     "bq": a["counters"].get("bep51_queries", 0), "br": a["counters"].get("bep51_replies", 0),
                     "verified": a["health_verified"],
                     "chk": a["counters"].get("health_checks", 0), "overdue": a["checks"]["coverage"]["overdue"],
-                    "dpg": a["counters"].get("dead_purged", 0),
+                    "dpg": a["counters"].get("dead_purged", 0), **flow_counts(a["counters"]),
                     "cpu": lv["cpu"], "cpu_cores": lv["cpu_cores"], "loop_ms": lv["loop_ms"],
                     "mem_mb": (process_memory().get("rss_anon_mb") or 0), "rprobes": self.rng.randint(15, 30),
                 })
@@ -340,6 +367,9 @@ class DemoCrawler(threading.Thread):
                           "uptime": int(now - self.t0), "dht_nodes": 180 + 37 * i, "probes": int(lv.get("active_probes", 40) / n),
                           "loop_ms": round(8 + 6 * i + self.rng.random() * 4, 1), "cpu": round(25 + 20 * i + self.rng.random() * 10, 1),
                           "cpu_brake": 1.0, "rx_bps": 120000 + 9000 * i, "tx_bps": 60000 + 4000 * i, "mem_mb": 95 + 7 * i,
-                          "incoming": 0 if i == n - 1 else 40 + i, "peers": 300 + 20 * i, "error": None} for i in range(n)]
-        lv.update(workers_alive=n, workers_total=n, dispatch_ms=round(4 + self.rng.random() * 3, 1))
+                          "incoming": 0 if i == n - 1 else 40 + i, "peers": 300 + 20 * i, "dht_ro": i > 0,
+                          "share": round((0.7 if i == 0 else 1.0) / (0.7 + (n - 1)), 3), "error": None} for i in range(n)]
+        lv.update(workers_alive=n, workers_total=n, dispatch_ms=round(4 + self.rng.random() * 3, 1), dht_read_only_nodes=n - 1, cpu_balance=n > 1, dht_bad=40000 + int(self.rng.random() * 5000),
+                  peer_transport=self.cfg.get("peer_transport", "both"), tcp_after_s=self.cfg.get("tcp_after_s", 1.0),
+                  encryption=self.cfg.get("encryption", "prefer"))
         return lv

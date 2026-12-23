@@ -245,11 +245,46 @@ async def main():
         seeder.close()
         assert job.info_bytes == info and s.transport == "utp" and not s.encrypted and seeder.utp_connections == 2, \
             (s.transport, seeder.utp_connections)       # MSE refused over uTP: plain again over uTP
+
+        # 5.7 (setting peer_transport / tcp_after_s): uTP only never tries TCP, TCP only never tries uTP, and a TCP that
+        # joins a uTP attempt is reported to the job (job.note: Analytics → Connections)
+        class NoteJob(SimpleJob):
+            def __init__(self, ih):
+                super().__init__(ih)
+                self.notes = []
+
+            def note(self, key):
+                self.notes.append(key)
+        pid = peerwire.make_peer_id
+        seeder = await FakeSeeder(info, ih, n, transports=("tcp",)).start()        # TCP only
+        job = NoteJob(ih)
+        s = await peerwire.connect(job, "127.0.0.1", seeder.port, pid(), "plain", 5, 10, mux=a, use_tcp=False)
+        assert not s.handshaken and s.transport == "" and s.error.startswith("connect: "), (s.transport, s.error)
+        assert job.transports == [("utp", False)] and job.notes == [] and seeder.connections == 0, (job.transports, job.notes)
+        job = NoteJob(ih)
+        s = await peerwire.connect(job, "127.0.0.1", seeder.port, pid(), "plain", 5, 10, mux=a, tcp_after=0.05)
+        assert job.info_bytes == info and s.transport == "tcp" and job.notes == ["conn_tcp_joined"], (s.transport, job.notes)
+        job = NoteJob(ih)
+        s = await peerwire.connect(job, "127.0.0.1", seeder.port, pid(), "plain", 5, 10, mux=None)
+        seeder.close()
+        assert job.info_bytes == info and job.transports == [("tcp", True)] and job.notes == [], (job.transports, job.notes)
+        seeder = await FakeSeeder(info, ih, n, transports=("utp",)).start()        # uTP only
+        job = NoteJob(ih)
+        s = await peerwire.connect(job, "127.0.0.1", seeder.port, pid(), "prefer", 5, 10, mux=a, use_tcp=False)
+        seeder.close()
+        assert job.info_bytes == info and s.transport == "utp" and job.notes == [] and job.transports == [("utp", True)], \
+            (s.transport, job.notes, job.transports)
+        seeder = await FakeSeeder(info, ih, n, transports=("tcp",), mode="plain").start()   # refuses MSE: plain again
+        job = NoteJob(ih)
+        s = await peerwire.connect(job, "127.0.0.1", seeder.port, pid(), "prefer", 5, 10, mux=None)
+        seeder.close()
+        assert job.info_bytes == info and not s.encrypted and job.notes == ["conn_mse_retry"], job.notes
     finally:
         utp.SYN_INTERVAL, utp.UTP_TIMEOUT = old
         a.close()
         ta.close()
-    print("SYN timeout, peerwire uTP first / TCP fallback remembered, plain retry over uTP: OK")
+    print("SYN timeout, peerwire uTP first / TCP fallback remembered, plain retry over uTP, uTP only / TCP only / "
+          "TCP joining reported: OK")
 
 
 if __name__ == "__main__":

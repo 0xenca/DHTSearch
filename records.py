@@ -27,6 +27,32 @@ MISS_MAX = 255
 SHARE_LOW, SHARE_HIGH = 0.02, 0.20                 # overdue fraction where the share starts / reaches the top
 
 
+# 5.6: the intervals are settings (Admin → Re-scan intervals: scan_<state>_h, scan_backoff_max_h). set_intervals changes
+# REFRESH_INTERVAL in place and BACKOFF_MAX: read them as records.X when used (store.due), never copied at import.
+INTERVAL_KEYS = {"scan_alive_h": "alive", "scan_weak_h": "weak", "scan_quiet_h": "quiet", "scan_claimed_h": "claimed",
+                 "scan_dead_h": "dead"}
+DEFAULT_HOURS = {**{k: REFRESH_INTERVAL[st] // 3600 for k, st in INTERVAL_KEYS.items()}, "scan_backoff_max_h": BACKOFF_MAX // 3600}
+
+
+def set_intervals(hours):
+    """Applies {scan_<state>_h | scan_backoff_max_h: hours} (other keys are ignored); returns the intervals in force,
+    in hours by state (+ "backoff_max")."""
+    global BACKOFF_MAX
+    for k, v in (hours or {}).items():
+        if v is None:
+            continue
+        if k in INTERVAL_KEYS:
+            REFRESH_INTERVAL[INTERVAL_KEYS[k]] = max(int(float(v) * 3600), 60)
+        elif k == "scan_backoff_max_h":
+            BACKOFF_MAX = max(int(float(v) * 3600), 60)
+    return intervals_h()
+
+
+def intervals_h():
+    """The re-scan intervals in force, in hours: {state: h, "backoff_max": h} (analytics, UI texts)."""
+    return {**{st: round(iv / 3600, 2) for st, iv in REFRESH_INTERVAL.items()}, "backoff_max": round(BACKOFF_MAX / 3600, 2)}
+
+
 def health_state(rec, now=None):
     """Verdict from the available evidence (5.2: the DHT first, trackers only if they are asked). Only what the crawler
     REACHED by connecting counts as real:

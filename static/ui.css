@@ -582,6 +582,8 @@ html.auto-on .refresher select { border-color: var(--accent); color: var(--accen
 .chart-card__tools { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-left: auto; }
 .chart-card__tools .seg button { padding: 2px 10px; font-size: 12px; }
 .chart-card__body.is-plot { min-height: 190px; }
+.stackbar--thin { height: 10px; min-width: 120px; }            /* 5.7: Connections cards (bar inside a table cell) */
+.bars__track--cell { min-width: 90px; }
 
 /* =============================================================== torrent page */
 .torrent { padding-top: 22px; display: flex; flex-direction: column; gap: 20px; }

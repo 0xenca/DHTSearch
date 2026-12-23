@@ -3,8 +3,8 @@
 The web shows only the number (header); /api/version and /api/stats return it. The version history lives in
 CHANGELOG.md, which is NOT published by the web (keep its first entry in step with __version__)."""
 
-__version__ = "5.2.1"
-VERSION_DATE = "2026-12-15"
+__version__ = "5.9.1"
+VERSION_DATE = "2026-12-23"
 
 
 def info():

@@ -431,7 +431,7 @@ remembered and only the visible one is loaded and refreshed. Long explanations a
   incoming connections, workers that are down, and a data store that cannot keep up with the workers (dispatch > 150 ms per round).
 
 **Settings.** Every installer option (address, web and DHT ports, probes, connection attempts, connections, memory budget, AI server port
-and threads) plus the crawler knobs (metadata wait, give-up without peers, re-scan shares, batch scrape, BEP 51 rate and buffer, queue size)
+and threads) plus the crawler knobs (metadata wait, give-up without peers, unreachable peers (skip minutes, how many remembered), re-scan shares, re-scans per pass, batch scrape, BEP 51 rate and buffer, queue size)
 and auto-tune. Each row shows the value, when it applies (**live** = at once · **restart** · **installer**), where it comes from (**panel**,
 **unit** = the service options, **default**) and the suggested value. Everything is validated before anything is saved (one wrong value
 saves nothing). Values are kept in `data/settings.json` and win over the unit's options when the service starts; "reset" goes back to the
@@ -442,8 +442,8 @@ The memory budget can't exceed half of the container's memory limit.
 **Trackers (5.2).** The tracker list is a setting (`trackers`, live) edited in its own tab: every tracker with *in use* on/off,
 its batch-scrape answers and last error, whether it answered in the last 24 h, and a **Test** button (one scrape of a known hash,
 with the time it took or the error). Add a URL (`udp://`, `http://` or `https://`, host and port, no credentials, ≤ 40 trackers),
-**Remove the silent ones** (in use, no answer for a day), **Save** (validated like any setting), **Discard**, or **Back to the unit's
-list**. Where the list comes from: panel > `--tracker` > `data/trackers.txt` > the built-in list. Trackers are used by the batch
+**Remove the silent ones** (in use, no answer for a day), **Delete** one (out of the list and of the table, 5.5), **Save** (validated
+like any setting), **Discard**, or **Back to the unit's list**. Where the list comes from: panel > `--tracker` > `data/trackers.txt` > the built-in list. Trackers are used by the batch
 scrape (healthy ones only) and in magnet links; health probes use them only with *Ask trackers in every scan* on (Settings → Health scans).
 
 **Auto-tune** (Settings → Automation, off by default): every 30 min at most it applies ONE safe suggestion (step downs first); if the CPU
@@ -609,12 +609,22 @@ still opening.
 bar. Before 4.6 only 15 % of the probe slots re-scanned (the pending queue is always full), so with ~800k torrents ~72,000 scans/h were
 needed and ~20,000/h were done. 4.6 closes the gap from both sides:
 
+- **Intervals are settings (5.6).** Admin → Settings → *Re-scan intervals*: alive `scan_alive_h` (6 h), leechers only
+  `scan_weak_h` (12 h), quiet `scan_quiet_h` (6 h), unconfirmed `scan_claimed_h` (12 h), dead `scan_dead_h` (72 h) and the back-off
+  limit `scan_backoff_max_h` (72 h); live, and `--scan-<state>-h`. Alive torrents are most of the demand: a longer interval frees the
+  most slots as the catalogue grows. `analytics.checks.intervals_h` carries the ones in force.
 - **Spacing what never answers.** Column `miss` counts consecutive scans that reached nobody; unconfirmed and quiet torrents back off
-  (×2 per miss, up to 3 days). Reaching anyone resets it. Two thirds of a typical catalogue is "unconfirmed", so this frees most capacity.
+  (×2 per miss, up to the back-off limit, 3 days by default). Reaching anyone resets it. Two thirds of a typical catalogue is "unconfirmed", so this frees most capacity.
 - **Adaptive share of probe slots.** The re-scan share is `--refresh-share` (0.15) while ≤ 2 % of the catalogue is overdue and grows
   linearly to `--refresh-share-max` (0.40) at ≥ 20 % overdue (`live.refresh_share_now`, `live.refresh_target`). Equal values = fixed share.
 - **Most useful first.** Overdue torrents are taken by *relative lateness* (time past due / interval): an alive torrent 6 h late goes
   before an unconfirmed one 6 h late.
+- **Re-scan supply (5.3).** Every *Seconds between passes* (`rescan_refill_s`, 5) the store lines up the *Overdue re-scans picked per
+  pass* (`rescan_batch`, 2048) most overdue torrents, leaving out the ones already being scanned (they stay overdue until their result
+  arrives, at most 15 min). Before 5.3 the list was a fixed 512 that still held the running re-scans, so re-scans never went past ~512
+  at once whatever the target. Both are in Admin → Settings → Health scans (live) and `--rescan-batch` / `--rescan-refill-s`;
+  Analytics → *Health scans* shows the re-scans running, lined up and the last pass (ms, picked). The advisor suggests doubling the
+  batch when the running re-scans stay below 80 % of the target with ≥ 2 % overdue for 24 h.
 - **DHT signals.** An `announce_peer` for an indexed torrent (someone is in its swarm *now*) sets `ann_at`; if it came after the last
   scan (≥ 1 h ago) and the torrent is not alive/weak, its priority gets +1. Its announcer is connected to directly on the next scan.
 - **Batch scrape** (`scraper.py`, `--batch-scrape-pps`, 2 packets/s per tracker, 0 = off): one UDP packet asks a tracker about 70
@@ -622,7 +632,10 @@ needed and ~20,000/h were done. 4.6 closes the gap from both sides:
   confirmed figures and `checked_at` untouched; a torrent whose trackers go from 0 to a swarm is re-scanned with connection soon),
   and pre-scrapes the newest pending hashes of the `getpeers`/`other` queues: those some tracker knows jump to `prio`
   (`prescrape_asked`, `prescrape_hits`, `probes_prescraped` / `metadata_ok_prescraped`). Only UDP trackers whose scrapes work: a
-  tracker that fails 3 times in a row rests 10 min, then 1 h, then 6 h each time, and one answer resets it (5.2).
+  tracker that fails 3 times in a row rests 10 min, then 1 h, then 6 h each time, and one answer resets it (5.2). A tracker that
+  answers a scrape of many hashes with an error ("Exceeded maximum number of torrents in scrape request") is sent half as many next
+  time (≥ 8), not counted as a failure; that size − 1 is its ceiling and after 200 answers it tries a quarter more (5.5; Admin →
+  Trackers → *Per packet*, counter `batch_scrape_shrunk`).
 
 **Incoming connections.** UDP DHT queries are what discovery feeds on (`get_peers`, `announce_peer`), and the announces of indexed
 torrents are used as above. TCP/uTP peers connecting to us during a probe count in the confirmed figures (`incoming_tcp`,
@@ -697,8 +710,16 @@ last report is `data/compact.last.json`. After a compaction the previous version
 <details>
 <summary><b>Persistent analytics</b></summary>
 
-They survive restarts and deployments: cumulative counters, number of sessions, **cumulative traffic** (↓/↑), **unique nodes and peers**
-seen (HyperLogLog ±1 %) and a history with ranges from 15 min to **30 days** (10 s points for 24 h, 5-min points for 30 days).
+They survive restarts and deployments: cumulative counters, number of sessions, traffic (↓/↑), **unique nodes and peers**
+seen (HyperLogLog) and a history with ranges from 15 min to **30 days** (10 s points for 24 h, 5-min points for 30 days).
+
+**Totals are of the last 30 days (5.5)**, not since the first start: at the start of each UTC day `stats.json` keeps a mark of
+the counters, sources and traffic (`days`) and the unique nodes/peers of that day (`hll_days`, 4 KiB HyperLogLog each, ±2 %).
+The figures of the window are the current counters minus the oldest mark inside the last 30 days, and the union of the daily
+HyperLogLogs (`/api/stats` → `analytics.window`). KPIs, metadata success, BEP 51, traffic, unique nodes/peers, the indexing
+breakdowns, how infohashes are discovered, dead torrents, peer connections and *The last 30 days* card use them; "torrents indexed
+in the last 30 days" comes from the indexing dates. Right after upgrading the window starts at the upgrade and the web says
+"since <date>" until 30 days have passed.
 Total/rate (per hour, per day on long ranges), Y axis "from 0 / fitted", health scans, infohash flow, metadata success, BEP 51, catalogue
 health, seeder distribution, age, top torrents and a summary. Updated in place without scroll jumps, with the header's auto-refresh.
 
@@ -725,10 +746,25 @@ practically never probed, it only took memory). `hashes.json` is saved every 5 m
 hashes only (pending ones expire within minutes); a full save happens when the service stops.
 
 **BEP 51 on demand.** Sampling (`dht_sample_infohashes`) only asks for more hashes while the `other` queue holds fewer than 2,000
-(`--bep51-buffer`, 0 = always): anything that will not be probed soon would be dropped anyway. Each node is queried again when it says so
-(`interval`, up to 6 h) with 0–30 % jitter so they do not all come back at once; a node that does not answer is retried after 2, 4 and
-8 min and then forgotten, making room (cap 50,000) for new nodes. In `live`: `bep51_paused`, `bep51_buffer`, `bep51_nodes_due`;
-in `counters`: `bep51_paused_ticks`, `bep51_nodes_evicted`.
+(`--bep51-buffer`, 0 = always): anything that will not be probed soon would be dropped anyway.
+
+**Asking the nodes that answer (5.4).** Most DHT nodes do not implement BEP 51 (about 1 in 20 answered when every node was
+asked alike), so the sampler learns who does:
+- a node that answered is asked again when it says so (`interval`, up to 6 h, 0–30 % jitter), **before any new node**; after 3
+  queries in a row without an answer (retries at 2, 4 and 8 min) it is forgotten;
+- a new node gets **one** query: no answer, or an error answer such as 204 "method unknown", and it is forgotten, making room
+  (*DHT nodes kept for sampling*, `bep51_nodes_max`, 30,000 in all, split between workers; 5.6: a setting, ~300 bytes each) for others;
+- when the pool is full (5.6), an answering node whose last `bep51_rotate` (3) answers brought no hash new to its worker is replaced
+  by a new node (`bep51_nodes_rotated`; live `bep51_nodes_stale`; 0 = never), so the pool keeps the nodes that still bring hashes;
+- new nodes are taken by client (the `v` tag of their DHT answers, e.g. "LT 2.0"; nodes named in a BEP 51 answer form their own
+  group): the client that answers most often first, 10 % of the new-node queries to any client so the rates stay current;
+- the nodes that answered (≤ 5,000 per worker) are saved with the DHT state and asked again within 5 minutes of a restart.
+
+So raising `sample_qps` mostly finds more answering nodes; once found, each costs one query per interval. In `live`:
+`bep51_paused`, `bep51_buffer`, `bep51_nodes_due`, `bep51_nodes_answering`, `bep51_nodes_new`; in `counters`:
+`bep51_paused_ticks`, `bep51_nodes_evicted`, `bep51_nodes_found`, `bep51_unsupported`, `bep51_queries_known`,
+`bep51_queries_new`, `bep51_nodes_rotated`. Analytics → *BEP 51 sampling* shows the nodes that answer, the new ones to try and the
+replaced ones. Admin → Settings → *BEP 51 sampling* holds `sample_qps`, `bep51_buffer`, `bep51_nodes_max` and `bep51_rotate`.
 
 **Not announcing in the DHT.** A probe looks peers up with `get_peers` (which does not announce) and connects to up to 60 of them; it never
 sends `announce_peer`, so swarms do not keep connecting to a torrent we only probed for a few seconds (≤ 4.3 announced: ~364 ghost
@@ -748,6 +784,14 @@ Knobs that DO increase the load — use them deliberately:
   DHT or announce gave one); frees slots = more probes per hour.
 - `--probe-timeout N` (90) is the MAXIMUM wait for metadata: the effective timeout (`live.probe_timeout_now`) is 1.5 × the 95th
   percentile of how long the last 400 successes took, never below 30 s (fixed until 100 successes are known).
+- **Probe endings (5.6, Admin → Settings → *Probe endings*).** Once every peer found was tried, a probe searches the DHT again
+  `relookup_s` (20) seconds after its start, up to `fetch_lookups` (2) lookups (in production the second one brought ~19 % of the
+  metadata); then it ends `fetch_idle_end_s` (5) seconds after nothing is left to try (lookups done, nothing queued, opening or
+  connected) instead of waiting for the timeout: the slot goes to another hash or a re-scan. A PEX list, an announce or an incoming
+  peer starts the wait again; 0 = wait for the timeout (≤ 5.5). Counter `probe_idle_end` (Analytics → *Connections*).
+- **get_peers hashes (5.6, `getpeers_share`, 1 = no limit).** Hashes seen only in someone's get_peers query rarely get metadata
+  (~2 % in production, ~8 % for BEP 51 samples); at most this share of the last 1000 metadata probes takes them, the rest of the
+  slots go to the other queues or to re-scans (`getpeers_held`).
 - Connecting directly to whoever announces (`connect_peer`) adds at most ~1 connection per announce with IP:port (~2/s in production).
 
 In `/api/stats` → `live`: `incoming_connections` (if it stays at 0, the port is not open on the router), `connection_attempts` and
@@ -811,8 +855,13 @@ it did better once uTP and PEX were added here).
 | `selftest.py` | Checks on 127.0.0.1 run by `app.py --selftest` (and so by `install.sh`): MSE, DHT queries, metadata plain/encrypted, corrupt metadata, uTP + PEX |
 
 - **uTP first, TCP joins.** Many peers (behind NAT, or clients that prefer it) only answer uTP. A connection starts with a uTP SYN; if
-  it has not connected after 1 s, TCP starts too and the first to connect wins. An address where uTP lost goes straight to TCP for the
-  rest of the probe. uTP shares the DHT port (UDP), so nothing new has to be forwarded.
+  it has not connected after `tcp_after_s` (1 s), TCP starts too and the first to connect wins. An address where uTP lost goes straight
+  to TCP for the rest of the probe. uTP shares the DHT port (UDP), so nothing new has to be forwarded.
+- **Peer connections (5.7, Admin → Settings → *Peer connections*, live).** `peer_transport`: `both` (as above), `utp` (uTP only: no
+  TCP at all) or `tcp` (TCP only); `tcp_after_s` (0–5 s; 3 or more = TCP only once uTP got no answer, since uTP gives up after 3 s);
+  `encryption`: `prefer` (MSE, plain once more when refused: a second connection), `plain` or `require`. Every TCP that joins a uTP
+  attempt and every plain retry is one more entry in the router's connection table (counters `conn_tcp_joined`, `conn_mse_retry`).
+  CLI `--peer-transport`, `--tcp-after-s`, `--encryption`.
 - **Incoming uTP** is accepted only while a probe runs and there is room: ≤ 256 half-open, 10 s to say something, ≤ 20 SYNs per second
   per address; the answer to a SYN is one packet of the same size (no amplification). Anything else gets a RESET (≤ 200/s).
 - **PEX (BEP 11).** Peers that speak `ut_pex` send the addresses they know; up to 200 per probe are tried (`pex_msgs`, `pex_peers`,
@@ -821,10 +870,48 @@ it did better once uTP and PEX were added here).
 - **Exact seeders on re-scans.** The coordinator sends each re-scan the torrent's number of pieces (from its metadata), so a bitfield is
   checked against it; the metadata is not downloaded again.
 - **Counted**: trackers' scrapes per URL, DHT addresses, peers reached by connecting (`cs`/`cp`/`ci`: distinct peers during the probe),
-  `md`, the failure reasons and the adaptive timeout. Analytics → System → **Peer connections** shows uTP and TCP connections (ok /
-  failed), incoming (TCP, uTP), PEX and how often a health measurement reached somebody or a seeder (`conn_utp_ok`, `conn_tcp_ok`,
-  `conn_utp_fail`, `conn_tcp_fail`, `incoming_utp`, `scans_reached`, `scans_seeded`, `seeds_reached`).
+  `md`, the failure reasons and the adaptive timeout. Analytics → **Connections** (5.7, totals of the last 30 days):
+  - *New connections per second*: uTP attempts, TCP connects, DHT queries sent and received (history `fu`, `ft`, `qo`, `qi`; `fi` =
+    peers connecting to us): what fills a router's connection table;
+  - *uTP and TCP*: attempts, connected, failed, share of the connections made (`conn_utp_ok`/`_fail`, `conn_tcp_ok`/`_fail`), TCP that
+    joined a uTP attempt, plain retries, peers connecting to us (`incoming_tcp`, `incoming_utp`), unreachable addresses skipped;
+  - *How outgoing connections end*: handshake done, no answer (`conn_fail_timeout`), refused, no route (`conn_fail_unreach`), other
+    error, opened without a BitTorrent handshake (`conn_hs_fail`), probe ended first (`conn_cancelled`);
+  - *Handshakes*: outgoing / incoming, encrypted / plain (`hs_out_mse`, `hs_out_plain`, `hs_in_mse`, `hs_in_plain`);
+  - *DHT node*: queries received and sent by type (`dht_q_in_<type>`, `dht_q_out_<type>`; unknown names count as `other`), not
+    answered by read-only nodes (`dht_q_in_ignored`), dropped above the cap (`dht_q_in_dropped`), sent without answer (`dht_q_timeouts`);
+  - *Peer connections open* and *Probes: PEX, DHT estimate and swarm reach* (`scans_reached`, `scans_seeded`, `seeds_reached`).
+- **DHT node (5.7, Admin → Settings → *DHT node*, live).** Every worker runs a DHT node on its own port, and every node other nodes
+  keep in their tables receives queries from all over the world (one new router table entry each). `dht_full_nodes` (16 = all):
+  workers from that number on run a **read-only** node (BEP 43: `"ro": 1` in its queries, so others do not keep it, and it answers
+  nobody; it still searches and samples, and reads the infohash of a get_peers it gets). Fewer full nodes = far fewer packets in, but
+  fewer get_peers / announce_peer hashes. `dht_in_qps` (6000 in all, split among the workers): incoming queries answered per second,
+  the rest dropped. CLI `--dht-full-nodes`, `--dht-in-qps`. The Crawler processes card shows each worker's node (full / read-only).
+- **Unresponsive DHT nodes (5.8, Admin → Settings → *Unresponsive DHT nodes*, live).** Most get_peers queries a lookup sends get no
+  answer, and the same dead nodes keep coming back in other nodes' answers. A node that let a query time out is skipped by every
+  lookup for `dht_bad_min` minutes (15; 0 = off) without a packet sent; any answer from it forgets it at once. `dht_bad_max`
+  (200 000 in total, split among the workers, ~120 B each). CLI `--dht-bad-min`, `--dht-bad-max`.
+- **DHT lookups (5.8, Admin → Settings → *DHT lookups*, live).** `lookup_enough` (3; 0 = off): a metadata probe's DHT search ends
+  once that many nodes answered with peers (the closest nodes store the same announcements); a second search still comes when every
+  peer was tried (`fetch_lookups`). Health re-scans always ask every close node. CLI `--lookup-enough`. Analytics → Connections →
+  *DHT node* counts the queries not sent (`dht_q_skipped_bad`), nodes marked (`dht_bad_marked`), searches ended early
+  (`dht_lookups_early`) and queries a finished search no longer waited for (`dht_q_cancelled`, not counted as unanswered).
+- **Worker balance (5.9, Admin → Settings → *Worker balance*, live).** Workers do not cost the same CPU (the one with a full DHT
+  node answers other nodes too). With `cpu_balance` on (default), every `cpu_balance_min` minutes (5) the probes move one
+  step (10 %) from the workers whose mean CPU is more than 10 % above the average to those below it; their share of
+  `connection_speed` and `connections_limit` moves with them (the totals stay the same). The *Crawler processes* card shows
+  each worker's share. CLI `--no-cpu-balance`, `--cpu-balance-min`.
+- **Router connection table.** Each new address (a peer, a DHT node) is an entry in the router's table until its timeout. To lower
+  them: `tcp_after_s` 3 (TCP only when uTP fails), `encryption` plain, fewer `dht_full_nodes`, `dht_bad_min` and `lookup_enough`
+  (5.8), a longer `dead_peer_min`, a lower `sample_qps`; on the router, shorter UDP timeouts (above all `udp-stream-timeout`: a node
+  that answers or pings back keeps its entry for the stream timeout). Analytics → *Connections* shows the effect per second.
 - **Reachability**: incoming = TCP and uTP peers plus DHT queries from nodes it never wrote to (they only arrive if the port is reachable).
+- **Unreachable peers (5.5).** Most connection attempts end in a timeout (the peer left, or is behind a NAT). An address whose
+  outgoing connection timed out, was refused or had no route is remembered for `dead_peer_min` minutes (30; 0 = off) and every
+  probe skips it without spending an attempt (`dead_peer_skips`; marked: `dead_peers_marked`; remembered now: live `dead_peers`).
+  At most `dead_peers_max` addresses (200,000 in all since 5.6, split among the workers, the oldest forgotten first; one int per
+  address, ~120 bytes each, memory only). Both are live settings (Admin → Settings → *Unreachable peers*, `--dead-peer-min`,
+  `--dead-peers-max`).
 - **Not done**: the IPv6 DHT, HTTP announces, sending PEX. RC4 runs in Python: fine for metadata.
 
 </details>
@@ -932,8 +1019,8 @@ lives in files (mapped, file cache the kernel frees); only the disk grows (Overv
 ```bash
 journalctl -u torrent-search -f | grep -E "store loaded|own engine|summary|external IP|memory:|maintenance|migrated"
 ```
-Every minute each worker logs a summary: routing table, known nodes, BEP 51 queries/replies, probes, connections and DHT queries
-received. Private IPs and our own external IP are never connected to or queried.
+Every minute each worker logs a summary: routing table, known nodes, BEP 51 queries/replies, the nodes that answer BEP 51 and the
+answers per client (new nodes answered/asked, e.g. `LT 2.0 120/300`), probes, connections and DHT queries received. Private IPs and our own external IP are never connected to or queried.
 
 Since 2.9 log lines and API error messages are in English: update any alert or script that matched the old Spanish text.
 
@@ -949,7 +1036,7 @@ See `deploy/torrent-search.service` (or the minimal unit of your install: `Worki
 <summary><b>Tests (no network)</b></summary>
 
 ```bash
-python tests/test_stats.py             # HyperLogLog, history tiers, stats.json migration
+python tests/test_stats.py             # HyperLogLog, history tiers, stats.json migration, last-30-days window
 python tests/test_search.py            # search engine, journal, compaction, health, on-disk category compatibility
 python tests/test_admin.py             # hide rules, peers, admin API (login, public 404, peer search)
 python tests/test_packing.py           # compact in-memory representations
@@ -958,21 +1045,21 @@ python tests/test_migrate_es.py        # importing Spanish-format data, undo, --
 python tests/test_memory.py            # cold data on disk, history split, compaction with concurrent writes, file index, packed peers
 python tests/test_lowmem.py            # mapped columns, checkpoint adoption, 4.3 checkpoints, memory guard, packed history
 python tests/test_tools_upgrade.py     # tools.py upgrade on 4.4 data: confirmed figures, 30-day uptime, idempotent
-python tests/test_schedule.py          # 4.6 re-scan schedule: backoff, relative lateness, announce boost, demand, adaptive share
-python tests/test_scraper.py           # batch scrape against fake UDP trackers on 127.0.0.1 (pre-scrape, light scan, rests, Test)
+python tests/test_schedule.py          # 4.6 re-scan schedule: backoff, relative lateness, announce boost, demand, adaptive share, re-scan supply (5.3)
+python tests/test_scraper.py           # batch scrape against fake UDP trackers on 127.0.0.1 (pre-scrape, light scan, rests, Test, packet size per tracker)
 python tests/test_sysload.py           # CPU meter, cgroup quota, loop brake
 python tests/test_install_sizing.py    # installer sizing by cores / memory, panel settings precedence (bash)
 python tests/test_install_files.py     # installer: required files list = repository, incomplete copy, roll-back by stage (bash)
 python tests/test_settings.py          # 4.7 panel settings: validation, live apply, admin API, password, tools.py settings
 python tests/test_advisor.py           # suggestions, forecast, scaling, auto-tune, sizing parity with install.sh
-python tests/test_pyengine.py          # crawler engine on 127.0.0.1: bencode, MSE, BEP 42, DHT lookups, peer wire, probes, PEX, uTP in/out, sharded
+python tests/test_pyengine.py          # crawler engine on 127.0.0.1: bencode, MSE, BEP 42, DHT lookups, read-only DHT node, silent DHT nodes and early lookup end, peer wire, probes, PEX, uTP in/out, BEP 51 sampling, unreachable peers, transport modes, sharded
 python tests/test_utp.py               # 5.0 uTP: headers, transfers with loss and reordering, windows, FIN/linger, RESET, incoming limits, TCP race
 python tests/test_purge.py             # 4.12 signs of life, dead candidates, daily deletion, alive_at backfill, setting; 5.2 tombstones, revived
 python tests/test_compact.py           # 4.12 compaction: every field kept, failures restore the data, admin request; 5.2 automatic compaction
 python tests/test_bep33.py             # 5.2 DHT scrape: Bloom filter spec vector, estimates, seed flag, lookup with scrape=1 on 127.0.0.1
 python tests/test_graves.py            # 5.2 tombstones: sorted segments, binary search, merge, truncated names, broken segment set aside
 python tests/test_static.py            # 5.2.1 static checks, nothing imported: undefined globals, missing imports/attributes of own modules
-python tests/test_shards.py            # 4.8 worker processes (3 real processes, fake engine): dispatch, kill/restart, telemetry, stop
+python tests/test_shards.py            # 4.8 worker processes (3 real processes, fake engine): dispatch, kill/restart, telemetry, CPU balance, stop
 N=20000 python tests/test_migration_perf.py   # migration from the old format and performance
 ```
 

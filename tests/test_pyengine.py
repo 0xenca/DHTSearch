@@ -1,12 +1,15 @@
 """The own engine (pyengine/) on 127.0.0.1, no Internet:
 
 - bencoding limits, MSE both ways (RC4 and plain selected, unknown torrent), BEP 42 node ids (spec vectors);
-- DHT: an iterative get_peers through 3 nodes finds a stored peer;
+- DHT: an iterative get_peers through 3 nodes finds a stored peer; a read-only node (BEP 43, 5.7) and the queries/s cap;
 - peer connections: MSE refused -> plain, plain-only peer with "require", lazy bitfield + have = seeder, half bitfield = leecher;
 - OwnEngine in a thread with a worker's RemoteStore: fetch with a known peer (metadata, files, health breakdown, peers),
   a UDP tracker (scrape + announce peers, probe_trackers on), a re-scan without trackers (BEP 33 estimate), a re-scan
   of a leecher, a probe without peers given up, an announce_peer and
   BEP 51 samples arriving from another DHT node, an incoming peer connection;
+- BEP 51 sampling (5.4, no network): nodes that answered first when due, one query per new node, best client first,
+  KRPC error / timeout / local error handling, answering nodes saved across a restart;
+- unreachable peers (5.5, no network): which connect errors mark an address, TTL, cap, skipped by every probe, setting 0 = off;
 - ShardedCrawler with engine "own" and a real Store: the seeder found through the DHT, the torrent indexed.
 """
 import asyncio
@@ -168,6 +171,11 @@ def main():
     assert krpc.crc32c(b"123456789") == 0xE3069283
     print("BEP 42 node ids (spec vectors, crc32c): OK")
 
+    _bep51_sampling()
+    _bep51_rotation()
+    _dead_peers()
+    _probe_endings()
+
     aux = Aux()
     try:
         _protocols(aux)
@@ -236,6 +244,88 @@ def _protocols(aux):
     aux.call(lookup_case())
     print("DHT: iterative get_peers through 3 nodes finds the stored peer: OK")
 
+    async def read_only_case():                         # 5.7, BEP 43 (setting dht_full_nodes) and the dht_in_qps cap
+        loop = asyncio.get_running_loop()
+
+        class Ev:
+            def __init__(self):
+                self.gp = []
+
+            def dht_get_peers(self, ih, addr):
+                self.gp.append(ih)
+        ev = Ev()
+        full, ro = krpc.Node(None, allow_private=True), krpc.Node(ev, allow_private=True)
+        ro.read_only = True
+        tf, _ = await loop.create_datagram_endpoint(lambda: full, local_addr=("127.0.0.1", 0))
+        tr, _ = await loop.create_datagram_endpoint(lambda: ro, local_addr=("127.0.0.1", 0))
+        fa, ra = tf.get_extra_info("sockname")[:2], tr.get_extra_info("sockname")[:2]
+        try:
+            r = await ro.query(fa, "ping")                  # a read-only node asks as usual (and learns the full one)…
+            assert r[b"id"] == full.id and any(a == fa for _n, a in ro.table.nodes())
+            assert not any(a == ra for _n, a in full.table.nodes()), "…but is not put in the full node's table"
+            ih = os.urandom(20)
+            try:
+                await full.query(ra, "get_peers", {b"info_hash": ih}, timeout=0.5)
+                raise AssertionError("a read-only node answered")
+            except krpc.KRPCError:
+                pass
+            assert ro.stats["ignored"] == 1 and ro.stats["q_in_get_peers"] == 1 and ev.gp == [ih.hex()], (ro.stats, ev.gp)
+            ro.read_only, ro.in_qps_max = False, 2          # full again; at most 2 answered per second
+            ro._in_window = [0.0, 0]
+            res = await asyncio.gather(*(full.query(ra, "ping", timeout=0.5) for _ in range(4)), return_exceptions=True)
+            assert sum(isinstance(x, dict) for x in res) == 2 and ro.stats["dropped"] == 2, (res, ro.stats)
+            try:
+                await ro.query(fa, "x" * 30)                # an unknown query name: counted as "other" (bounded keys)
+                raise AssertionError("an unknown query answered")
+            except krpc.KRPCRemoteError:
+                pass
+        finally:
+            tf.close()
+            tr.close()
+        assert full.stats["q_in_other"] == 1 and not any(k.startswith("q_in_x") for k in full.stats), dict(full.stats)
+    aux.call(read_only_case())
+    print("DHT: read-only node (BEP 43) asks but is not kept and answers nobody; queries/s cap; bounded query names: OK")
+
+    async def silent_and_enough_case():                 # 5.8: settings dht_bad_min / dht_bad_max and lookup_enough
+        loop = asyncio.get_running_loop()
+        a = krpc.Node(None, allow_private=True)
+        ta, _ = await loop.create_datagram_endpoint(lambda: a, local_addr=("127.0.0.1", 0))
+        mute, _ = await loop.create_datagram_endpoint(asyncio.DatagramProtocol, local_addr=("127.0.0.1", 0))
+        ma = mute.get_extra_info("sockname")[:2]
+        ih = os.urandom(20)
+        holders, ts = [], [ta, mute]
+        for i in range(3):                              # three nodes that store peers for ih
+            n = krpc.Node(None, allow_private=True)
+            t, _ = await loop.create_datagram_endpoint(lambda n=n: n, local_addr=("127.0.0.1", 0))
+            ts.append(t)
+            n._store(ih, ("127.0.0.1", 6100 + i), time.time())
+            holders.append(t.get_extra_info("sockname")[:2])
+        try:
+            try:
+                await a.query(ma, "ping", timeout=0.3)
+                raise AssertionError("a mute socket answered")
+            except krpc.KRPCError:
+                pass
+            assert a.is_bad(ma, time.time()) and a.stats["bad_marked"] == 1 and a.stats["timeouts"] == 1, dict(a.stats)
+            for h in holders:
+                await a.query(h, "ping")                # a knows the three holders
+            q0 = a.stats["q_out_get_peers"]
+            found = []
+            sent = await a.lookup(ih, "get_peers", alpha=1, time_limit=5, seeds=[ma], on_values=found.extend, enough=1)
+            assert sent == 1 and len(found) == 1 and a.stats["lookup_early"] == 1, (sent, found, dict(a.stats))
+            assert a.stats["bad_skipped"] >= 1 and a.stats["q_out_get_peers"] == q0 + 1, "the mute node was not asked"
+            found = []
+            sent = await a.lookup(ih, "get_peers", alpha=1, time_limit=5, on_values=found.extend)   # enough=0: all asked
+            assert sent >= 3 and len(set(found)) == 3 and a.stats["lookup_early"] == 1, (sent, found)
+            a.mark_bad(holders[0])
+            await a.query(holders[0], "ping")           # it answers: forgotten at once
+            assert not a.is_bad(holders[0], time.time()) and len(a.bad) == 1
+        finally:
+            for t in ts:
+                t.close()
+    aux.call(silent_and_enough_case())
+    print("DHT: silent nodes skipped by lookups without a query, forgotten when they answer; early end with enough nodes: OK")
+
     info, ih, n = make_torrent(n_files=2, size=70000)
 
     async def wire_cases():
@@ -279,6 +369,378 @@ def _protocols(aux):
         {b"length": 3, b"path": [b"a.mkv"]}, {b"length": 9, b"path": [b".pad", b"9"], b"attr": b"p"}]})
     assert padded["file_count"] == 1 and padded["size"] == 3
     print("metadata extraction (multi-file, single file, padding files): OK")
+
+
+def _dead_peers():
+    """5.5: an address that did not connect is skipped by every probe for dead_peer_min minutes (cap dead_peers_max)."""
+    import errno
+    import pyengine.engine as E
+    from shards import RemoteStore
+    assert E.dead_error("connect: TimeoutError") and E.dead_error(f"connect: [Errno {errno.ECONNREFUSED}] Connect call failed")
+    assert E.dead_error(f"connect: [Errno {errno.EHOSTUNREACH}] No route to host")
+    assert not E.dead_error(f"connect: [Errno {errno.EMFILE}] Too many open files") and not E.dead_error("OSError: x")
+    assert not E.dead_error("") and not E.dead_error("IncompleteReadError: 0 bytes"), "only connect errors"
+    tmp = tempfile.mkdtemp(prefix="dead-")
+    st = RemoteStore(tmp)
+    eng = OwnEngine(st, {"port": 1, "allow_private": True, "utp": False, "connection_speed": 100, "dead_peer_min": 30,
+                         "dead_peers_max": 3, "state_file": os.path.join(tmp, "dht_state.bin")})
+    now = int(time.time())                          # 5.6: times are kept as whole seconds
+    a, b, c, d = (("10.9.0.1", 1001), ("10.9.0.2", 1002), ("10.9.0.3", 1003), ("10.9.0.4", 1004))
+    for x in (a, b, c):
+        eng.mark_dead(x, now)
+    eng.mark_dead(a, now + 1)                       # marked again: the newest
+    eng.mark_dead(d, now + 2)                       # over the cap: the oldest (b) is forgotten
+    K = lambda *xs: [E.peer_key(*x) for x in xs]       # 5.6: addresses are kept as one int each
+    assert list(eng.dead_peers) == K(c, a, d) and st.counters["dead_peers_marked"] == 5, list(eng.dead_peers)
+    assert E.peer_key("10.9.0.1", 1001) == (10 << 40 | 9 << 32 | 1 << 16 | 1001) and E.peer_key("::1", 80) == (1 << 16 | 80)
+    assert E.peer_key("not an ip", 1) is None
+    eng.mark_dead(("not an ip", 1), now)
+    assert len(eng.dead_peers) == 3 and st.counters["dead_peers_marked"] == 5, "an address that does not parse is not kept"
+    assert eng.is_dead(a, now + 60) and not eng.is_dead(b, now + 60)
+    assert not eng.is_dead(c, now + 30 * 60 + 1) and E.peer_key(*c) not in eng.dead_peers, "expired: forgotten when looked up"
+    eng._prune_dead(now + 30 * 60 + 1.5)
+    assert list(eng.dead_peers) == K(d), "pruned from the old end"
+    # a probe skips a dead address without spending a connection attempt; the live one is tried
+    job = E.Job(eng, "ab" * 20, "fetch", 30)
+    eng.jobs[job.ih] = job
+    live = ("10.9.0.9", 1009)
+    eng.mark_dead(a)
+    assert job.add_peers([a, live]) == 2
+    tasks = []
+
+    class Task:                                          # hashable (job.tasks is a set)
+        def add_done_callback(self, cb):
+            pass
+
+    class Loop:
+        def create_task(self, coro):
+            coro.close()                                 # no connection is made in this test
+            tasks.append(Task())
+            return tasks[-1]
+    eng.loop, eng._ctok_t = Loop(), time.time() - 1
+    eng._connect_round()
+    assert job.attempts == 1 and len(tasks) == 1 and a in job.tried and live in job.tried, (job.attempts, job.tried)
+    assert st.counters["dead_peer_skips"] == 1 and a in job.cand, "still a candidate: the probe failed for nobody accepting"
+    # what marks an address: an outgoing connection that never connected with a timeout / refused, not incoming ones
+    class Sess:                                          # what on_closed reads of a peerwire.Session (hashable)
+        def __init__(self, ip, err, incoming):
+            self.ip, self.port, self.error, self.incoming, self.stream, self.transport = ip, 2000, err, incoming, None, None
+
+    def sess(ip, err, incoming=False):
+        return Sess(ip, err, incoming)
+    job.on_closed(sess("10.9.1.1", "connect: TimeoutError"), False)
+    job.on_closed(sess("10.9.1.2", "connect: TimeoutError", incoming=True), False)
+    job.on_closed(sess("10.9.1.3", f"connect: [Errno {errno.EMFILE}] Too many open files"), False)
+    job.on_closed(sess("10.9.1.4", "PeerError: bad handshake"), True)
+    assert E.peer_key("10.9.1.1", 2000) in eng.dead_peers and len(eng.dead_peers) == 3, list(eng.dead_peers)
+    assert eng.mem_diag()["dead_peers"] == 3
+    # 5.7: how outgoing sessions end (Analytics → Connections); incoming ones and handshaken ones are not counted here
+    assert st.counters["conn_fail_timeout"] == 1 and st.counters["conn_fail_other"] == 1, dict(st.counters)
+    assert E.fail_kind(f"connect: [Errno {errno.ECONNREFUSED}] Connect call failed") == "refused"
+    assert E.fail_kind(f"connect: [Errno {errno.ENETUNREACH}] Network is unreachable") == "unreach"
+    assert E.fail_kind("connect: ConnectionResetError") == "other" and E.fail_kind("connect: TimeoutError") == "timeout"
+    job.on_closed(sess("10.9.1.6", f"connect: [Errno {errno.EHOSTUNREACH}] No route to host"), False)
+    s7 = sess("10.9.1.7", "MSEError: refused")
+    s7.transport = "tcp"                                 # opened, no BitTorrent handshake
+    job.on_closed(s7, False)
+    job.on_closed(sess("10.9.1.8", ""), False)           # the probe ended while it was connecting
+    assert (st.counters["conn_fail_unreach"], st.counters["conn_hs_fail"], st.counters["conn_cancelled"]) == (1, 1, 1)
+    job.note("conn_tcp_joined")
+    assert st.counters["conn_tcp_joined"] == 1
+    # 5.7: peer_transport → what peerwire.connect gets (mux or None, TCP allowed)
+    mux = object()
+    eng.utp = mux
+    for mode, want in (("both", (mux, True)), ("utp", (mux, False)), ("tcp", (None, True)), ("bogus", (mux, True))):
+        eng.cfg["utp"] = True
+        eng.apply_setting("peer_transport", mode)
+        assert eng._transport() == want, (mode, eng._transport())
+    eng.cfg["utp"] = False                               # the older cfg switch still means TCP only
+    eng.apply_setting("peer_transport", "utp")
+    assert eng._transport() == (None, True)
+    eng.utp = None
+    # 5.7: workers from dht_full_nodes on run a read-only DHT node (BEP 43); dht_in_qps is this worker's share already
+    eng.node, eng.worker_index = krpc.Node(None, allow_private=True), 2
+    eng.apply_setting("dht_full_nodes", 2)
+    assert eng.node.read_only and eng.live["dht_read_only"]
+    eng.apply_setting("dht_full_nodes", 3)
+    eng.apply_setting("dht_in_qps", 250)
+    assert not eng.node.read_only and eng.node.in_qps_max == 250
+    # the node's query counts become store counters (deltas: nothing is counted twice)
+    eng.node.stats.update({"q_in_get_peers": 5, "q_out_find_node": 7, "ignored": 2, "dropped": 1, "timeouts": 3})
+    eng._dht_counters()
+    eng.node.stats["q_in_get_peers"] += 1
+    eng._dht_counters()
+    got = {k: st.counters[k] for k in ("dht_q_in_get_peers", "dht_q_out_find_node", "dht_q_in_ignored", "dht_q_in_dropped",
+                                        "dht_q_timeouts")}
+    assert got == {"dht_q_in_get_peers": 6, "dht_q_out_find_node": 7, "dht_q_in_ignored": 2, "dht_q_in_dropped": 1,
+                   "dht_q_timeouts": 3}, got
+    from shards import flow_counts
+    fc = flow_counts(dict(st.counters))
+    assert fc["qo"] == 7 and fc["qi"] == 6 + 1 and fc["ft"] == fc["fu"] == 0, fc
+    # 5.8: silent DHT nodes (TTL, cap, off at 0) and their counters
+    nd, t0 = eng.node, time.time()
+    eng.apply_setting("dht_bad_min", 10)
+    eng.apply_setting("dht_bad_max", 2)
+    assert nd.bad_ttl == 600 and nd.bad_max == 2
+    for i in range(3):
+        nd.mark_bad((f"10.8.0.{i}", 6881), now=t0 + i)
+    assert len(nd.bad) == 2 and not nd.is_bad(("10.8.0.0", 6881), t0 + 5), "the cap forgets the oldest"
+    assert nd.is_bad(("10.8.0.2", 6881), t0 + 5) and not nd.is_bad(("10.8.0.2", 6881), t0 + 2 + 600), "expired"
+    nd.prune_bad(t0 + 1 + 600)
+    assert not nd.bad
+    nd.mark_bad(("10.8.0.9", 6881))
+    eng.apply_setting("dht_bad_min", 0)                  # off: forgotten, nothing marked
+    nd.mark_bad(("10.8.0.10", 6881))
+    assert not nd.bad and not nd.is_bad(("10.8.0.9", 6881), time.time())
+    nd.stats.update({"bad_skipped": 4, "lookup_early": 2, "cancelled": 1})
+    eng._dht_counters()
+    assert (st.counters["dht_q_skipped_bad"], st.counters["dht_lookups_early"], st.counters["dht_q_cancelled"],
+            st.counters["dht_bad_marked"]) == (4, 2, 1, 4), dict(st.counters)
+    assert flow_counts(dict(st.counters))["qo"] == 7, "skipped queries were never sent"
+    eng.node = None
+    eng.apply_setting("dead_peer_min", 0)                # off: nothing is remembered or skipped
+    eng.mark_dead(("10.9.1.5", 1))
+    assert not eng.is_dead(("10.9.1.1", 2000), time.time())
+    eng._prune_dead(time.time())
+    assert not eng.dead_peers
+    shutil.rmtree(tmp, ignore_errors=True)
+    print("unreachable peers: errors that mark, TTL, cap, skipped without an attempt, off at 0; 5.7: session endings counted, "
+          "transport modes; 5.8: silent DHT nodes: OK")
+
+
+def _probe_endings():
+    """5.6: a fetch with nothing left to try looks the DHT up again after relookup_s (fetch_lookups in all) and ends
+    fetch_idle_end_s later, counted with its usual reason + probe_idle_end; anything alive keeps it; 0 = old behaviour."""
+    import pyengine.engine as E
+    from shards import RemoteStore
+    tmp = tempfile.mkdtemp(prefix="ends-")
+    st = RemoteStore(tmp)
+    eng = OwnEngine(st, {"port": 1, "allow_private": True, "utp": False, "nopeer_giveup": 0, "fetch_lookups": 2,
+                         "relookup_s": 20, "fetch_idle_end_s": 5, "state_file": os.path.join(tmp, "dht_state.bin")})
+
+    class Done:                                          # a finished DHT lookup task
+        def done(self):
+            return True
+    looked = []
+
+    def lookup(job):
+        looked.append(job.ih)
+        job.lookups += 1
+        job.lookup_task = Done()
+    eng._lookup = lookup
+
+    def new_job(ih):
+        job = E.Job(eng, ih, "fetch", 60)
+        eng.jobs[ih] = job
+        lookup(job)
+        return job
+    j = new_job("a1" * 20)
+    t0 = j.started
+    eng._service_jobs(t0 + 5)
+    assert j.ih in eng.jobs and looked == [j.ih], "too early for the second lookup"
+    eng._service_jobs(t0 + 20)
+    assert looked == [j.ih] * 2 and j.lookups == 2 and not j.idle_at, "second lookup after relookup_s"
+    eng._service_jobs(t0 + 21)
+    assert j.idle_at == t0 + 21 and j.ih in eng.jobs, "nothing left: the wait starts"
+    j.add_peers([("10.8.0.1", 1)])                       # something new (e.g. PEX): the wait starts again
+    eng._service_jobs(t0 + 23)
+    assert not j.idle_at and j.ih in eng.jobs
+    j.queue.clear()
+    j.tried.add(("10.8.0.1", 1))
+    eng._service_jobs(t0 + 24)
+    eng._service_jobs(t0 + 28.9)
+    assert j.ih in eng.jobs, "fetch_idle_end_s not over yet"
+    eng._service_jobs(t0 + 29.1)
+    assert j.ih not in eng.jobs and st.counters["probe_idle_end"] == 1 and st.counters["fail_noconnect"] == 1, st.counters
+    assert ("f", j.ih) in st.ev, "counted as a failed probe"
+    # a live session (an incoming peer does not count in open) or a metadata fetch keeps the probe
+    k = new_job("b2" * 20)
+    k.lookups = 2
+    s = object()
+    k.active.add(s)
+    for dt in (21, 30, 40):
+        eng._service_jobs(k.started + dt)
+    assert k.ih in eng.jobs and not k.idle_at
+    k.active.discard(s)
+    eng._service_jobs(k.started + 41)
+    eng._service_jobs(k.started + 46.5)
+    assert k.ih not in eng.jobs and st.counters["fail_nopeers"] == 1 and st.counters["probe_idle_end"] == 2
+    # 0 = wait for the timeout (as before 5.6); fetch_lookups 1 = no second lookup
+    eng.apply_setting("fetch_idle_end_s", 0)
+    eng.apply_setting("fetch_lookups", 1)
+    m = new_job("c3" * 20)
+    del looked[:]
+    for dt in (10, 25, 50, 59):
+        eng._service_jobs(m.started + dt)
+    assert m.ih in eng.jobs and looked == [] and st.counters["probe_idle_end"] == 2
+    eng._service_jobs(m.started + 60)
+    assert m.ih not in eng.jobs and st.counters["fail_nopeers"] == 2, "the timeout still ends it"
+    shutil.rmtree(tmp, ignore_errors=True)
+    print("probe endings: second lookup after relookup_s, end when nothing is left to try, live sessions keep it, 0 = off: OK")
+
+
+def _bep51_rotation():
+    """5.6: the BEP 51 pool size is a setting; a full pool replaces an answering node whose last bep51_rotate answers
+    brought nothing new (counter bep51_nodes_rotated); 0 = never."""
+    from concurrent.futures import Future
+
+    from shards import RemoteStore
+    tmp = tempfile.mkdtemp(prefix="rot-")
+    st = RemoteStore(tmp)
+    eng = OwnEngine(st, {"port": 1, "allow_private": True, "utp": False, "bep51_nodes_max": 2, "bep51_rotate": 2,
+                         "state_file": os.path.join(tmp, "dht_state.bin")})
+    A, B, C, D = (("10.7.0.1", 1), ("10.7.0.2", 1), ("10.7.0.3", 1), ("10.7.0.4", 1))
+
+    def answer(t, samples):
+        f = Future()
+        f.set_result({b"samples": samples, b"interval": 600})
+        eng._on_samples(t, f)
+    eng._add_node(A)
+    eng._add_node(B)
+    eng._add_node(C)
+    assert set(eng.known_nodes) == {A, B}, "pool full, nobody to replace"
+    answer(A, b"")
+    answer(B, b"q" * 20)
+    assert not eng.stale_nodes and eng.known_nodes[A][4] == 1 and eng.known_nodes[B][4] == 0
+    answer(A, b"q" * 20)                                 # 2nd sighting by this worker: still news (it travels)
+    assert eng.known_nodes[A][4] == 0
+    answer(A, b"q" * 20)                                 # 3rd: nothing new
+    answer(A, b"")
+    assert eng.stale_nodes == {A} and eng.snapshot()["bep51_nodes_stale"] == 1
+    eng._add_node(C)
+    assert set(eng.known_nodes) == {B, C} and st.counters["bep51_nodes_rotated"] == 1 and not eng.stale_nodes
+    answer(B, b"")
+    answer(B, b"")
+    assert eng.stale_nodes == {B}
+    eng.apply_setting("bep51_rotate", 0)                 # off: answering nodes stay
+    eng._add_node(D)
+    assert set(eng.known_nodes) == {B, C} and st.counters["bep51_nodes_rotated"] == 1
+    eng.apply_setting("bep51_nodes_max", 3)              # a bigger pool takes new nodes again
+    eng._add_node(D)
+    assert D in eng.known_nodes
+    shutil.rmtree(tmp, ignore_errors=True)
+    print("BEP 51 pool: size setting, nodes that bring nothing new replaced, off at 0: OK")
+
+
+def _bep51_sampling():
+    """5.4: BEP 51 sampling without network: nodes that answered first when due, one query per new node, new nodes by the
+    answer rate of their client, local errors keep the turn, three misses forget an answering node, saved across restarts;
+    a KRPC error answer is a KRPCRemoteError, too many pending queries a KRPCLocalError."""
+    import pyengine.engine as E
+    from shards import RemoteStore
+    loop = asyncio.new_event_loop()
+    try:
+        async def nodes():
+            a, b = krpc.Node(None, allow_private=True), krpc.Node(None, allow_private=True)
+            await loop.create_datagram_endpoint(lambda: a, local_addr=("127.0.0.1", 0))
+            tb, _ = await loop.create_datagram_endpoint(lambda: b, local_addr=("127.0.0.1", 0))
+            errs = []
+            for q in ("no_such_method", "ping"):
+                try:
+                    await a.query(tb.get_extra_info("sockname")[:2], q, timeout=2)
+                except krpc.KRPCError as e:
+                    errs.append(e)
+            full = {i.to_bytes(4, "big"): (loop.create_future(), None, loop.call_later(60, lambda: None))
+                    for i in range(krpc.MAX_PENDING)}             # as many queries waiting as allowed
+            a.pending.update(full)
+            try:
+                await a.query(tb.get_extra_info("sockname")[:2], "ping")
+            except krpc.KRPCError as e:
+                errs.append(e)
+            for _f, _a, tm in full.values():
+                tm.cancel()
+            a.pending.clear()
+            a.transport.close()
+            b.transport.close()
+            return errs
+        errs = loop.run_until_complete(nodes())
+        assert len(errs) == 2 and isinstance(errs[0], krpc.KRPCRemoteError) and isinstance(errs[1], krpc.KRPCLocalError), errs
+        assert E.client_tag(b"LT\x02\x00") == "LT 2.0" and E.client_tag(b"UT") == "UT" and E.client_tag(None) == "?"
+        assert E.client_tag(b"\xff\xfe\x01\x02") == "?" and E.client_tag(b"L") == "?"
+
+        tmp = tempfile.mkdtemp(prefix="bep51-")
+        st = RemoteStore(tmp)
+        cfg = {"port": 1, "allow_private": True, "sample_qps": 100, "bep51_buffer": 0,
+               "state_file": os.path.join(tmp, "dht_state.bin")}
+        eng = OwnEngine(st, dict(cfg))
+        sent = []
+
+        class N:                                         # the DHT node as far as sampling is concerned
+            id = b"i" * 20
+            table = type("T", (), {"nodes": staticmethod(lambda: [])})()
+
+            def query(self, addr, q, a):
+                f = loop.create_future()
+                sent.append((addr, f))
+                return f
+        eng.node = N()
+        explore, E.BEP51_EXPLORE = E.BEP51_EXPLORE, 0.0
+        try:
+            lt, ut = b"LT\x02\x00", b"UT\x01\x00"
+            for i in range(4):
+                eng.dht_node((f"10.0.0.{i + 1}", 6881), b"x" * 20, lt)
+                eng.dht_node((f"10.0.1.{i + 1}", 6881), b"x" * 20, ut)
+            eng.dht_node(("10.0.0.1", 6881), b"x" * 20, ut)            # already known
+            assert len(eng.known_nodes) == 8 and eng.snapshot()["bep51_nodes_new"] == 8
+
+            def ask(n, now):
+                del sent[:]
+                eng._tokens, eng._tok_t = float(n), now
+                eng._sample_nodes(now)
+                return [a for a, _f in sent]
+
+            def settle():
+                loop.run_until_complete(asyncio.sleep(0))
+            t0 = time.time()
+            # both clients unknown (1/2): LT first (first seen), then UT (LT fell to 1/3)
+            got = ask(2, t0)
+            assert got == [("10.0.0.1", 6881), ("10.0.1.1", 6881)], got
+            sent[0][1].set_result({b"samples": b"s" * 20, b"interval": 600, b"num": 7})
+            sent[1][1].set_exception(krpc.KRPCRemoteError("204"))
+            settle()
+            assert eng.known_nodes[("10.0.0.1", 6881)][3] is True and ("10.0.1.1", 6881) not in eng.known_nodes
+            assert st.counters["bep51_replies"] == 1 and st.counters["bep51_unsupported"] == 1
+            assert st.counters["bep51_nodes_found"] == 1 and st.counters["bep51_nodes_evicted"] == 1
+            assert any(e[0] == "h" and e[1] == ("73" * 20) and e[2] == "bep51" for e in st.ev)
+            assert eng.tag_stats == {"LT 2.0": [1, 1], "UT 1.0": [1, 0]}
+            # LT answers better (2/3 against 1/3): its new nodes go first; a timeout forgets a new node, "busy" keeps it
+            got = ask(2, t0 + 1)
+            assert got == [("10.0.0.2", 6881), ("10.0.0.3", 6881)], got
+            sent[0][1].set_exception(krpc.KRPCError("timeout"))
+            sent[1][1].set_exception(krpc.KRPCLocalError("busy"))
+            settle()
+            assert ("10.0.0.2", 6881) not in eng.known_nodes and eng.known_nodes[("10.0.0.3", 6881)][0] < 0
+            assert eng.tag_stats["LT 2.0"] == [2, 1] and list(eng.fresh["LT 2.0"])[0] == ("10.0.0.3", 6881)
+            # the answering node comes first once its interval (600 s × 1…1.3) is over
+            assert ask(1, t0 + 100) == [("10.0.0.3", 6881)]
+            sent[0][1].set_exception(krpc.KRPCError("timeout"))
+            settle()
+            now = t0 + 800
+            for k in range(3):                       # three queries in a row without answer: forgotten at the fourth turn
+                assert ask(1, now) == [("10.0.0.1", 6881)], (k, sent)
+                sent[0][1].set_exception(krpc.KRPCError("timeout"))
+                settle()
+                assert eng.known_nodes[("10.0.0.1", 6881)][1] == k + 1
+                now += 120 * 2 ** k * 1.3 + 1
+            got = ask(1, now)
+            assert ("10.0.0.1", 6881) not in eng.known_nodes and got and got[0] != ("10.0.0.1", 6881), got
+            # an answering node is saved with the DHT state and asked again (within 5 min) after a restart
+            sent[0][1].set_result({b"samples": b"", b"interval": 21600})
+            settle()
+            ok = [t for t, e in eng.known_nodes.items() if e[3]]
+            assert ok == [got[0]], ok
+            eng._save_state()
+            eng2 = OwnEngine(RemoteStore(tmp), dict(cfg))
+            state = eng2._load_state()
+            assert state["bep51"] == ok, state
+            eng2._restore_answering(state["bep51"], now)
+            e2 = eng2.known_nodes[ok[0]]
+            assert e2[3] is True and now <= e2[0] <= now + 300 and eng2.snapshot()["bep51_nodes_answering"] == 1
+        finally:
+            E.BEP51_EXPLORE = explore
+    finally:
+        loop.close()
+    print("BEP 51 sampling: answering nodes first, one query per new node, best client first, errors, restart: OK")
 
 
 def _engine(aux):

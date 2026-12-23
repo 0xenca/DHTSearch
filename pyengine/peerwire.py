@@ -3,8 +3,10 @@
 is a seeder (have_all / full bitfield, BEP 6).
 
 Transport: uTP first (BEP 29, utp.py, on the DHT socket) when the probe has a uTP socket; TCP joins the race when uTP has
-not connected after UTP_HEADSTART and the first to connect wins (an address where uTP lost goes to job.no_utp for the
-rest of the probe).
+not connected after `tcp_after` s (UTP_HEADSTART by default; at once when uTP fails) and the first to connect wins (an
+address where uTP lost goes to job.no_utp for the rest of the probe). 5.7: `tcp=False` = uTP only (no TCP at all), no mux =
+TCP only (engine setting peer_transport). Every TCP that joins a uTP race is one more connection in the router's table:
+job.note("conn_tcp_joined").
 
 Nothing is downloaded or uploaded: we say "have none" and never send pieces or PEX. A session reports to its probe
 (`job`, see engine.Job) through a few callbacks: on_transport, on_connected, on_metadata, on_pex, on_closed; the job reads
@@ -23,7 +25,7 @@ PROTOCOL = b"\x13BitTorrent protocol"
 RESERVED = bytes([0, 0, 0, 0, 0, 0x10, 0, 0x04])      # extension protocol (BEP 10) + fast extension (BEP 6)
 UT_METADATA_ID = 3                                   # the id we ask peers to use for ut_metadata messages to us
 UT_PEX_ID = 1                                        # … and for ut_pex messages
-UTP_HEADSTART = 1.0                                  # s uTP has alone before TCP joins
+UTP_HEADSTART = 1.0                                  # s uTP has alone before TCP joins (default of the setting tcp_after_s)
 PEX_PER_MSG = 50                                     # "added" peers read from one PEX message
 PIECE = 16384
 MAX_METADATA = 32 * 1024 * 1024
@@ -294,26 +296,42 @@ def _ok(t):
     return t is not None and t.done() and not t.cancelled() and t.exception() is None
 
 
-async def _open(job, s, ip, port, mux, connect_timeout):
+def _note(job, key):
+    """A connection event for the probe's counters (5.7); jobs without `note` (tests, selftest) ignore it."""
+    fn = getattr(job, "note", None)
+    if fn is not None:
+        fn(key)
+
+
+async def _open(job, s, ip, port, mux, connect_timeout, tcp_after=UTP_HEADSTART, use_tcp=True):
     """(reader, writer). uTP first when the probe has a uTP socket and this address did not ignore it before; TCP starts
-    too when uTP has not connected after UTP_HEADSTART s (or failed): the first to connect wins, the other is dropped.
-    uTP that did not win counts as a uTP failure and the address goes to job.no_utp (TCP directly next time)."""
+    too when uTP has not connected after `tcp_after` s (or failed): the first to connect wins, the other is dropped.
+    uTP that did not win counts as a uTP failure and the address goes to job.no_utp (TCP directly next time).
+    use_tcp=False: uTP only (a uTP failure is the session's failure)."""
     a = (ip, port)
     no_utp = getattr(job, "no_utp", None)
     conn = None
-    if mux is not None and no_utp is not None and a not in no_utp:
+    if mux is not None and (not use_tcp or (no_utp is not None and a not in no_utp)):
         try:
             conn = mux.connect(a)
         except ConnectionError:
             conn = None                                  # too many uTP connections: TCP this time
     if conn is None:
+        if not use_tcp:
+            raise ConnectionError("uTP only: no uTP connection available")
         return await _tcp(job, s, ip, port, connect_timeout)
     ut = asyncio.ensure_future(asyncio.wait_for(conn.wait_connected(), utp.UTP_TIMEOUT))
     tcp = None
     won = False
     try:
-        await asyncio.wait({ut}, timeout=UTP_HEADSTART)
+        await asyncio.wait({ut}, timeout=utp.UTP_TIMEOUT + 1 if not use_tcp else max(float(tcp_after), 0.0))
+        if not _ok(ut) and not use_tcp:
+            job.on_transport(s, "utp", False)
+            if ut.done() and not ut.cancelled() and isinstance(ut.exception(), OSError):
+                raise ut.exception()
+            raise asyncio.TimeoutError()
         if not _ok(ut):
+            _note(job, "conn_tcp_joined")
             tcp = asyncio.ensure_future(asyncio.wait_for(asyncio.open_connection(ip, port), connect_timeout))
             pending = {ut, tcp}
             while pending and not _ok(ut) and not _ok(tcp):
@@ -341,8 +359,10 @@ async def _open(job, s, ip, port, mux, connect_timeout):
             tcp.cancel()
 
 
-async def connect(job, ip, port, peer_id, encryption="prefer", connect_timeout=7.0, max_s=30.0, mux=None):
-    """Outgoing session. encryption: "prefer" (MSE, plain again if refused), "plain", "require". mux: utp.Mux (uTP first).
+async def connect(job, ip, port, peer_id, encryption="prefer", connect_timeout=7.0, max_s=30.0, mux=None,
+                  tcp_after=UTP_HEADSTART, use_tcp=True):
+    """Outgoing session. encryption: "prefer" (MSE, plain again if refused: a second connection), "plain", "require".
+    mux: utp.Mux (uTP first; None = TCP only); tcp_after: seconds uTP has alone before TCP joins; use_tcp=False: uTP only.
     Always closes its connection and calls job.on_closed, also when cancelled (the probe ended)."""
     modes = {"prefer": ("mse", "plain"), "plain": ("plain",), "require": ("mse",)}.get(encryption, ("mse", "plain"))
     s = Session(job, ip, port, peer_id)
@@ -352,7 +372,7 @@ async def connect(job, ip, port, peer_id, encryption="prefer", connect_timeout=7
             if job.finished:
                 break
             try:
-                reader, writer = await _open(job, s, ip, port, mux, connect_timeout)
+                reader, writer = await _open(job, s, ip, port, mux, connect_timeout, tcp_after, use_tcp)
             except (OSError, asyncio.TimeoutError) as e:
                 s.error = "connect: " + (type(e).__name__ if isinstance(e, asyncio.TimeoutError) else str(e))[:60]
                 break
@@ -375,6 +395,7 @@ async def connect(job, ip, port, peer_id, encryption="prefer", connect_timeout=7
                     break
                 _close(writer)                           # refused the MSE handshake: try plain once
                 writer, s.stream = None, None
+                _note(job, "conn_mse_retry")
     finally:
         s.close()
         _close(writer)

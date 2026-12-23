@@ -2,6 +2,166 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 5.9.1 — 2026-12-23
+
+- History points in memory no longer store the traffic counters (`rxb`, `txb`) twice: 272 bytes per point instead of 288.
+  No data format change.
+- `tests/test_lowmem.py` measures the packed history against its real number of fields (5.7 added six counters and the
+  old fixed limit of 250 bytes no longer held).
+
+## 5.9.0 — 2026-12-17
+
+The workers no longer get the same number of probes whatever their CPU: the probes move, a small step at a time, towards
+the workers with less CPU. No data format change.
+- **Worker balance** (new section of Admin → Settings, live): *Balance probes by CPU* (`cpu_balance`, on) and *Rebalance every*
+  (`cpu_balance_min`, 5 min). With read-only DHT nodes (5.7) the worker with the full node also answers other nodes and used
+  ~100 % of its core while the others had room. Every period the coordinator compares each worker's mean CPU with the
+  average: more than 10 % above → its weight ×0.9, more than 10 % below → ×1.1 (weights scaled to average 1, kept between
+  0.25 and 2.5). Its share of the probes and of *Connection attempts / s* and *Connections at once* follows its weight (the
+  totals do not change). Off = even shares, as before. A restarted worker gets its weighted share at once.
+- Analytics → System → *Crawler processes*: column *Share* (part of the probes each worker gets) and a chip saying whether the
+  balance is on. Counter `cpu_balance_steps`; each step is logged with the CPU and the new shares. CLI `--no-cpu-balance`,
+  `--cpu-balance-min`.
+
+## 5.8.0 — 2026-12-16
+
+Fewer DHT queries for the same results: the lookups stop asking nodes that do not answer and stop once enough nodes gave
+peers. Each knob in its own section of Admin → Settings (live). No data format change.
+- **Unresponsive DHT nodes** (new section): a node that let a query time out is remembered for *Skip silent DHT nodes for*
+  (`dht_bad_min`, 15 min; 0 = off) and every lookup treats it as failed **without sending anything**; a node that answers
+  anything is forgotten at once. *Silent DHT nodes remembered* (`dht_bad_max`, 200 000 in total, split among the workers, ~120
+  bytes each, oldest forgotten first). In production ~70 % of the get_peers sent got no answer: the same dead nodes come back in
+  other nodes' answers, each costs a router table entry and holds a lookup slot for 4 s.
+- **DHT lookups** (new section): *Stop a metadata search after nodes with peers* (`lookup_enough`, 3; 0 = off as before): a metadata
+  probe's get_peers search ends once that many nodes answered with peers instead of asking all 8 closest nodes (they store the same
+  announcements). Health re-scans always ask every close node (their DHT figures and BEP 33 estimate are a measurement).
+- A query the lookup no longer waits for (it ended) is counted apart (`dht_q_cancelled`), no longer as a node that did not answer:
+  the "got no answer" share of Analytics → Connections → DHT node is now about the nodes alone.
+- Analytics → Connections → *DHT node*: queries not sent to silent nodes (and their share), nodes marked and remembered now,
+  searches ended early, queries left behind. Counters `dht_q_skipped_bad`, `dht_bad_marked`, `dht_lookups_early`,
+  `dht_q_cancelled`; live and memory diagnostics `dht_bad`. CLI `--dht-bad-min`, `--dht-bad-max`, `--lookup-enough`.
+
+## 5.7.0 — 2026-12-16
+
+Fewer connections for the router's table, each knob in its own section of Admin → Settings, and an Analytics section that
+shows every kind of connection. No data format change.
+- **Peer connections** (new section *Peer connections*, live):
+  - *Transport to peers* (`peer_transport`): `both` (uTP first, TCP joins), `utp` (uTP only) or `tcp` (TCP only);
+  - *TCP joins uTP after* (`tcp_after_s`, 1 s as before; 3 or more = TCP only once uTP got no answer);
+  - *Handshake encryption* (`encryption`): `prefer` (MSE, plain once more when refused: a second connection), `plain` or `require`.
+  In production every failed uTP attempt also started a TCP connection one second later: two router table entries per
+  unanswered peer.
+- **DHT node** (new section *DHT node*, live): *Workers with a full DHT node* (`dht_full_nodes`, 16 = all as before). The other
+  workers run a read-only node (BEP 43): `"ro": 1` in their queries, so other nodes do not keep them in their tables, and they
+  answer nobody (they still search, sample and read the infohash of a get_peers). Far fewer DHT queries come in (in production
+  ~270 a second, each a new router table entry), at the cost of fewer get_peers / announce_peer hashes. *DHT queries answered / s*
+  (`dht_in_qps`, 6000 in total, split among the workers; was 3000 per node, fixed). A node now also recognises `ro` at the top
+  level of a query, as BEP 43 says (it only looked inside `a`), and counts unknown query names as `other` (the names come from
+  strangers: their number is now bounded).
+- **Analytics → Connections** (new section, totals of the last 30 days):
+  - *New connections per second*: uTP attempts, TCP connects, DHT queries sent and received;
+  - *uTP and TCP*: attempts, connected, failed, share of the connections made, TCP that joined a uTP attempt, plain retries after
+    a refused MSE, peers connecting to us (TCP and uTP), unreachable addresses skipped, the transport settings in use;
+  - *How outgoing connections end*: handshake done, no answer, refused, no route, other error, opened without a BitTorrent
+    handshake, probe ended first;
+  - *Handshakes*: encrypted or plain, outgoing and incoming;
+  - *DHT node*: queries received and sent by type, not answered (read-only), dropped above the cap, sent without answer, how many
+    nodes are read-only.
+  The *Peer connections open* chart and the probes card (PEX, DHT estimate, swarm reach) move here. *Crawler processes* shows each
+  worker's DHT node (full / read-only).
+- New counters: `conn_fail_timeout`, `conn_fail_refused`, `conn_fail_unreach`, `conn_fail_other`, `conn_hs_fail`, `conn_cancelled`,
+  `conn_tcp_joined`, `conn_mse_retry`, `hs_out_mse`, `hs_out_plain`, `hs_in_mse`, `hs_in_plain`, `incoming_tcp`,
+  `dht_q_in_<type>`, `dht_q_out_<type>`, `dht_q_in_ignored`, `dht_q_in_dropped`, `dht_q_timeouts`. History points `fu`, `ft`, `fi`,
+  `qo`, `qi`.
+- Fix: the history now keeps `dpg` (dead torrents removed). It was sent since 5.2, but the packed history tiers dropped it, so the
+  *Dead torrents removed* chart stayed empty.
+
+## 5.6.1 — 2026-12-16
+
+Test fix only; the service behaves exactly as 5.6.0.
+- `tests/test_schedule.py`: the 5.6 re-scan intervals check used the last Store the file had opened instead of the first one
+  (the variable `st` had been reassigned earlier), so it compared torrents that were not the ones it had set up and failed. It
+  now keeps that Store as `st1`. The whole suite (every `tests/test_*.py` except `test_migration_perf.py`) passes.
+
+## 5.6.0 — 2026-12-16
+
+Probes stop waiting for nothing, a configurable BEP 51 node pool, a cap on get_peers hashes, re-scan intervals as settings and
+a smaller memory of unreachable peers. Each one has its own section in Admin → Settings. No data format change.
+- **Probe endings** (`pyengine/engine.py` `_fetch_idle`): in production more than 95 % of the metadata probes' slot time went to
+  probes that failed, most of them waiting the whole timeout (60 s) with nothing left to try. A metadata probe now searches the
+  DHT again *Search the DHT again after* (`relookup_s`, 20 s; was 30 s fixed) seconds from its start once every peer found was
+  tried, up to *DHT lookups per metadata probe* (`fetch_lookups`, 2), and then ends *End when nothing is left to try*
+  (`fetch_idle_end_s`, 5 s; 0 = wait for the timeout as before) seconds after its lookups are done and every peer was tried,
+  closed or refused. A PEX list, an announce or an incoming peer starts the wait again. Counted with its usual reason
+  (`fail_*`) and `probe_idle_end`; Analytics → *Peer connections* shows *Metadata probes ended early*. `probe_timeout` and
+  `nopeer_giveup` move to this section.
+- **BEP 51 node pool** (*BEP 51 sampling* section, with `sample_qps` and `bep51_buffer`): *DHT nodes kept for sampling*
+  (`bep51_nodes_max`, 30,000 in total, split among the workers; was fixed) and *Replace nodes after* (`bep51_rotate`, 3): when
+  the pool is full, an answering node whose last N answers brought no hash new to its worker is replaced by a new node (counter
+  `bep51_nodes_rotated`, live `bep51_nodes_stale`; 0 = never). In production the pool was full and no new node was tried.
+- **get_peers hashes** (`getpeers_share`, 1 = no limit): the hashes seen only in get_peers queries (~2 % get metadata, against ~8 %
+  for BEP 51 samples) take at most this share of the last 1000 metadata probes; the slots left go to the other queues or to
+  re-scans. Counter `getpeers_held`.
+- **Re-scan intervals** (`scan_alive_h` 6, `scan_weak_h` 12, `scan_quiet_h` 6, `scan_claimed_h` 12, `scan_dead_h` 72,
+  `scan_backoff_max_h` 72): were fixed; live (`records.set_intervals`, a new pass at once). `/api/stats` `analytics.checks.intervals_h`
+  carries the ones in force and the coverage card quotes them.
+- **Unreachable peers** (own section): addresses are kept as one int each (`peer_key`), ~120 bytes per entry instead of ~450; the
+  default of `dead_peers_max` rises to 200,000 (up to 2,000,000).
+- Settings `nodes_max` (worker cfg) is now `bep51_nodes_max`; new CLI options `--fetch-lookups`, `--relookup-s`,
+  `--fetch-idle-end-s`, `--bep51-nodes-max`, `--bep51-rotate`, `--getpeers-share`, `--scan-<state>-h`, `--scan-backoff-max-h`.
+
+## 5.5.0 — 2026-12-15
+
+Unreachable peers, trackers that refuse big scrapes, deleting trackers, and analytics over the last 30 days.
+- **Unreachable peers are remembered** (`pyengine/engine.py`): an address whose outgoing connection timed out, was refused or had
+  no route is skipped by every probe for *Skip unreachable peers for* minutes (`dead_peer_min`, 30, 0 = off), without spending a
+  connection attempt; *Unreachable peers remembered* (`dead_peers_max`, 60,000 in total, split among the workers, oldest
+  forgotten first; ~200 bytes each, memory only). Both live in Admin → Settings → Crawler; also `--dead-peer-min`,
+  `--dead-peers-max`. Counters `dead_peers_marked`, `dead_peer_skips`; live `dead_peers`; Analytics → *Peer connections*.
+- **Scrape packet size per tracker** (`scraper.py`, `pyengine/trackers.py` `BatchSize`): a tracker that answers a scrape of many
+  hashes with an error (e.g. "Exceeded maximum number of torrents in scrape request") gets half as many next time instead of
+  failing and resting; that size − 1 becomes its ceiling, and after 200 answers it tries a quarter more. Counter
+  `batch_scrape_shrunk`; Admin → Trackers shows *Per packet*.
+- **Delete trackers** in Admin → Trackers: a *Delete* button per row takes it out of the list and out of the table (then Save).
+- **Analytics over the last 30 days**, not since the first start or since a version: `stats.json` keeps a mark of the counters,
+  sources and traffic at the start of each UTC day (`days`) and the unique nodes/peers of each day (`hll_days`, 4 KiB HLLs);
+  `/api/stats` `analytics.window` = counters, sources, traffic, unique nodes/peers of the window, torrents indexed in the last
+  30 days, infohashes discovered/dropped, scans. The KPIs, the indexing breakdowns, *How infohashes are discovered*, *Dead
+  torrents*, *Peer connections*, the scan coverage note and the home page use them; *All-time record* is now *The last 30
+  days*. Until 5.5 has run 30 days the window starts at its first start and the web says "since <date>". Older versions ignore
+  the new keys.
+
+## 5.4.0 — 2026-12-15
+
+BEP 51 sampling learns which DHT nodes answer it. In production the own engine got ~1 answer per 20 `sample_infohashes`
+queries (libtorrent's sampling, before 5.0 on that server, ~1 in 2): most DHT nodes do not implement BEP 51, and every new
+node was asked up to 3 times, before the nodes that had answered (a new node was always "due" first).
+- Nodes that answered are asked first, again when their `interval` is over (≤ 6 h); three queries in a row without an
+  answer forget them.
+- A new node gets **one** query: no answer or a KRPC error answer (e.g. 204 "method unknown") forgets it. A query that never
+  left the machine (too many pending, socket closed) keeps its turn (`krpc.KRPCLocalError`; error answers are `KRPCRemoteError`).
+- New nodes are taken by client (the `v` of their DHT answers, e.g. "LT 2.0"; nodes a BEP 51 answer points to form their own
+  group): the client with the best answer rate first, 10 % of the new-node queries to any client so the rates stay current.
+- The nodes that answered (≤ 5000 per worker) are saved with the DHT state (`dht_own*.bin`, key `bep51`; older files still
+  read) and asked again within 5 minutes after a restart.
+- Analytics → *BEP 51 sampling* adds the nodes that answer and the new ones to try (live `bep51_nodes_answering`,
+  `bep51_nodes_new`); counters `bep51_nodes_found`, `bep51_unsupported`, `bep51_queries_known`, `bep51_queries_new`; the
+  60 s summary log lists answers per client (e.g. `LT 2.0 120/300`).
+
+## 5.3.0 — 2026-12-15
+
+Health re-scans could not pass ~500 at once, whatever the probe slots and the overdue backlog (seen in production: 7 workers,
+1400 re-scan slots, 262,000 overdue, ~450 re-scans running, each worker stuck around 360 of its 500 probes):
+- **Fix**: a pass over the catalogue lined up the 512 most overdue torrents, and a re-scan stays overdue until its result
+  arrives, so most of the list were re-scans already running, skipped by the coordinator. The Store now remembers the re-scans
+  it handed out and leaves them out of the next passes until their result, a defer, or 15 min (a worker that died).
+- **Settings** (Admin → Settings → Health scans, live): *Overdue re-scans picked per pass* (`rescan_batch`, 2048, 256–50,000;
+  was a fixed 512) and *Seconds between passes* (`rescan_refill_s`, 5, 1–60). Also `--rescan-batch`, `--rescan-refill-s`.
+- Analytics → Health scans shows the re-scans running and lined up, the batch, the gap and the last pass (duration, picked);
+  live figures `rescan_lined_up`, `rescan_out`, `rescan_batch`, `rescan_refill_s`, `rescan_pass_ms`, `rescan_pass_picked`.
+- The advisor suggests a bigger batch when re-scans stay below their target while every pass is used up (safe for auto-tune
+  while a pass takes < 500 ms).
+
 ## 5.2.1 — 2026-12-15
 
 - **Fix: the service did not start** (5.2.0): `compact.requested()` and `compact.last_report()` had been deleted by mistake, so

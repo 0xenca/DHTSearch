@@ -68,10 +68,10 @@ CI (`.github/workflows/tests.yml`) installs `requirements.txt` and runs every `t
 | `colstore.py` | `COLUMNS`: hot fields as numpy arrays per document id; `state.bin` checkpoint (mmap copy-on-write; missing columns load as zeros) |
 | `slots.py` | `health.bin`: 1 KiB slot per torrent = last 40 history entries + latest per-tracker breakdown (`Breakdowns.head()` reads only at/cs/cp/ci) |
 | `packing.py` | Struct packing of history (`hh`) and breakdown (`hd`) |
-| `records.py` | Health rules for one torrent as a dict: `STATES`, `REFRESH_INTERVAL`, `health_state`, `apply_health`, confirmed figures |
+| `records.py` | Health rules for one torrent as a dict: `STATES`, `REFRESH_INTERVAL` (+ `set_intervals`/`intervals_h`, 5.6 settings), `health_state`, `apply_health`, confirmed figures |
 | `search.py` | Query parser/operators, filters, sorting, ranking, facets, related; works on whole columns |
 | `segindex.py` | Log-structured inverted index on disk (`data/index/`) |
-| `stats.py` | Persistent counters, history tiers (`raw` 10 s · 24 h, `m5` 5 min · 30 d), HyperLogLog, uptime runs / 30-day availability |
+| `stats.py` | Persistent counters, history tiers (`raw` 10 s · 24 h, `m5` 5 min · 30 d), HyperLogLog, uptime runs / 30-day availability, last-30-days totals (`window_30d`, 5.5) |
 | `admin.py`, `hiderules.py`, `aimod.py`, `peers.py` | Admin panel API (opened with Ctrl+Alt+A or `/#admin`) (incl. `/config`, `/config/reset`, `/password`, `/restart`, `/trackers`, `/trackers/test`; `restart_soon()` shared with the automatic compaction), hide rules, AI moderation (local llama.cpp model), peers per torrent |
 | `settings.py` | Panel settings: `SPEC` (type, range, group, apply, env, CLI dest), `check`/`consistency_problem`/`password_problem` (problems as values; the admin API returns these, never `str(exception)`) wrapped by `validate`/`check_consistency`/`set_password` (raise), `settings.json`, password hash, auto-tune log, `Manager` (effective values, live apply, update/reset, describe) |
 | `advisor.py` | Suggestions, forecast, scaling table and auto-tune from a snapshot dict (pure functions + `Advisor.tick` called by the memory guard thread) |
@@ -121,6 +121,11 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
 - Scan visibility: `checked_at` = last scan, `store.due()` = next; search results carry `checked_at`/`next_check_at`;
   `checked:24h|week|old|never|overdue` filter + facet; analytics `checks` = buckets, state × freshness matrix, coverage
   (ok / soon / overdue / never); counters `health_checks`, `health_checks_reached`; history points `chk` and `overdue`.
+- Intervals are settings (5.6, group *Re-scan intervals*): `scan_alive_h` 6, `scan_weak_h` 12, `scan_quiet_h` 6, `scan_claimed_h` 12,
+  `scan_dead_h` 72, `scan_backoff_max_h` 72 (live, hook `store` → `Store.set_intervals` → `records.set_intervals`, which mutates
+  `REFRESH_INTERVAL` in place and sets `records.BACKOFF_MAX`; `store.due` reads `records.BACKOFF_MAX` at call time: never import it
+  by value). `app.main` applies them at start (`SCAN_KEYS`). `analytics.checks.intervals_h`; UI texts read it (no fixed "6 h" in UI).
+  The numbers in this section are the defaults.
 - Torrent page / API history: only the last 30 days of `hh` (`TORRENT_HISTORY_DAYS` in `app.py`); 6th field of an entry = `cs`.
 
 ## Re-scan scheduling (4.6)
@@ -129,19 +134,34 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   `store._apply`). `records.state_interval(state, miss)`: claimed/quiet (`BACKOFF_STATES`) ×2 per miss above 1, ≤ `BACKOFF_MAX` 3 d.
   `records.refresh_due_at` and the vectorized `store.due()` must stay identical (`tests/test_schedule.py` checks it).
   Scan base = `checked_at`, else `health_at` (`records.scan_base`): the batch scrape updates `health_at` but must never postpone scans.
+- Re-scan supply (5.3): `_due_refill` lines up the `rescan_batch` (2048) most overdue docs, at most one pass per `rescan_refill_s` (5 s);
+  `next_refresh` records the doc in `_due_out` {doc: handed_at} and passes leave those out (`_out_docs`, sorted array + `np.isin`) until
+  `update_health`, `defer_refresh` or `RESCAN_OUT_TTL` 900 s (≤ `RESCAN_OUT_MAX`). Running ones still count in `overdue_n`. Settings
+  `rescan_batch`/`rescan_refill_s` (live → `Store.set_rescan`, which also starts the next pass at once; CLI `--rescan-batch`,
+  `--rescan-refill-s`; no `TS_*`). Live (`rescan_stats()`, added by `ShardedCrawler._fill` and the demo): `rescan_lined_up`,
+  `rescan_out`, `rescan_batch`, `rescan_refill_s`, `rescan_pass_ms`, `rescan_pass_picked`. Advisor `rescan_batch` ×2 when running <
+  80 % of the target, the last pass was full and is used up, ≥ 2 % overdue for 24 h (safe while a pass < 500 ms). Before 5.3: 512
+  fixed and running ones kept in the list → re-scans capped below ~512.
 - `store.scan_priority(docs, now)` = (now − due) / interval, +1 when `ann_at > checked_at`, ≥ `ANNOUNCE_MIN_GAP` 1 h since the scan
-  and not alive/weak. `_due_refill` keeps the top 512 and counts `overdue_n`; `ann_at` is set in `add_hash` (indexed, src announce).
+  and not alive/weak. `_due_refill` keeps the top `rescan_batch` and counts `overdue_n`; `ann_at` is set in `add_hash` (indexed, src announce).
 - Coordinator (`ShardedCrawler`): re-scan target = `max_probes_now()` × `records.adaptive_share(refresh_share, refresh_share_max, overdue_n, live_count)`
   (base at ≤ 2 % overdue, max at ≥ 20 %); `max_probes_now` = max_probes × mem_factor × brake.factor. Re-scans connect to
   `shards.known_peers` (announcers or seeders seen < 24 h, ≤ `KNOWN_CONNECT_MAX` 8). Fetch timeout = engine `probe_timeout_now` (1.5 × p95
   of the last 400 successes, 30 s … `--probe-timeout`, fixed until 100; the coordinator shows the workers' mean). Failures:
   `fail_nopeers` / `fail_noconnect` / `fail_nometa`.
+- get_peers hashes (5.6, setting `getpeers_share`, group *get_peers hashes*, live via hook `store`): `Store.next_pending` skips the
+  `getpeers` queue (counter `getpeers_held`) while it had ≥ that share of the last `GETPEERS_WINDOW` 1000 fetch starts (`_starts` deque
+  of bools + `_starts_gp`, `_note_start`); 1 = no limit, 0 = never. The coordinator's `_fill` then gives the slot to a re-scan.
 - Batch scrape (`scraper.py`): `store.prescrape_candidates` marks `HashState.ps` = 1 (asked), `prescrape_result` sets 2 and enqueues in
   `prio`; `store.light_candidates` walks the catalogue with a cursor (≤ 4 chunks per call, one lap at most, rests 5 min after an
   empty lap); `store.update_light` → `_apply_light` (claims, health_at, src; never history, confirmed figures or checked_at).
   5.2: a tracker that fails `FAIL_REST` 3 times rests `FAIL_STEPS` 10 min → 1 h → 6 h (also `pyengine/trackers.py`), one answer resets it;
   `answered(now)` gates scrapes, `healthy(now)` (answer < `HEALTHY_S` 24 h) feeds `set_magnet_trackers(healthy=)` from `snapshot()`;
-  `refresh_trackers()` re-reads the list at once (live setting); snapshot rows carry `rest_until`, `ok_at`, `answering`, `since`.
+  `refresh_trackers()` re-reads the list at once (live setting); snapshot rows carry `rest_until`, `ok_at`, `answering`, `since`, `batch`.
+  5.5: packet size per tracker = `pyengine.trackers.BatchSize` (also the engine `Client`, `batch(url)`, `_flush_scrapes` chunks per
+  tracker): an error answer (`scraper.ErrorAnswer` / `trackers.TrackerAnswer`, BEP 15 action 3) to a scrape of `asked` > `BATCH_MIN` 8
+  hashes → n = asked // 2, cap = asked − 1, NOT a failure (no rest; `err` + `last_error`, counter `batch_scrape_shrunk`); after
+  `BATCH_GROW` 200 full answers n += n // 4 ≤ cap. Memory only.
 - `checks.demand_per_h` (Σ 3600 / interval), `rate_per_h`, `light_scans` in analytics; live: `refresh_share_now`, `refresh_target`,
   `max_probes_now`, `probe_timeout_now`, `cpu`, `cpu_pct`, `cpu_cores`, `loop_ms`, `cpu_brake`, `batch_scrape`.
 - Installer sizing (`detect_cores`, `suggest_sizing`, `in_range` between the `# --- sizing` markers, tested by
@@ -153,6 +173,16 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
 - History gauges include `cpu`, `cpu_cores`, `loop_ms` (4.6); Indexing cards "Metadata success by queue", "Time until the metadata
   arrived", "Why probes end without metadata" read cumulative counters (`probes_X`, `metadata_ok_X`, `meta_t_*`, `fail_*`).
 - History ranges are capped at 30 days (`stats.HISTORY_MAX`); the UI range buttons go 15 min … 30 d.
+- **Totals are of the last 30 days (5.5), never "since the start" or "since version X"** in the UI: `Stats.days` (stats.json key
+  `days`) = a mark `{t, c: counters, s: sources, rx, tx}` at the first tick of each UTC day (`_roll_day`, from `tick()`; first one at the
+  first start of 5.5; kept ≥ now − 31 d) and `Stats.day_hll` (key `hll_days`, {day number: [nodes, peers]} HLL p=`DAY_HLL_P` 12, the
+  last `WINDOW_DAYS` 30; `note_node`/`note_peer` hash once (`_hash64`) into the lifetime and today's HLL). `window_30d(now)` (cached
+  30 s) = counters/sources minus the oldest mark with t ≥ now − 30 d (negatives dropped), traffic, `HLL.union` of the daily HLLs;
+  `from`/`days` say where it starts. `Store.analytics()["window"]`: counters, sources (list), rx/tx, nodes_seen/peers_seen, `indexed`
+  (live docs with indexed_at in the last 30 d, from the columns), hashes_discovered/dropped, checks, light_scans. `stats.js`:
+  `win(a)`, `wc(a)` (falls back to lifetime `counters` when an old server has no window), `winText(a)` ("last 30 days" or "since
+  <date>"); a new analytics figure built on counters uses `wc(a)`. The demo inserts a mark 30 days back. Lifetime `counters`,
+  `sources`, `life.*` stay in the API (advisor, tools).
 - `life.runs` = `[[start, end], …]` ranges the service was running (a gap > `RUN_GAP` 120 s is a stop), pruned to 30 days;
   `runs_since` marks since when they are known (rebuilt from `m5`/`raw` history the first time). `uptime_30d()` gives
   `availability_30d`, `uptime_30d`, `window_30d`, `downtimes_30d`, `outages_30d`; the running session's range reaches "now".
@@ -167,6 +197,12 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   duplicates, not empty, ≤ `TRACKERS_MAX` 40; problems as values). `probe_trackers` (bool, live, no `TS_*`: not an installer question),
   `compact_auto_pct` (0–90, default 10) and `compact_hour` (0–23, default 4) are panel-only (dest None, `DEFAULTS`). The tracker list
   source: panel > `--tracker` > `data/trackers.txt` > `DEFAULT_TRACKERS` (resolved in `app.main` before `unit_values`).
+- Groups = the sections (`fieldset.setgroup`) of Admin → Settings, in SPEC order. The user wants **each improvement in its own
+  section** (5.6): *Probe endings*, *Unreachable peers*, *Re-scan intervals*, *BEP 51 sampling*, *get_peers hashes*, 5.7: *Peer
+  connections*, *DHT node*, 5.8: *Unresponsive DHT nodes*, *DHT lookups*, 5.9: *Worker balance* (constants `PE`, `UP`, `RI`, `B5`,
+  `GP`, `PC`, `DN`, `BN`, `LK`, `WB`; `tests/test_settings.py` checks the members). Engine
+  keys passed as they are: `app.ENGINE_KEYS` (numbers, clamped to SPEC) and `app.CHOICE_KEYS` (str in `settings.CHOICES`, else the
+  first choice). A str setting with `CHOICES` is a `<select>` in the panel (`describe()` → `choices`).
 - Apply: `live` via `Manager.apply_live` (crawler `apply_setting`, store `queue_max`, guard budget, `scraper_pps` hook; `trackers` →
   `set_magnet_trackers(configured=)` + crawler (cfg message to every worker) + hook `scraper` `refresh_trackers()`),
   `restart` (pending until restart; `/api/admin/restart` only under systemd: SIGUSR1 → exit 75 → `Restart=on-failure`),
@@ -189,7 +225,8 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   `settings.json` skipped silently (`engine`).
 - Processes use the **spawn** context + `Pipe`. Workers never import the Store or numpy. Worker i: port `port + i`, `state_file`
   `dht_state-i.bin` (worker 0: `dht_state.bin`; the engine stores `dht_own…`), `SPLIT_KEYS` (`connection_speed`, `connections_limit`,
-  `sample_qps`, `max_probes`) split /N. BEP 51 nodes sharded by `node_shard` = `crc32(addr) % N` (engine `_add_node`); seed nodes sent
+  `sample_qps`, `max_probes`, `dead_peers_max`, `dht_in_qps`, `dht_bad_max`) split /N (5.9: `BALANCE_KEYS` `max_probes`,
+  `connection_speed`, `connections_limit` split by the CPU weights instead, see CPU balance). BEP 51 nodes sharded by `node_shard` = `crc32(addr) % N` (engine `_add_node`); seed nodes sent
   sharded at spawn.
 - **Engine contract** (what a worker runs: `shards.ENGINE` = `pyengine.engine:OwnEngine`, or cfg `engine_class` "module:Class" in
   tests): `Engine(store, cfg)` with `run`, `stop`, `_start_job(ih, kind)`, `jobs`, `live`, `tracker_stats`, `brake`, `apply_setting`,
@@ -214,9 +251,18 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
 - Sizing per worker (bash `suggest_sizing CORES MEM [W]`, `auto_workers CORES MEM`; Python `advisor.suggest_sizing(cores, budget, workers)`):
   probes `clamp(125·cores, 150, 600·W)` ≤ budget, attempts/s `clamp(40·cores, 30, 300·W)`, connections `clamp(3·budget, 3000, 6000·W)`.
   `install.sh` validates the DHT range (≤ 65535, not the web/AI port, UDP free) and opens it (ufw `a:b`, firewalld `a-b`).
+- CPU balance (5.9, settings group *Worker balance* `WB`, live, coordinator only: `ShardedCrawler.apply_setting` returns early for
+  `cpu_balance`/`cpu_balance_min`): `Worker.weight` (1 = even), `_balance(now)` every `LIVE_S` adds `w.live["cpu"]` to
+  `cpu_sum`/`cpu_n`; every `cpu_balance_min` × 60 s `balance_weights(weights, mean cpu)` (pure: > `BALANCE_TOL` 10 % above the
+  mean ×(1 − `BALANCE_STEP`), below ×(1 + step), scaled to average 1, in [`BALANCE_MIN` 0.25, `BALANCE_MAX` 2.5]); skipped while a
+  worker has no reading or all are < `BALANCE_MIN_CPU` 10 %. `_set_weights` sends every alive worker `cfg` with `_share(key)` =
+  `weighted_split(total, weights, i)` (equal weights = `split`, same numbers as before) for `BALANCE_KEYS`; `_fill` caps use
+  `weighted_split(maxp, alive weights)`; `_spawn` sends the weighted cfg when weights are not all 1. Off or n = 1 → weights 1
+  again. Counter `cpu_balance_steps`, live `cpu_balance`, worker rows `share`. CLI `--no-cpu-balance` (dest `cpu_balance`),
+  `--cpu-balance-min`, both in `ccfg`.
 - Tests: `tests/test_shards.py` runs 3 real worker processes with `tests/fake_engine.py` (ports 7000–7002, no network).
-- Memory (4.10): `worker_cfg` adds the shared caps (`SHARED_CAPS`: `nodes_max` 30 000, `dht_max_torrents` 1000, split /N with
-  minimums) and `lru_max` (`LRU_MAX // N`, ≥ `LRU_MIN`); `_LRU` keys are 20 bytes.
+- Memory (4.10): `worker_cfg` adds the shared caps (`SHARED_CAPS`: `bep51_nodes_max` 30 000 (a setting since 5.6; was cfg
+  `nodes_max`), `dht_max_torrents` 1000, split /N with minimums; `ShardedCrawler.apply_setting` splits a live SHARED_CAPS key the same way) and `lru_max` (`LRU_MAX // N`, ≥ `LRU_MIN`); `_LRU` keys are 20 bytes.
   `Link.tick` drops `hp`/`peers.known` once a probe started; a `mem` level ≥ 1 makes the worker `gc.collect()` + `trim()`.
   Telemetry `live.diag` = `mem_diag(eng, store, link)` (+ engine `mem_diag()`), logged every `DIAG_S` 600 s as `w<i> … memory:`.
   Recycling: `set_memory_budget` (called by `MemGuard.check` with the effective budget) → `worker_cap_mb` = (budget ×
@@ -259,7 +305,12 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   `dht:bep33` entry, `_report` takes the max with it and src "scrape" when trackers or BEP 33 answered. Counters `bep33_replies`,
   `bep33_probes`. Server side: `_store(..., seed=)` keeps a seed as a negative time, `announce_peer` reads `seed`, get_peers with
   `scrape=1` and values answers `_filters(ih)`. Advisor warns when `bep33_replies` stays 0 (uptime > 1 h, ≥ 100 scans/h).
-  `nopeer_giveup`, `_fail_reason`, `meta_t_*`, one re-lookup after `RELOOKUP_S` without candidates.
+  `nopeer_giveup`, `_fail_reason`, `meta_t_*`.
+  Probe endings (5.6, `_fetch_idle`, fetch without metadata): "idle" = nothing queued, `open == 0`, no live session (`Job.active`:
+  added in `on_connected`, removed in `on_closed`; incoming sessions do not count in `open`), no fetcher, lookup task done. Idle with
+  `lookups < fetch_lookups` (2) → `_lookup` again once `now − started ≥ relookup_s` (20; `RELOOKUP_S` is only the default); idle with
+  all lookups done → `Job.idle_at`, and after `fetch_idle_end_s` (5; 0 = off) the probe fails with `_fail_reason` + counter
+  `probe_idle_end`. Not idle → `idle_at = 0`. In production > 95 % of fetch slot time went to probes waiting their 60 s timeout.
   Peers are keyed by (ip, port); `cs` = seeders, `cp` = reached − seeders, `ci` = reached (distinct during the probe). Roles are decided
   at the end (`Session.seeder(num_pieces)`: have_all, full bitfield, lazy bitfield + have; without num_pieces `looks_seed_bits`).
   Re-scans get `num_pieces` from the coordinator; `Job.meta_known()` (metadata, or a re-scan with num_pieces) → no metadata fetch and
@@ -270,9 +321,21 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   PEX (`Job.on_pex`: ≤ `PEX_MAX` 200 per probe, `pex_msgs`/`pex_peers`/`pex_connects`, `P` src x; `peers.py` `_SRC_BITS` x = 8).
 - DHT node: answers queries (rate cap `IN_QPS_MAX`), stores announced peers (≤ 2000 torrents × 100), token = sha1(secret+ip)[:8]
   rotated 5 min (HMAC-SHA256 since 4.10.2; MSE keeps SHA-1: the protocol mandates it); events `dht_get_peers` → add_hash get_peers, `dht_announce` → add_hash announce + note_peer + `P` src a,
-  `dht_node` → `_add_node` (sharded with `node_shard`), `dht_query_in` (unsolicited = incoming), `dht_external_ip` (10 DISTINCT
-  voters; then BEP 42 id and table rebuild). `krpc.datagram_received`: non-"d" datagrams that `utp.is_utp` go to `node.utp`.
-  Incoming (`live.incoming_connections`) = TCP in + uTP in + unsolicited DHT queries.
+  `dht_node(addr, nid, v)` → `_add_node(addr, client_tag(v))` (sharded with `node_shard`), `dht_query_in` (unsolicited = incoming),
+  `dht_external_ip` (10 DISTINCT voters; then BEP 42 id and table rebuild). `krpc.datagram_received`: non-"d" datagrams that
+  `utp.is_utp` go to `node.utp`. Incoming (`live.incoming_connections`) = TCP in + uTP in + unsolicited DHT queries.
+  Query failures: `KRPCRemoteError` (error answer), `KRPCLocalError` (busy/closed: says nothing about the node), else `KRPCError` (timeout).
+- BEP 51 sampling (5.4, `_sample_nodes`/`_on_samples`): `known_nodes` addr → [due, fails, tag, answered, stale]; answering nodes in
+  `node_heap` (asked first when due at their `interval`, forgotten after `NODE_MAX_FAILS` 3 misses); new nodes in `fresh` {tag: deque}
+  get ONE query (timeout or error answer → `_forget_node`; local error → back to the front); `_next_fresh` picks the tag with the best
+  `(answered+1)/(asked+2)` (`tag_stats`), `BEP51_EXPLORE` 10 % random; tags `client_tag(v)` ("LT 2.0", "?" none, "~" named by a BEP 51
+  answer, "*" beyond `BEP51_TAGS_MAX` 64). Answering nodes (≤ `BEP51_SAVED` 5000) saved in `dht_own*.bin` key `bep51` (6-byte addrs),
+  `_restore_answering` due within 5 min. Live `bep51_nodes_answering`, `bep51_nodes_new`, `bep51_nodes_due` (summed by the coordinator);
+  counters `bep51_nodes_found`, `bep51_unsupported`, `bep51_queries_known`/`_new`; the 60 s log lists `bep51_clients()`.
+  5.6: pool = cfg `bep51_nodes_max` (`_nodes_max`). `stale` = answers in a row whose samples were all old to the worker (`add_hash`
+  returned False: `RemoteStore` LRU past the 2nd sighting); ≥ cfg `bep51_rotate` (3, 0 = off) → `stale_nodes`. A full pool
+  `_add_node` → `_make_room` forgets one stale node (`bep51_nodes_rotated`) for the new one; `_maintain` looks for new nodes while
+  any are stale. Live `bep51_nodes_stale` (summed), `mem_diag` `bep51_stale`.
 - uTP (`utp.py`, 5.0): header `>BBHIIIHH`, initiator recv_id r / send_id r+1, SYN seq 1, acceptor random seq; STATE does not use a seq.
   `UtpConn` is its own reader/writer (`read`, `write`, `drain`, `close`, `abort`, `get_extra_info`, `kind = "utp"`). LEDBAT cwnd
   (100 ms target), RFC 6298 RTO, fast retransmit after dup acks (early retransmit with few packets), NewReno partial-ack resend while
@@ -287,11 +350,57 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   `conn_<utp|tcp>_<ok|fail>` (outgoing), live `<kind>_ok`. `Stream.read_exactly` is safe to time out and retry (partial data stays buffered).
   `Stream.write` drops writes when the writer `is_closing()` (5.2.1: asyncio logs every write to a lost TCP transport) and never
   raises: `Job.meta_released` calls `_maybe_fetch` on OTHER sessions; a lost session ends at its next read.
-- Analytics card `conns` (`connsTable`): uTP/TCP ok/fail, incoming (TCP, uTP), PEX, scans reached/seeded, seeders per scan,
-  fail_noconnect share. Engine `_stats`: `incoming_utp`, `utp_conns`, `utp_half_open`, `utp_retransmits`, `utp_syn_rejected`.
-- Tests: `tests/test_utp.py` (two Muxes on 127.0.0.1, lossy/reordering sendto, windows, FIN/linger, RESET, incoming limits, SYN
+- Peer connections (5.7, settings group *Peer connections*, live, no `TS_*`): `peer_transport` both|utp|tcp → `OwnEngine._transport()`
+  = (mux or None, use_tcp) (cfg `utp` False still = TCP only); `tcp_after_s` (0–5, default `peerwire.UTP_HEADSTART` 1) → `connect(...,
+  tcp_after, use_tcp)` → `_open`: uTP alone `tcp_after` s, then TCP joins (`job.note("conn_tcp_joined")`); `use_tcp=False` never opens TCP
+  (uTP failure = the session's failure). `encryption` prefer|plain|require (cfg existed; now a setting): a plain retry after a refused
+  MSE = `job.note("conn_mse_retry")`. peerwire `_note(job, key)` calls `job.note` only when the job has it (SimpleJob has none).
+- Connection counters (5.7, store counters → 30-day window): `Job.on_closed` for outgoing sessions without a handshake:
+  `conn_hs_fail` (transport opened), `conn_cancelled` (no error: the probe ended while connecting), else `conn_fail_<fail_kind(error)>`
+  timeout|refused|unreach|other; `Job.on_connected` → `hs_<in|out>_<mse|plain>`; `_on_incoming` → `incoming_tcp`.
+- DHT node (5.7, group *DHT node*, live): `dht_full_nodes` (0–16, default 16 = all): `_apply_dht` (at start and on the setting) sets
+  `node.read_only = worker_index >= dht_full_nodes` and `node.in_qps_max` = cfg `dht_in_qps` (SPLIT_KEYS total, default 6000; was
+  `IN_QPS_MAX` 3000 per node). krpc read-only (BEP 43): queries carry top-level `ro: 1`; incoming queries counted (`q_in_*`,
+  `ignored`), `query_in` and the `get_peers` event still fire, no answer. Any node skips `table.add` for `ro` at the top level or in
+  `a`. `q_in_<name>` keys are bounded (`krpc.Q_TYPES`, else `other`). `_dht_counters` (from `_stats`) adds node.stats deltas to the
+  store: `dht_q_in_<type>`, `dht_q_out_<type>`, `dht_q_in_ignored`, `dht_q_in_dropped`, `dht_q_timeouts` (`DHT_OTHER`). Live
+  `dht_read_only` (worker row `dht_ro`, coordinator `dht_read_only_nodes`); `ShardedCrawler.snapshot` adds `peer_transport`,
+  `tcp_after_s`, `encryption` for the UI.
+- Silent DHT nodes (5.8, group *Unresponsive DHT nodes*, live): `krpc.Node.bad` {`krpc.addr_key(ip, port)` (= engine `peer_key`):
+  when, int s} oldest first; `_timeout` of a query NOT cancelled → `table.fail` + `mark_bad` (counter `bad_marked`); a cancelled one
+  (its lookup ended) only counts `cancelled` (before 5.8 it counted as a timeout); `_on_reply` from the address pops it. `lookup`
+  moves bad candidates of the K best into `failed` without a query (`bad_skipped`) and recomputes the best (so a lookup does not end
+  just because its best were all silent). `bad_ttl` = cfg `dht_bad_min` × 60 (0 = off: `prune_bad` clears, nothing marked),
+  `bad_max` = cfg `dht_bad_max` (SPLIT_KEYS total), set by `_apply_dht`; `prune_bad` every 2 s with `_prune_dead`. Live / `mem_diag`
+  `dht_bad` (summed). `node.query` itself never consults `bad` (pings and BEP 51 sampling still go).
+- DHT lookups (5.8, group *DHT lookups*, live): `lookup(..., enough=)` ends once `enough` nodes answered with global peers (counter
+  `lookup_early`; running queries are cancelled by the `finally`); `_lookup` passes cfg `lookup_enough` (default `LOOKUP_ENOUGH` 3)
+  for `kind == "fetch"` only, 0 for re-scans. Store counters via `DHT_OTHER`: `dht_q_cancelled`, `dht_bad_marked`,
+  `dht_q_skipped_bad`, `dht_lookups_early` (shown in `dhtCard`; skipped queries are not in `qo`: never sent).
+- Analytics section **Connections** (5.7, `stats.js` sec `conn`): `flows` (line, unit `s`: history `fu`/`ft`/`qo`/`qi` from
+  `shards.flow_counts`, also `fi`), `transport` (`transportCard`), `outcomes` (`outcomeRows`), `hsenc` (`handshakeRows`), `dhtq`
+  (`dhtCard`), `peers` (moved from Network), `conns` (`connsTable`: PEX, BEP 33, scans reached/seeded, seeders per scan,
+  fail_noconnect share, probes ended early, get_peers held; 30-day counters). **A new history key must be in `stats.GAUGES` or
+  `stats.CUMULATIVE`**: the packed tiers keep only `FIELDS` (5.7 found `dpg` dropped since 5.2).
+- Unreachable peers (5.5): `OwnEngine.dead_peers` {`peer_key(ip, port)`: when it failed, int s} in insertion order (re-mark = pop +
+  insert). 5.6: one int per address (packed IP << 16 | port; an IP that does not parse is not marked) ≈ 120 B instead of ~450 B with
+  tuple keys; `mark_dead`/`is_dead` still take (ip, port).
+  `Job.on_closed` → `mark_dead` when the outgoing session never connected and `dead_error(s.error)` (peerwire "connect: Timeout…",
+  or `[Errno n]` in `DEAD_ERRNOS` = ECONNREFUSED, EHOSTUNREACH; not EMFILE/ENETUNREACH, not incoming). `_connect_round` pops until an
+  address not tried and not `is_dead` (dead → `job.tried`, counter `dead_peer_skips`, no token; it stays in `cand`, so the failure
+  is `fail_noconnect`). TTL = cfg `dead_peer_min` × 60 (0 = off: nothing marked, `_prune_dead` clears), checked on lookup and pruned
+  from the old end every 2 s; cap = cfg `dead_peers_max` (in `SPLIT_KEYS`: a total). Counters `dead_peers_marked`, `dead_peer_skips`
+  (store counters: persistent, in the 30-day window); live and `mem_diag` `dead_peers` (summed in `_aggregate`). Settings rows in
+  group *Unreachable peers* (live, no `TS_*`; `dead_peers_max` default 200 000 since 5.6, ≤ 2 000 000), CLI `--dead-peer-min`, `--dead-peers-max`, both in `ccfg` and the demo `dcfg`. Engine `_stats`: `incoming_utp`, `utp_conns`, `utp_half_open`, `utp_retransmits`, `utp_syn_rejected`.
+- Tests: `tests/test_pyengine.py` `_dead_peers()` (no network: errors, TTL, cap, skip without an attempt, off at 0; 5.7: session
+  endings counted, `_transport()` modes, `_apply_dht`, `_dht_counters`, `flow_counts`; 5.8: silent nodes TTL/cap/off and their
+  counters), read-only node case and (5.8) `silent_and_enough_case` (mute socket skipped without a query, early end with
+  `alpha=1`, an answer forgets a node) in `_protocols`,
+  `tests/test_utp.py` (5.7: uTP only / TCP only / TCP joining noted / plain retry noted), `_probe_endings()`
+  (relookup, idle end, live sessions keep a probe, 0 = off), `_bep51_rotation()` (pool size, stale nodes replaced, off at 0);
+  `tests/test_utp.py` (two Muxes on 127.0.0.1, lossy/reordering sendto, windows, FIN/linger, RESET, incoming limits, SYN
   timeout, peerwire race), `tests/test_pyengine.py` (localhost only: fake seeders (TCP and/or uTP, PEX), fake UDP tracker, extra DHT
-  nodes, engine thread with a `RemoteStore` (fetch, re-scan, PEX over uTP with num_pieces, incoming TCP and uTP), and a
+  nodes, BEP 51 sampling without network (`_bep51_sampling`), engine thread with a `RemoteStore` (fetch, re-scan, PEX over uTP with num_pieces, incoming TCP and uTP), and a
   `ShardedCrawler` + real Store finding the seeder through the DHT). `--selftest` runs `pyengine.selftest.run()`.
 
 ## Dead-torrent purge, tombstones and compaction (4.12, 5.2)
@@ -356,12 +465,14 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   keeping scroll and open cards and never while typing; analytics `loadStats`; torrent page repaints only the health cards;
   admin `window.onAdminRefresh`). Nothing else may poll on a timer.
 - Analytics: `SECTIONS` + `DEFS` in `stats.js`, cards built once (`makeCard`, `#card-<id>`) and repainted in place (not while
-  hovered); kinds: line, bars, top, life, coverage, matrix, workers, conns, dead (5.2: `deaths` line of `dpg`, `dead` = `deadTable`).
+  hovered); kinds: line, bars, top, life (5.5: *The last 30 days*, was *All-time record*), coverage, matrix, workers, conns, dead
+  (5.2: `deaths` line of `dpg`, `dead` = `deadTable`), transport, dhtq (5.7). Rate units `UNIT` d/h/m/s. Totals come from `analytics.window` (see Analytics and uptime).
   Range in `#range`, prefs in `localStorage.prefs`.
 - Admin console (`admin.js`): `.console` = side nav (`SUBTABS`, `localStorage.admSub`, `aria-selected`) + one `.console__pane`
   per section; only the visible one loads/refreshes; settings refresh is skipped while the form has unsaved edits (`CFG.dirty`).
   Settings: one `fieldset.setgroup` per group in `.setgrid`, rows `.setting`; a `list` setting shows a link to its own tab.
-  Trackers tab (5.2): `buildTrackers`/`loadTrackers`/`renderTrackers`, state `TRK = {data, draft, dirty, tests}`; saves through
+  Trackers tab (5.2): `buildTrackers`/`loadTrackers`/`renderTrackers`, state `TRK = {data, draft, dirty, tests, deleted}` (5.5: a
+  *Delete* button per row removes the URL from `draft` and hides the row via `deleted` until reload/Discard; column *Per packet*); saves through
   `/api/admin/config` `{changes: {trackers}}`, "Back to the unit's list" = `/config/reset`; refresh skipped while `TRK.dirty`.
 - Torrent page (5.2): `api()` errors carry `e.data` (JSON body); a 410 with `gone` → `renderGone(g)` (dates, Find similar via
   `similarQuery`); `rec.revived` → a "Back after N days" alert.

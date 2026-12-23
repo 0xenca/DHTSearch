@@ -44,7 +44,7 @@ FILL_S = 0.1                    # how often the coordinator hands out probes
 LRU_MAX = 200_000               # hashes ALL workers remember having sent (split /N; repeats beyond the 2nd are only counted)
 LRU_MIN = 20_000
 # Totals shared by the workers (each gets 1/N, at least the minimum): what a single process would keep, not N times it.
-SHARED_CAPS = {"nodes_max": (30_000, 2_000),             # DHT nodes known for BEP 51 sampling
+SHARED_CAPS = {"bep51_nodes_max": (30_000, 2_000),       # DHT nodes known for BEP 51 sampling (setting, 5.6)
                "dht_max_torrents": (1000, 200)}          # torrents our DHT node stores peers for (others' announces)
 RESTART_MIN, RESTART_MAX = 5, 300
 STOP_WAIT = 60
@@ -61,7 +61,15 @@ TRIM_S = 60                     # every worker: gc + malloc_trim this often (4.1
 TREND_S = 60                    # coordinator: one (memory, finished probes) sample per worker this often…
 TREND_N = 61                    # …kept for an hour: growth per hour (`mb_h`) and KB kept per finished probe
 TREND_MIN_S = 600               # no growth figure before 10 min of samples (start-up fills caches)
-SPLIT_KEYS = ("connection_speed", "connections_limit", "sample_qps", "max_probes")   # totals divided among the workers
+SPLIT_KEYS = ("connection_speed", "connections_limit", "sample_qps", "max_probes", "dead_peers_max",
+              "dht_in_qps", "dht_bad_max")         # totals divided among the workers
+# 5.9: CPU balance. Every cpu_balance_min minutes the coordinator compares the workers' mean CPU and moves probes (and their
+# connection budget) a step away from the busiest: the worker with the full DHT node does extra work answering other nodes
+BALANCE_KEYS = ("max_probes", "connection_speed", "connections_limit")   # split by the workers' weights, not evenly
+BALANCE_STEP = 0.10             # one step: a worker's weight ×0.9 or ×1.1…
+BALANCE_TOL = 0.10              # …only when its CPU is more than 10 % above / below the mean
+BALANCE_MIN, BALANCE_MAX = 0.25, 2.5    # weights stay in this range (1 = an even share)
+BALANCE_MIN_CPU = 10.0          # % of a core: below it nothing is worth balancing
 ENGINE = "pyengine.engine:OwnEngine"   # cfg "engine_class" ("module:Class") replaces it in tests (tests/fake_engine.py)
 KNOWN_CONNECT_AGE = 86400       # a re-scan connects straight to announcers/seeders seen in the last 24 h…
 KNOWN_CONNECT_MAX = 8           # …at most this many
@@ -85,6 +93,35 @@ def split(total, n, i):
     """Share i of n of an integer total (the first ones get the remainder)."""
     total, n = int(total), max(int(n), 1)
     return total // n + (1 if i < total % n else 0)
+
+
+def weighted_split(total, weights, i):
+    """Share i of a total split by weights (5.9). Equal weights = split(): the same numbers as before 5.9."""
+    n = len(weights)
+    if n == 0:
+        return 0
+    if all(w == weights[0] for w in weights):
+        return split(total, n, i) if isinstance(total, int) else round(float(total) / n, 3)
+    tot = sum(weights)
+    v = float(total) * weights[i] / tot if tot > 0 else float(total) / n
+    return int(round(v)) if isinstance(total, int) else round(v, 3)
+
+
+def balance_weights(weights, cpu, step=BALANCE_STEP, tol=BALANCE_TOL, lo=BALANCE_MIN, hi=BALANCE_MAX):
+    """One CPU balancing step (5.9): a worker whose mean CPU is more than `tol` above the mean of all gets a weight
+    ×(1 − step), one more than `tol` below it ×(1 + step); then the weights are scaled to average 1 and kept in [lo, hi]."""
+    m = sum(cpu) / len(cpu) if cpu else 0.0
+    if m <= 0:
+        return list(weights)
+    out = []
+    for w, c in zip(weights, cpu):
+        if c > m * (1 + tol):
+            w *= 1 - step
+        elif c < m * (1 - tol):
+            w *= 1 + step
+        out.append(min(max(w, lo), hi))
+    k = len(out) / sum(out)
+    return [round(min(max(w * k, lo), hi), 4) for w in out]
 
 
 def node_shard(addr, n):
@@ -482,6 +519,8 @@ class Worker:
         self.finished = 0                        # probes that ended in this process (since it started)
         self.trend = deque(maxlen=TREND_N)       # (t, mem_mb, finished) every TREND_S: growth per hour / per probe
         self.mb_h = None
+        self.weight = 1.0                        # 5.9: share of the probes (1 = even), moved by the CPU balance
+        self.cpu_sum, self.cpu_n = 0.0, 0        # CPU readings since the last balancing step
 
 
 class ShardedCrawler(threading.Thread):
@@ -512,6 +551,7 @@ class ShardedCrawler(threading.Thread):
         self._stopped = threading.Event()
         self.budget_mb = 0                       # the memory guard's (effective) budget: set_memory_budget
         self._last_recycle = 0.0
+        self._balance_t = time.time()            # 5.9: last CPU balancing step
 
     # ---------------------------------------------------------------- the interface Crawler offers
     @property
@@ -544,13 +584,61 @@ class ShardedCrawler(threading.Thread):
 
     def apply_setting(self, key, value):
         self.cfg[key] = value
-        if key in ("refresh_share", "refresh_share_max"):
-            return                               # decided here (the coordinator hands out the re-scans)
+        if key in ("refresh_share", "refresh_share_max", "cpu_balance", "cpu_balance_min"):
+            return                               # decided here (the coordinator hands out the probes)
         for w in self.workers:
             v = value
-            if key in SPLIT_KEYS:
+            if key in BALANCE_KEYS:
+                v = self._share(key, value, w)
+            elif key in SPLIT_KEYS:
                 v = max(split(value, self.n, w.i), 1) if isinstance(value, int) else round(float(value) / self.n, 3)
+            elif key in SHARED_CAPS:                     # same share as worker_cfg: total // N, at least the minimum
+                v = max(int(value) // max(self.n, 1), SHARED_CAPS[key][1])
             self._send(w, ("cfg", {key: v}))
+
+    def _share(self, key, value, w):
+        """Worker w's part of a BALANCE_KEYS total, by the CPU weights (5.9)."""
+        v = weighted_split(value, [x.weight for x in self.workers], w.i)
+        return max(v, 1) if isinstance(v, int) else v
+
+    def _set_weights(self, weights):
+        """New CPU weights: every running worker gets its share of the BALANCE_KEYS totals."""
+        for w, x in zip(self.workers, weights):
+            w.weight = float(x)
+        for w in self.workers:
+            if w.alive:
+                self._send(w, ("cfg", {k: self._share(k, self.cfg[k], w) for k in BALANCE_KEYS if self.cfg.get(k) is not None}))
+
+    def _balance(self, now):
+        """5.9 (setting cpu_balance): every cpu_balance_min minutes, one step of balance_weights over the workers' mean
+        CPU since the last step. Off (or one worker): even shares again."""
+        if not self.cfg.get("cpu_balance", True) or self.n < 2:
+            if any(w.weight != 1.0 for w in self.workers):
+                self._set_weights([1.0] * self.n)
+            self._balance_t = now
+            self.live["cpu_balance"] = False
+            return
+        self.live["cpu_balance"] = True
+        for w in self.workers:
+            c = w.live.get("cpu") if w.alive and not w.recycling else None
+            if c is not None:
+                w.cpu_sum += float(c)
+                w.cpu_n += 1
+        if now - self._balance_t < max(int(self.cfg.get("cpu_balance_min") or 5), 1) * 60:
+            return
+        self._balance_t = now
+        cpu = [w.cpu_sum / w.cpu_n if w.cpu_n else None for w in self.workers]
+        for w in self.workers:
+            w.cpu_sum, w.cpu_n = 0.0, 0
+        if None in cpu or max(cpu) < BALANCE_MIN_CPU:
+            return                               # a worker was down the whole time, or nothing to balance
+        old = [w.weight for w in self.workers]
+        new = balance_weights(old, cpu)
+        if new != old:
+            self._set_weights(new)
+            self.store.counters["cpu_balance_steps"] += 1
+            log.info("CPU balance: worker CPU %s %% -> probe shares %s", " ".join(f"{c:.0f}" for c in cpu),
+                     " ".join(f"{x / sum(new):.0%}" for x in new))
 
     def child_mem_mb(self):
         return sum(int(w.live.get("mem_mb") or 0) for w in self.workers if w.alive)
@@ -575,6 +663,8 @@ class ShardedCrawler(threading.Thread):
         lv["bep51_replies"] = self.store.counters.get("bep51_replies", 0)
         lv["workers"] = self.workers_report()
         lv["error"] = self.error
+        for k, d in (("peer_transport", "both"), ("tcp_after_s", 1.0), ("encryption", "prefer")):
+            lv[k] = self.cfg.get(k, d)                    # 5.7: shown by Analytics → Connections
         return lv
 
     def workers_report(self):
@@ -589,6 +679,8 @@ class ShardedCrawler(threading.Thread):
                         "loop_ms": lv.get("loop_ms"), "cpu": lv.get("cpu"), "cpu_brake": lv.get("cpu_brake", 1.0),
                         "rx_bps": lv.get("rx_bps", 0), "tx_bps": lv.get("tx_bps", 0), "mem_mb": lv.get("mem_mb"),
                         "incoming": lv.get("incoming_connections", 0), "peers": lv.get("peers_connected", 0),
+                        "dht_ro": bool(lv.get("dht_read_only")),
+                        "share": round(w.weight / (sum(x.weight for x in self.workers) or 1), 3),
                         "recycles": w.recycles, "cap_mb": self.live.get("worker_cap_mb", 0),
                         "mb_h": w.mb_h, "finished": w.finished, "diag": _public_diag(lv.get("diag")),
                         "error": w.error or lv.get("error")})
@@ -628,6 +720,8 @@ class ShardedCrawler(threading.Thread):
         w.mb_h = None
         if self.mem_level:
             self._send(w, ("mem", self.mem_level))
+        if any(x.weight != 1.0 for x in self.workers):    # 5.9: worker_cfg splits evenly; the CPU balance says otherwise
+            self._send(w, ("cfg", {k: self._share(k, self.cfg[k], w) for k in BALANCE_KEYS if self.cfg.get(k) is not None}))
         log.info("worker %d started (pid %d, DHT port %d)", w.i, p.pid, cfg["port"])
 
     def _send(self, w, msg):
@@ -726,6 +820,7 @@ class ShardedCrawler(threading.Thread):
                     self._aggregate()
                     self._check_memory(now)
                     self._mem_trend(now)
+                    self._balance(now)
                 if now - t_pt >= 10:
                     t_pt = now
                     self._record_point(now)
@@ -801,10 +896,12 @@ class ShardedCrawler(threading.Thread):
         share = self.refresh_share_now() if self.cfg.get("refresh", True) else 0.0
         target = int(round(maxp * share))
         self.live["refresh_share_now"], self.live["refresh_target"], self.live["max_probes_now"] = round(share, 3), target, maxp
+        self.live.update(st.rescan_stats())             # 5.3: the re-scan supply (lined up, running, last pass)
         caps = {}
+        weights = [w.weight for w in alive]                # 5.9: CPU balance (all 1 = even shares)
         for w in alive:
             f = float(w.live.get("cpu_brake", 1.0) or 1.0)
-            caps[w.i] = int(math.floor(split(maxp, len(alive), alive.index(w)) * f))
+            caps[w.i] = int(math.floor(weighted_split(maxp, weights, alive.index(w)) * f))
         busy = set()
         for w in self.workers:
             busy.update(w.inflight)
@@ -916,7 +1013,8 @@ class ShardedCrawler(threading.Thread):
         alive = [w for w in self.workers if w.alive]
         sums = ("rx_bps", "tx_bps", "rx_total", "tx_total", "dht_rx_total", "dht_tx_total", "peers_connected", "peers_half_open",
                 "dht_torrents", "incoming_connections", "connection_attempts", "connect_timeouts", "dht_nodes", "dht_nodes_metric",
-                "dht_replacements", "dht_active_requests", "nodes_known_to_crawl")
+                "dht_replacements", "dht_active_requests", "nodes_known_to_crawl", "bep51_nodes_answering", "bep51_nodes_new",
+                "bep51_nodes_due", "bep51_nodes_stale", "dead_peers", "dht_bad")
         for k in sums:
             lv[k] = sum(w.live.get(k, 0) or 0 for w in alive)
         own = self.cpu.sample()
@@ -932,6 +1030,7 @@ class ShardedCrawler(threading.Thread):
             self.probe_timeout_now = lv["probe_timeout_now"] = int(sum(tos) / len(tos))
         lv["sampling"] = any(w.live.get("sampling") for w in alive)
         lv["bep51_paused"] = any(w.live.get("bep51_paused") for w in alive)
+        lv["dht_read_only_nodes"] = sum(1 for w in alive if w.live.get("dht_read_only"))     # 5.7: BEP 43 workers
         lv["workers_alive"], lv["workers_total"] = len(alive), self.n
         own_mem = _own_mem_mb()
         lv["mem_mb"] = (own_mem or 0) + self.child_mem_mb() if own_mem is not None else None
@@ -983,6 +1082,18 @@ def known_peers(store, ih, now=None):
     return out
 
 
+def flow_counts(c):
+    """5.7: cumulative counts of what opens a new entry in a router's connection table, for the history (the web derives
+    per-second rates): fu uTP connection attempts, ft TCP connects, fi peers connecting to us (TCP + uTP), qo DHT queries
+    sent, qi DHT queries received."""
+    g = c.get
+    return {"fu": g("conn_utp_ok", 0) + g("conn_utp_fail", 0), "ft": g("conn_tcp_ok", 0) + g("conn_tcp_fail", 0),
+            "fi": g("incoming_tcp", 0) + g("incoming_utp", 0),
+            "qo": sum(v for k, v in c.items() if k.startswith("dht_q_out_")),
+            "qi": sum(v for k, v in c.items() if k.startswith("dht_q_in_") and k not in ("dht_q_in_dropped", "dht_q_in_ignored"))
+                  + g("dht_q_in_dropped", 0)}
+
+
 def history_point(store, lv, now, probes, rprobes):
     """The 10 s history point: store analytics + the crawler's live figures (the sum of the workers)."""
     a = store.analytics()
@@ -1003,6 +1114,7 @@ def history_point(store, lv, now, probes, rprobes):
         "verified": a["health_verified"],
         "chk": c.get("health_checks", 0), "overdue": a["checks"]["coverage"]["overdue"],
         "dpg": c.get("dead_purged", 0),                     # 5.2: dead torrents removed (cumulative)
+        **flow_counts(c),                                   # 5.7: new network flows (cumulative)
         "cpu": lv.get("cpu", 0), "cpu_cores": lv.get("cpu_cores", 0), "loop_ms": lv.get("loop_ms", 0),
         "mem_mb": lv["mem_mb"] if lv.get("mem_mb") is not None else (_own_mem_mb() or 0), "rprobes": rprobes,
         "workers": lv.get("workers_alive", 1), "dispatch_ms": lv.get("dispatch_ms", 0),

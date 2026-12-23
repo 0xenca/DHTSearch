@@ -32,6 +32,7 @@ from collections import Counter, deque
 
 import numpy as np
 
+import records
 import search as _search
 from colstore import (AI_ALLOW, AI_DONE, AI_ERR, AI_HIDE, CATEGORY_LIST, F_DELETED, F_PRIVATE, SRC_LIST, Columns, Names,
                       ext_mask, mask_exts)
@@ -42,7 +43,7 @@ from graves import Graves
 from metalog import MetaLog
 from packing import hh_append, unpack_hh
 from peers import PeerStore
-from records import (BACKOFF_MAX, BACKOFF_STATES, DEAD_AFTER, DEAD_MISS, HH_MAX, REFRESH_INTERVAL, SRC_CODE,
+from records import (BACKOFF_STATES, DEAD_AFTER, DEAD_MISS, HH_MAX, REFRESH_INTERVAL, SRC_CODE,
                      STATES, confirmed_update, confirmed_view, next_miss, UNKNOWN_BASE, UNKNOWN_MAX)
 from segindex import SegIndex
 from slots import Breakdowns, HealthFile, History
@@ -72,11 +73,20 @@ SCAN_CHUNK = 262_144             # rows per step of the whole-catalogue passes (
 EXT_COUNTER_MAX = 4096           # distinct extensions counted for the analytics (only the top ones are shown)
 FORCED_MAX = 1000                # refreshes requested from the admin panel, pending at most
 QUEUES = ("peer", "prio", "getpeers", "other")
+GETPEERS_WINDOW = 1000           # 5.6: getpeers_share is measured over this many fetch probes started
 BANDIT_WINDOW = 4000             # recent probes that weigh in the split between queues
 _PERSISTED = ("failed", "retry")  # hash states written to hashes.jsonl as they change
 
 STATE_CODES = {s: i for i, s in enumerate(STATES)}        # alive weak quiet dead unknown claimed
 # "Last health scan" buckets (analytics matrix, `checked:` filter): upper bound of each age, None = never scanned
+# 5.3: the re-scan supply. A pass over the catalogue lines up the RESCAN_BATCH most overdue torrents, at most one pass
+# every RESCAN_REFILL_S (settings rescan_batch / rescan_refill_s). Re-scans handed out stay overdue until their result
+# arrives, so they are remembered (doc -> when, ≤ RESCAN_OUT_MAX) and left out of the next passes until the result, a
+# defer or RESCAN_OUT_TTL. Before 5.3 the list was 512 and kept the running ones: re-scans could not pass ~500 at once.
+RESCAN_BATCH = 2048
+RESCAN_REFILL_S = 5
+RESCAN_OUT_TTL = 900            # a re-scan whose result never came (worker died): due again after this
+RESCAN_OUT_MAX = 100_000
 ANNOUNCE_MIN_GAP = 3600         # an announce makes a non-alive torrent due again at most once an hour
 CHECK_BUCKETS = (("< 6 h", 6 * 3600), ("6-24 h", 86400), ("1-7 d", 7 * 86400), ("> 7 d", None), ("never", None))
 BACKFILL_CHUNK = 65_536          # documents per step of the confirmed-figures backfill (4.4 -> 4.5)
@@ -379,10 +389,16 @@ class Store:
         self._union_cache = (None, -1, None)
         self._load_state()
         self.queue_max = QUEUE_MAX
+        self.getpeers_share = 1.0                           # setting getpeers_share (5.6): see next_pending
+        self._starts = deque(maxlen=GETPEERS_WINDOW)        # the last fetch probes started: True = from the getpeers queue
+        self._starts_gp = 0
         self.purge_dead_days = PURGE_DEAD_DAYS                # setting purge_dead_days (0 = never)
         self._last_dead_purge = time.time() - PURGE_EVERY + PURGE_FIRST
         self._analytics_cache = (0, None)
         self._due_cache, self._due_at, self._due_next = [], 0.0, 0.0
+        self._due_out = {}                                  # doc -> when its re-scan was handed out (until the result)
+        self.rescan_batch, self.rescan_refill_s = RESCAN_BATCH, RESCAN_REFILL_S
+        self.rescan_pass = {"ms": 0, "picked": 0, "at": 0}  # last pass over the catalogue (live figures)
         self._light_cur, self._light_idle = 0, 0.0          # batch-scrape cursor over the catalogue (light_candidates)
         self.overdue_n = 0                                  # torrents whose re-scan is due (last refill): adaptive share
         self._rebuild_queues()
@@ -1055,11 +1071,30 @@ class Store:
                 x[0] *= 0.5
                 x[1] *= 0.5
 
+    def _getpeers_full(self):
+        """True while the getpeers queue has had its share (getpeers_share) of the last GETPEERS_WINDOW fetch probes."""
+        share = self.getpeers_share
+        if share >= 1:
+            return False
+        return share <= 0 or self._starts_gp >= share * max(len(self._starts), 1)
+
+    def _note_start(self, gp):
+        if len(self._starts) == self._starts.maxlen and self._starts[0]:
+            self._starts_gp -= 1
+        self._starts.append(gp)
+        self._starts_gp += gp
+
     def next_pending(self):
+        """The next hash to fetch: the queues in the order _pick_order draws, newest first. 5.6: the getpeers queue (1.9 %
+        success in production) is skipped once it had getpeers_share of the recent probes: the slot goes to the other
+        queues, or to a re-scan when no hash is waiting (counter getpeers_held)."""
         with self.lock:
             self._release_retries()
             for name in self._pick_order():
                 q, inq = self.queues[name], self._inq[name]
+                if name == "getpeers" and q and self._getpeers_full():
+                    self.counters["getpeers_held"] += 1
+                    continue
                 while q:
                     ih = q.pop()                # most recent first
                     inq.discard(ih)
@@ -1068,6 +1103,7 @@ class Store:
                         h["status"] = "probing"
                         h["qk"] = name
                         self.counters["probes_" + name] += 1            # success rate = metadata_ok_X / probes_X
+                        self._note_start(name == "getpeers")
                         if h.get("ps") == 2:
                             self.counters["probes_prescraped"] += 1
                         self._bandit_add(name, 0)
@@ -1272,7 +1308,7 @@ class Store:
         if back.any():                                                           # = records.state_interval
             m = C["miss"][docs].astype(np.int64)
             k = np.clip(m - 1, 0, 3)
-            iv[back] = np.minimum(iv[back] << k[back], BACKOFF_MAX)
+            iv[back] = np.minimum(iv[back] << k[back], records.BACKOFF_MAX)   # a setting (5.6): read it now
         unk = st == STATE_CODES["unknown"]
         k = np.minimum(C["unk"][docs].astype(np.int64), 8)
         iv[unk] = np.minimum(UNKNOWN_BASE * (2 ** k[unk]), UNKNOWN_MAX)
@@ -1408,6 +1444,7 @@ class Store:
             if d < 0:
                 return
             now = int(at or time.time())
+            self._due_out.pop(d, None)                       # its re-scan (if it was one) is over
             self._apply(d, seeders, peers, now, src, nrep, detail)
             ev = {"t": "h", "ih": ih, "s": seeders, "p": peers, "a": now, "g": src, "n": nrep}
             if detail:
@@ -1952,11 +1989,49 @@ class Store:
                 "truncated": truncated}
 
     # ================================================================== refresh schedule
+    def set_rescan(self, rescan_batch=None, rescan_refill_s=None):
+        """Settings rescan_batch / rescan_refill_s (live): the next pass uses them at once."""
+        with self.lock:
+            if rescan_batch is not None:
+                self.rescan_batch = max(int(rescan_batch), 1)
+            if rescan_refill_s is not None:
+                self.rescan_refill_s = max(int(rescan_refill_s), 1)
+            self._due_next = 0.0
+
+    def set_intervals(self, hours):
+        """Settings scan_<state>_h / scan_backoff_max_h (live, 5.6): records.set_intervals, then a new pass at once."""
+        with self.lock:
+            out = records.set_intervals(hours)
+            self._due_next = 0.0
+            self._analytics_cache = (0, None)
+        return out
+
+    def rescan_stats(self):
+        """Live figures of the re-scan supply (the coordinator adds them to its live dict)."""
+        return {"rescan_lined_up": len(self._due_cache), "rescan_out": len(self._due_out),
+                "rescan_batch": self.rescan_batch, "rescan_refill_s": self.rescan_refill_s,
+                "rescan_pass_ms": self.rescan_pass["ms"], "rescan_pass_picked": self.rescan_pass["picked"]}
+
+    def _out_docs(self, now):
+        """Documents whose re-scan is running (handed out, no result yet), as a sorted array; forgets expired ones."""
+        out = self._due_out
+        old = [d for d, t in out.items() if now - t > RESCAN_OUT_TTL]
+        for d in old:
+            del out[d]
+        if len(out) > RESCAN_OUT_MAX:                     # never in practice (bounded by the probe slots): oldest out
+            for d, _t in sorted(out.items(), key=lambda x: x[1])[:len(out) - RESCAN_OUT_MAX]:
+                del out[d]
+        return np.array(sorted(out), np.int64)
+
     def _due_refill(self, now):
-        """The (at most 512) most overdue live documents, scanning the columns in chunks (bounded memory). When nothing
-        is due, the next scan waits until the earliest due time (between 5 s and 1 min) instead of every 5 s."""
+        """The rescan_batch most overdue live documents whose re-scan is not running, scanning the columns in chunks
+        (bounded memory). When nothing is due, the next pass waits until the earliest due time (between rescan_refill_s
+        and 1 min) instead of every rescan_refill_s."""
+        t0 = time.perf_counter()
         n = self.cols.n
         fl = self.cols.c["flags"]
+        cap = self.rescan_batch
+        running = self._out_docs(now)
         best_d, best_k = np.zeros(0, np.int64), np.zeros(0, np.float64)
         earliest = None
         overdue = 0
@@ -1966,34 +2041,40 @@ class Store:
                 continue
             docs += s
             key = self.scan_priority(docs, now)
-            ok = key >= 0
-            overdue += int(ok.sum())
+            due = key >= 0
+            overdue += int(due.sum())                     # running re-scans still count as overdue (adaptive share)
+            ok = due & ~np.isin(docs, running, assume_unique=True) if len(running) else due
             if ok.any():
                 best_d = np.concatenate((best_d, docs[ok]))
                 best_k = np.concatenate((best_k, key[ok]))
-                if len(best_d) > 512:
-                    k = np.argpartition(-best_k, 512)[:512]
+                if len(best_d) > cap:
+                    k = np.argpartition(-best_k, cap)[:cap]
                     best_d, best_k = best_d[k], best_k[k]
-            if not ok.all():
-                m = int(self.due(docs[~ok]).min())
+            if not due.all():
+                m = int(self.due(docs[~due]).min())
                 earliest = m if earliest is None else min(earliest, m)
-            del docs, key, ok
+            del docs, key, due, ok
         order = np.argsort(best_k, kind="stable")                       # pop() takes the highest priority first
         self._due_cache = best_d[order].tolist()
         self.overdue_n = overdue
         self._due_at = now
-        wait = 5 if self._due_cache or earliest is None else min(max(earliest - now, 5), 60)
+        gap = self.rescan_refill_s
+        wait = gap if self._due_cache or earliest is None else min(max(earliest - now, gap), 60)
         self._due_next = now + wait
+        self.rescan_pass = {"ms": int((time.perf_counter() - t0) * 1000), "picked": len(self._due_cache), "at": int(now)}
 
     def next_refresh(self):
         """Torrent whose due time has passed (the most overdue first). Each state has its own frequency: alive 6 h,
-        weak 12 h, dead 3 days, not measured 30 min with exponential backoff."""
+        weak 12 h, dead 3 days, not measured 30 min with exponential backoff. The document is remembered as running
+        until its result (update_health), a defer_refresh or RESCAN_OUT_TTL."""
         with self.lock:
             now = time.time()
             for _ in range(2):
                 while self._due_cache:
                     d = self._due_cache.pop()
-                    if not self.cols.c["flags"][d] & F_DELETED and self.scan_priority(np.array([d]), now)[0] >= 0:
+                    if (d not in self._due_out and not self.cols.c["flags"][d] & F_DELETED
+                            and self.scan_priority(np.array([d]), now)[0] >= 0):
+                        self._due_out[d] = now
                         return self.cols.ih_hex(d)
                 if now < self._due_next:
                     return None
@@ -2013,6 +2094,7 @@ class Store:
             d = self.doc(ih)
             if d >= 0:
                 now = int(time.time())
+                self._due_out.pop(d, None)
                 self.cols.c["checked_at"][d] = now
                 self.wal.append({"t": "c", "ih": ih, "a": now})
 
@@ -2075,7 +2157,8 @@ class Store:
             hidden_docs = self.hidden_docs()
         C = self.cols.c
         age_edges = np.array([lim for _, lim in AGE_BUCKETS[:-1]], np.float64)
-        n_live = n_files = n_ver = n_conf = sum_size = sum_sd = sum_pe = no_seeds = scans_24h = 0
+        n_live = n_files = n_ver = n_conf = sum_size = sum_sd = sum_pe = no_seeds = scans_24h = indexed_30d = 0
+        win = self.stats.window_30d(now)                               # 5.5: totals of the last 30 days
         states = np.zeros(len(STATES), np.int64)
         nb = len(CHECK_BUCKETS)
         matrix = np.zeros(len(STATES) * nb, np.int64)                 # health state x age of the last scan
@@ -2120,6 +2203,7 @@ class Store:
             del stl, ck, never, bk, due, iv, over, soon, conf
             seed_b += np.bincount(np.searchsorted(_SEED_EDGES, sdv, side="left"), minlength=len(SEED_BUCKETS))
             age = now - C["indexed_at"][live].astype(np.float64)
+            indexed_30d += int((age < 30 * 86400).sum())
             age_b += np.bincount(np.searchsorted(age_edges, age, side="right"), minlength=len(AGE_BUCKETS))
             size = C["size"][live]
             sum_size += int(size.sum())
@@ -2152,6 +2236,7 @@ class Store:
                        "last_24h": scans_24h, "done": int(self.counters.get("health_checks", 0)),
                        "demand_per_h": int(round(demand)), "rate_per_h": int(round(scans_24h / 24)),
                        "light_scans": int(self.counters.get("light_scans", 0)),
+                       "intervals_h": records.intervals_h(),
                        "backfilled": bool(self.conf_backfilled)},
             "health_states": [{"name": k, "count": int(states[i])} for i, k in enumerate(STATES)],
             "seed_buckets": [{"name": label, "count": int(seed_b[i])} for i, (label, _) in enumerate(SEED_BUCKETS)],
@@ -2173,6 +2258,14 @@ class Store:
         snap = self.stats.snapshot()
         data["life"] = snap
         data["nodes_seen"], data["peers_seen"] = snap["nodes_unique"], snap["peers_unique"]
+        wc = win["counters"]
+        data["window"] = {"from": win["from"], "days": win["days"], "counters": wc,
+                          "sources": [{"name": k, "count": v} for k, v in Counter(win["sources"]).most_common()],
+                          "rx_bytes": win["rx_bytes"], "tx_bytes": win["tx_bytes"],
+                          "nodes_seen": win["nodes_unique"], "peers_seen": win["peers_unique"],
+                          "indexed": indexed_30d,              # live torrents indexed in the last 30 days (columns: exact)
+                          "hashes_discovered": wc.get("hashes_new", 0), "hashes_dropped": wc.get("stale_dropped", 0),
+                          "checks": wc.get("health_checks", 0), "light_scans": wc.get("light_scans", 0)}
         data["file_index"] = {"docs": self.index.indexed_upto(), "backlog": max(self.cols.n - self.index.indexed_upto(), 0),
                               "bytes": self.index.stats()["bytes"]}
         self._analytics_cache = (now, data)

@@ -187,14 +187,15 @@ assert max_budget(2048) == 1228 and max_budget(2048, ai=True) == 768 and max_bud
 print("memory guard: levels with hysteresis, queues cut, index delta flushed, crawler slowed and restored: OK")
 
 # ---------------------------------------------------------------- packed history tiers
-from stats import Tier
+from stats import FIELDS, Tier
 pts = [{"t": 1_700_000_000 + 10 * i, "rx_bps": i * 1.5, "peers": i, "torrents": 10 * i, "rxb": 2 ** 40 + i} for i in range(5000)]
 tr = Tier(pts)
 assert len(tr) == 5000 and tr[0] == pts[0] and tr[-1] == pts[-1] and list(tr)[1234] == pts[1234]
 assert tr.since(pts[2500]["t"]) == 2500
 tr.drop_before(pts[4000]["t"])
 assert len(tr) == 1000 and tr[0] == pts[4000]
-assert len(tr.a) * 8 / len(tr) < 250, "~170 B per point instead of ~1.3 KB per dict"
+assert len(set(FIELDS)) == len(FIELDS), "no field is stored twice"
+assert len(tr.a) * tr.a.itemsize / len(tr) == 8 * len(FIELDS) < 300, "8 B per field (~270 B per point) instead of ~1.3 KB per dict"
 print("history tiers packed (dicts in, dicts out): OK")
 
 # ---------------------------------------------------------------- huge file lists are summarized, not held

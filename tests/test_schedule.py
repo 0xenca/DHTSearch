@@ -1,9 +1,12 @@
 """Offline tests of the 4.6 re-scan schedule: backoff of unanswered torrents, relative-lateness priority, DHT announce
-boost, scan demand and the adaptive share. Run: python tests/test_schedule.py"""
+boost, scan demand and the adaptive share; 5.3 re-scan supply (running re-scans left out of the next pass, batch and
+gap as live settings). Run: python tests/test_schedule.py"""
 import os, sys, tempfile, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import numpy as np
 import records as R
+import settings as SET
+import store as S
 from store import Store
 
 H6, D = 6 * 3600, 86400
@@ -21,7 +24,7 @@ assert R.scan_base({"checked_at": 5, "health_at": 9}) == 5 and R.scan_base({"hea
 print("rules: backoff 12 h -> 3 d, miss counter, adaptive share: OK")
 
 # --- store: miss counter, vectorized due() = records.refresh_due_at, priorities
-st = Store(tempfile.mkdtemp())
+st = st1 = Store(tempfile.mkdtemp())                  # st1: the 5.6 intervals check below reuses its torrents
 now = int(time.time())
 H = lambda i: "%040x" % (0xd00000 + i)
 def det(at, cs=0, cp=0):
@@ -107,4 +110,81 @@ for i in range(48):
 an = st3.analytics()["checks"]
 assert an["demand_per_h"] == 11, an["demand_per_h"]
 print("scan demand per hour (with backoff): OK")
+
+# --- 5.3: the re-scan supply. Re-scans handed out stay overdue until their result: the next passes leave them out
+st4 = Store(tempfile.mkdtemp()); st, now = st4, int(time.time())
+late = [mk(300 + i, [(2 * H6, 9, 3, 0)]) for i in range(10)]     # 10 alive torrents 6 h late: all due
+st4.set_rescan(rescan_batch=4, rescan_refill_s=30)
+got = [st4.next_refresh() for _ in range(4)]
+assert None not in got and len(set(got)) == 4, got
+assert st4.next_refresh() is None, "a pass lines up 4; the next pass waits rescan_refill_s"
+s4 = st4.rescan_stats()
+assert (s4["rescan_out"], s4["rescan_lined_up"], s4["rescan_batch"], s4["rescan_refill_s"], s4["rescan_pass_picked"]) == \
+    (4, 0, 4, 30, 4), s4
+st4._due_next = 0                                                  # 30 s later: the 4 running ones are left out
+nxt = [st4.next_refresh() for _ in range(4)]
+assert None not in nxt and not set(nxt) & set(got), (got, nxt)
+assert st4.overdue_n == 10, "running re-scans still count as overdue (adaptive share)"
+st4.update_health(got[0], 9, 0, "scrape", 1, detail=det(time.time(), 3, 0))   # its result: no longer running
+st4.defer_refresh(got[1])                                                       # could not start: no longer running
+assert st4.rescan_stats()["rescan_out"] == 6
+st4._due_next = 0
+rest = [st4.next_refresh() for _ in range(3)]
+assert sorted(rest[:2]) == sorted(set(late) - set(got) - set(nxt)) and rest[2] is None, rest
+for d in list(st4._due_out):                                       # results that never came (a worker died)
+    st4._due_out[d] -= S.RESCAN_OUT_TTL + 1
+st4.set_rescan(rescan_batch=50)                                    # live: the next pass is at once and uses it
+again = {st4.next_refresh() for _ in range(10)} - {None}
+assert again == set(got[2:]) | set(nxt) | set(rest[:2]), again
+assert st4.rescan_stats()["rescan_out"] == 8 and st4.rescan_stats()["rescan_batch"] == 50
+print("re-scan supply: running ones left out until result / defer / TTL; batch and gap applied live: OK")
+
+# the settings (Admin → Settings → Health scans): validated, live, reach the Store
+for k, lo, hi in (("rescan_batch", 256, 50000), ("rescan_refill_s", 1, 60)):
+    sp = SET.SPEC[k]
+    assert (sp["apply"], sp["env"], sp["group"], sp["min"], sp["max"]) == ("live", None, "Health scans", lo, hi), sp
+    assert SET.check(k, lo)[1] is None and SET.check(k, hi + 1)[1]
+mgr = SET.Manager(tempfile.mkdtemp(), {}, {}, hooks={"store": lambda: st4}, ai_unit={})
+mgr.update({"rescan_batch": 3000, "rescan_refill_s": 2})
+assert (st4.rescan_batch, st4.rescan_refill_s) == (3000, 2)
+assert st4._due_next == 0.0, "a changed setting starts the next pass at once"
+print("settings rescan_batch / rescan_refill_s (live, Store.set_rescan): OK")
+
+# 5.6: re-scan intervals are settings (Admin → Re-scan intervals); due() still = records.refresh_due_at
+for k in R.INTERVAL_KEYS:
+    sp = SET.SPEC[k]
+    assert (sp["apply"], sp["env"], sp["group"]) == ("live", None, "Re-scan intervals") and R.DEFAULT_HOURS[k] == {
+        "scan_alive_h": 6, "scan_weak_h": 12, "scan_quiet_h": 6, "scan_claimed_h": 12, "scan_dead_h": 72}[k], sp
+assert R.DEFAULT_HOURS["scan_backoff_max_h"] == 72 and SET.check("scan_alive_h", 0)[1] and SET.check("scan_dead_h", 11)[1]
+st = st1                                               # (st was reassigned to st3/st4 above)
+mgr5 = SET.Manager(tempfile.mkdtemp(), {}, {}, hooks={"store": lambda: st}, ai_unit={})
+st._due_next = 99.0
+mgr5.update({"scan_alive_h": 12, "scan_claimed_h": 3, "scan_quiet_h": 2, "scan_backoff_max_h": 10})
+assert R.REFRESH_INTERVAL["alive"] == 12 * 3600 and R.BACKOFF_MAX == 10 * 3600 and st._due_next == 0.0
+assert [R.state_interval("claimed", m) for m in (1, 2, 3, 4)] == [3 * 3600, 6 * 3600, 10 * 3600, 10 * 3600]
+for ih, d in zip(recs, st.due(docs).tolist()):
+    assert d == R.refresh_due_at(recs[ih]), (ih, d, R.refresh_due_at(recs[ih]))
+assert st.analytics()["checks"]["intervals_h"]["alive"] == 12 and st.analytics()["checks"]["intervals_h"]["backoff_max"] == 10
+R.set_intervals(R.DEFAULT_HOURS)
+assert R.REFRESH_INTERVAL["alive"] == H6 and R.BACKOFF_MAX == 3 * D
+print("re-scan intervals as settings (live), due() = records.refresh_due_at with them: OK")
+
+# 5.6: getpeers_share caps the share of metadata probes taken from the get_peers queue
+st6 = Store(tempfile.mkdtemp())
+st6.sched = "fixed"                                   # peer, prio, getpeers, other
+for i in range(40):
+    st6.add_hash("%040x" % (0xe00000 + i), "get_peers")
+    st6.add_hash("%040x" % (0xf00000 + i), "bep51")
+take = lambda n: [st6.hashes[ih]["qk"] for ih in (st6.next_pending() for _ in range(n)) if ih]
+assert take(4) == ["getpeers"] * 4, "1 = no limit (as before 5.6)"
+mgr6 = SET.Manager(tempfile.mkdtemp(), {}, {}, hooks={"store": lambda: st6}, ai_unit={})
+mgr6.update({"getpeers_share": 0.5})
+assert st6.getpeers_share == 0.5 and SET.SPEC["getpeers_share"]["group"] == "get_peers hashes"
+got = take(8)                                          # 4 of 4 were get_peers: the others until it is back to half
+assert got == ["other"] * 5 + ["getpeers", "other", "getpeers"] and st6.counters["getpeers_held"] == 6, got
+assert sum(st6._starts) == st6._starts_gp == 6 and len(st6._starts) == 12
+mgr6.update({"getpeers_share": 0})
+assert take(34) == ["other"] * 34 and len(st6.queues["getpeers"]) == 34
+assert st6.next_pending() is None, "nothing else waits: the get_peers queue is held (the slots go to re-scans)"
+print("getpeers_share: get_peers probes capped to their share, held otherwise: OK")
 print("ALL OK (schedule)")
