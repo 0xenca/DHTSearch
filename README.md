@@ -333,7 +333,7 @@ Other directories: `--src DIR --dst DIR`.
 | `health.bin`, `health.strings` | Last 40 measurements + latest per-tracker breakdown: one 1 KiB slot per torrent updated in place (one 4 KiB page per measurement) |
 | `index/` | Search index (names, file names, extensions): immutable segments written sequentially, merged in the background. Safe to delete: it is rebuilt |
 | `hashes.json` + `hashes.jsonl` | Discovered infohashes: snapshot on shutdown + change log |
-| `hidden.json` | Torrents hidden by the admin rules (saved with the checkpoint so a restart does not rescan every file list) |
+| `hidden.bin` | What each hide rule matches and how far its check of the past torrents has gone (saved with the checkpoint; `hidden.json` until 5.11) |
 | `stats.json`, `history_raw.jsonl`, `history_m5.jsonl` | Counters, running ranges of the last 30 days (`life.runs`) and history at 2 resolutions (10 s · 24 h, 5 min · 30 days). `history_h1.jsonl` (≤ 4.4) is deleted |
 | `nodes.json`, `blocklist.txt`, `hidden_rules.json`, `peers.jsonl` | As before (`peers.jsonl` holds IPs: personal data) |
 | `admin_secret.key` | Session signing key — never share or commit it |
@@ -467,7 +467,9 @@ python tools.py settings clear-password --data DIR      # forget the panel's pas
 **Hiding searches.** A rule = term + scope (name / files / both) + mode (whole word · substring · regular expression), case- and accent-insensitive.
 Use "Preview" before applying it. Matches are **not deleted** (unlike `blocklist.txt`): they stay indexed and measured, but disappear from
 search, the front page, autocomplete, "Did you mean", "Similar torrents", the analytics top list and their public page (404).
-Rules also apply to what is indexed later. They can be paused or removed and the content comes back. The panel lists hidden torrents with
+Rules apply at once to what is indexed from then on; the torrents indexed before are checked in the background, newest first (5.12: at most
+*Past torrents checked per second*, Admin → Settings → *Hide rules*, 1,000, less while the storage is busy; CLI `--rules-scan-rate`), and
+the panel shows the progress and the time left. They can be paused or removed and the content comes back at once. The panel lists hidden torrents with
 **why** (which rule, and whether it matched the name or which files, highlighted).
 
 **Peers and seeders.** While probing each torrent the crawler records the IPs of its swarm: connected ones (with port, client and whether it
@@ -1045,6 +1047,7 @@ See `deploy/torrent-search.service` (or the minimal unit of your install: `Worki
 ```bash
 python tests/test_stats.py             # HyperLogLog, history tiers, stats.json migration, last-30-days window
 python tests/test_search.py            # search engine, journal, compaction, health, on-disk category compatibility
+python tests/test_rulescan.py          # hide rules in the background: steps, pause, restart, compaction, pace, preview
 python tests/test_admin.py             # hide rules, peers, admin API (login, public 404, peer search)
 python tests/test_packing.py           # compact in-memory representations
 python tests/test_verify.py            # verify.py verdicts

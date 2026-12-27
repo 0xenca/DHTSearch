@@ -136,9 +136,10 @@ class Matcher:
         return out
 
 
-def _prep(raw):
+def _prep(raw, words=True):
+    """(text, normalized text, its words): the words only when a rule needs them (the slow part)."""
     n = norm(raw)
-    return raw, n, " " + " ".join(tokenize(n)) + " "
+    return raw, n, " " + " ".join(tokenize(n)) + " " if words else ""
 
 
 def evaluate(matchers, name, paths, want_files=False, max_files=50):
@@ -150,16 +151,18 @@ def evaluate(matchers, name, paths, want_files=False, max_files=50):
     pending = list(matchers)
     name_ms = [m for m in pending if m.scope in ("all", "name")]
     if name_ms:
-        pn = _prep(name)
+        pn = _prep(name, any(m.mode == "word" for m in name_ms))
         for m in name_ms:
             if m.test(*pn):
                 hits[m.id] = {"name": True, "files": []}
     file_ms = [m for m in pending if m.scope in ("all", "files") and (want_files or m.id not in hits)]
-    if file_ms and paths:
+    if file_ms and paths:                                  # first all the paths as one text: most torrents end here
+        text = norm("\n".join(paths))
+        file_ms = [m for m in file_ms if m.mode == "regex" or all(x in text for x in (m.tokens or (m.needle,)))]
         for i, p in enumerate(paths):
             if not file_ms:
                 break
-            pp = _prep(p)
+            pp = _prep(p, any(m.mode == "word" for m in file_ms))
             keep = []
             for m in file_ms:
                 if m.test(*pp):

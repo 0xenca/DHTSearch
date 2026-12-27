@@ -12,6 +12,7 @@ Files in data_dir:
                    torrent updated in place (one 4 KiB page written per measurement) -> slots.py; health.strings
   index/           inverted index of names, file names and extensions (immutable segments) -> segindex.py
   hashes.json      discovered infohashes (snapshot on shutdown) + hashes.jsonl (changes since then)
+  hidden.bin -> what the hide rules match (rulescan.py)
   nodes.json, stats.json, history_*, blocklist.txt, hidden_rules.json, peers.jsonl -> as before
 
 Everything except meta.log, the WAL and health.bin can be rebuilt from them. Upgrading from 3.x converts
@@ -47,10 +48,11 @@ from peers import PeerStore
 from records import (BACKOFF_STATES, DEAD_AFTER, DEAD_MISS, HH_MAX, REFRESH_INTERVAL, SRC_CODE,
                      STATES, confirmed_update, confirmed_view, next_miss, UNKNOWN_BASE, UNKNOWN_MAX)
 from segindex import SegIndex
+from rulescan import HiddenRules
 from slots import Breakdowns, HealthFile, History
 from stats import Stats
 from textutil import (LEGACY_CATEGORIES, AGE_BUCKETS, SEED_BUCKETS, SIZE_BUCKETS, category_of, ext_of, index_tokens, magnet_of,
-                      size_bucket, summarize_files, top_exts, _LETTERS)
+                      size_bucket, summarize_files, top_exts)
 
 log = logging.getLogger("store")
 
@@ -383,8 +385,7 @@ class Store:
         self._last_checkpoint = time.time()
         self.wal = None
         self.rules = RuleBook(self.dir)
-        self.hidden = {}                                   # ih -> (rule id, …)   (excluded from public search)
-        self._hidden_docs = (None, np.zeros(0, np.int64))
+        self.hidden = HiddenRules(self)                     # what the rules hide (excluded from public search; rulescan.py)
         self.ai_policy = None                              # (threshold %, category mask) while the AI is on (aimod.py)
         self._ai_ver = 0
         self._ai_cache = (-1, np.zeros(0, np.int64))
@@ -422,16 +423,11 @@ class Store:
                 os.remove(old + ext)
 
         # ---- admin panel: hiding and peers
-        self._recompute_lock = threading.Lock()
-        self.hidden_info = {"at": 0, "took_s": 0.0, "scanned": 0}
         self.peers = PeerStore(self.dir, **(peers_cfg or {}))
-        self._hidden_ready = not self.rules.active()        # no rules: "nothing hidden" is already correct
-        self._hidden_sig = self._rules_sig()
         self._forced, self._forced_set = deque(), set()   # refreshes requested from the panel (peers "now")
-        if self.rules.active():
-            r = self._load_hidden() or self.recompute_hidden()
-            self._hidden_ready = True
-            print(f"[store] hiding rules: {r['hidden']} torrents hidden ({r['took_s']} s{', saved list' if r.get('cached') else ''})")
+        self.hidden.open()
+        if indexing:                                        # offline tools leave the pass to the service
+            self.hidden.start()
         if self._blocklist_changed:
             threading.Thread(target=self.purge_blocklist, name="blocklist", daemon=True).start()
 
@@ -749,7 +745,6 @@ class Store:
                     self.counters["dead_n_" + cat] += 1
                     self.meta.append({"t": "d", "ih": ih})
                     self._delete_doc(d)
-                    self.hidden.pop(ih, None)
                     k += 1
                 self.live_count -= k
                 self.counters["dead_purged"] += k
@@ -838,6 +833,7 @@ class Store:
     def _delete_doc(self, d):
         C = self.cols.c
         C["flags"][d] |= F_DELETED            # its table slot stays (find() skips it) until the next table rebuild
+        self.hidden.ver += 1                  # (the rules' matches skip deleted documents)
 
     def _migrate_v3(self, path):
         """3.x journal (torrents.jsonl: "n"/"h"/"d" events) or 2.x torrents.json -> meta.log + columns + slots."""
@@ -1414,10 +1410,7 @@ class Store:
             if src != "none":
                 self._apply(d, seeders, peers, now, src)
                 self.wal.append({"t": "h", "ih": ih, "s": seeders, "p": peers, "a": now, "g": src, "n": 1})
-            hits = evaluate(self.rules.active(), info["name"], [p for p, _ in stored])
-            if hits:
-                self.hidden[ih] = tuple(hits)
-                self._hidden_docs = (None, self._hidden_docs[1])
+            self.hidden.on_new(d, info["name"], [p for p, _ in stored])
             self.counters["torrents_indexed"] += 1
             if self.graves.segs and self.graves.get(ih) is not None:
                 self.counters["revived"] += 1            # purged as dead, and back (its tombstone stays)
@@ -1443,10 +1436,7 @@ class Store:
             self.hdf.put(d, hd or None)
             self._refresh_flags(d)
             self.live_count += 1
-            hits = evaluate(self.rules.active(), raw.get("name", ""), [x[0] for x in raw.get("files") or []])
-            if hits:
-                self.hidden[ih] = tuple(hits)
-                self._hidden_docs = (None, self._hidden_docs[1])
+            self.hidden.on_new(d, raw.get("name", ""), [x[0] for x in raw.get("files") or []])
             self._invalidate()
         with self._ix_cond:
             self._ix_cond.notify()
@@ -1461,7 +1451,6 @@ class Store:
             self.meta.append({"t": "d", "ih": ih.lower()})
             self._delete_doc(d)
             self.live_count -= 1
-            self.hidden.pop(ih.lower(), None)
             self._invalidate()
             return True
 
@@ -1537,7 +1526,7 @@ class Store:
                 return None
             due = int(self.due(np.array([d]))[0])
             state = STATES[int(self.states(np.array([d]))[0])]
-            hidden_by = list(self.hidden.get(ih.lower(), ())) + (["ai"] if self.ai_hides(d) else [])
+            hidden_by = list(self.hidden.get(ih)) + (["ai"] if self.ai_hides(d) else [])
         out = self.full(d)                                   # disk reads OUTSIDE the lock
         out["magnet"] = magnet_of(out)
         pl = out.get("piece_length") or 0
@@ -1653,12 +1642,7 @@ class Store:
     # ================================================================== hiding (admin panel)
     def hidden_docs(self):
         """Sorted document ids hidden from the public: admin rules + AI moderation (each cached until it changes)."""
-        key, arr = self._hidden_docs
-        h = self.hidden
-        if key is not h:
-            docs = sorted(d for d in (self.doc(ih) for ih in list(h)) if d >= 0)
-            arr = np.array(docs, np.int64)
-            self._hidden_docs = (h, arr)
+        arr = self.hidden.docs()
         ai = self.ai_hidden_docs()
         if not len(ai):
             return arr
@@ -1673,119 +1657,7 @@ class Store:
 
     def is_hidden(self, ih):
         d = self.doc(ih)
-        return ih.lower() in self.hidden or (d >= 0 and self.ai_hides(d))
-
-    def _rule_candidates(self, m):
-        """Superset of the documents that CAN match a word rule (from the index). None = everything must be checked."""
-        if m.mode != "word":
-            return None
-        toks = [t for t in m.tokens if t not in _LETTERS]           # the index does not store single letters
-        if not toks:
-            return None
-        if self.n_ready > self.index.indexed_upto():
-            return None                                              # index incomplete: check everything
-
-        def inter(field):
-            acc = None
-            for t in toks:
-                p = self.index.postings(field + t.encode())
-                acc = p if acc is None else np.intersect1d(acc, p, assume_unique=True)
-                if not len(acc):
-                    break
-            return acc if acc is not None else np.zeros(0, np.uint32)
-        parts = []
-        if m.scope in ("all", "name"):
-            parts.append(inter(b"n"))
-        if m.scope in ("all", "files"):
-            parts.append(inter(b"f"))
-        return np.unique(np.concatenate(parts)).astype(np.int64) if parts else np.zeros(0, np.int64)
-
-    def _rules_sig(self):
-        rules = sorted((m.id, m.scope, m.mode, getattr(m, "needle", None) or (m.rx.pattern if m.rx else "")) for m in self.rules.active())
-        return hashlib.sha1(json.dumps(rules).encode()).hexdigest()
-
-    def _save_hidden(self, n):
-        """hidden.json: which torrents the rules hide, so a restart does not have to scan every file list again."""
-        if not getattr(self, "_hidden_ready", False):           # not computed yet (startup): nothing valid to save
-            return
-        if not self.rules.active() and not os.path.exists(os.path.join(self.dir, "hidden.json")):
-            return
-        with self.lock:
-            snap = {"sig": self._hidden_sig, "n": n, "hidden": {ih: list(v) for ih, v in self.hidden.items()}}
-        atomic_write(os.path.join(self.dir, "hidden.json"), snap)
-
-    def _load_hidden(self):
-        """Saved list valid for the current rules: load it and evaluate only the torrents added after it."""
-        t0 = time.time()
-        h = load_json(os.path.join(self.dir, "hidden.json"), None)
-        if not isinstance(h, dict) or h.get("sig") != self._rules_sig() or not 0 <= int(h.get("n", -1)) <= self.cols.n:
-            return None
-        new = {ih: tuple(v) for ih, v in (h.get("hidden") or {}).items() if self.doc(ih) >= 0}
-        matchers = self.rules.active()
-        tail = np.arange(int(h["n"]), self.cols.n, dtype=np.int64)
-        tail = tail[(self.cols.c["flags"][tail] & F_DELETED) == 0]
-        for d, r in self.iter_cold(tail):
-            hits = evaluate(matchers, r.get("name") or self.name_of(d), [x[0] for x in r.get("files") or []])
-            if hits:
-                new[self.cols.ih_hex(d)] = tuple(hits)
-        self.hidden = new
-        self._hidden_sig = h["sig"]
-        took = round(time.time() - t0, 2)
-        self.hidden_info = {"at": int(time.time()), "took_s": took, "scanned": len(tail)}
-        return {"hidden": len(new), "took_s": took, "scanned": len(tail), "cached": True}
-
-    def _rule_scan(self, matchers):
-        """(ih, name, paths, seeders) of the torrents to evaluate, reading the files from meta.log."""
-        cands = []
-        for m in matchers:
-            c = self._rule_candidates(m)
-            if c is None:
-                cands = None
-                break
-            cands.append(c)
-        live = self.cols.live()
-        docs = live if cands is None else np.intersect1d(np.unique(np.concatenate(cands)) if cands else np.zeros(0, np.int64), live)
-        C = self.cols.c
-        for d, r in self.iter_cold(docs):
-            yield self.cols.ih_hex(d), r.get("name") or self.name_of(d), [x[0] for x in r.get("files") or []], int(C["cseeds"][d])
-
-    def recompute_hidden(self):
-        """Recomputes which torrents the active rules hide (outside the lock: the crawler and the web keep going)."""
-        with self._recompute_lock:
-            t0 = time.time()
-            sig = self._rules_sig()
-            matchers = self.rules.active()
-            n0 = self.cols.n
-            new, scanned = {}, 0
-            if matchers:
-                for ih, name, paths, _ in self._rule_scan(matchers):
-                    scanned += 1
-                    hits = evaluate(matchers, name, paths)
-                    if hits:
-                        new[ih] = tuple(hits)
-            with self.lock:
-                for ih, v in self.hidden.items():         # indexed during the scan: already evaluated by save_torrent
-                    if self.doc(ih) >= n0:
-                        new[ih] = v
-                self.hidden = new
-                self._hidden_sig = sig                    # the rules this list was computed with
-                self._invalidate()
-            took = round(time.time() - t0, 2)
-            self.hidden_info = {"at": int(time.time()), "took_s": took, "scanned": scanned}
-            self._hidden_ready = True
-            return {"hidden": len(new), "took_s": took, "scanned": scanned}
-
-    def preview_rule(self, matcher, limit=20):
-        """What a rule would hide (without saving it)."""
-        hits, scanned = [], 0
-        for ih, name, paths, sd in self._rule_scan([matcher]):
-            scanned += 1
-            if evaluate([matcher], name, paths):
-                hits.append((sd, ih, name))
-        hits.sort(reverse=True)
-        hid = self.hidden
-        return {"count": len(hits), "already_hidden": sum(1 for _, ih, _ in hits if ih in hid),
-                "sample": [{"ih": ih, "name": n, "seeders": sd} for sd, ih, n in hits[:limit]], "scanned": scanned}
+        return ih in self.hidden or (d >= 0 and self.ai_hides(d))
 
     def match_details(self, ih, max_files=8):
         """Where each rule matches in a torrent (name / files), with spans to highlight."""
@@ -2180,7 +2052,6 @@ class Store:
         with self.lock:
             st_count = Counter(h.get("status") for h in self.hashes.values())
             n = self.cols.n
-            hid = self.hidden
             hidden_docs = self.hidden_docs()
         C = self.cols.c
         age_edges = np.array([lim for _, lim in AGE_BUCKETS[:-1]], np.float64)
@@ -2278,7 +2149,6 @@ class Store:
             "age_buckets": [{"name": label, "count": int(age_b[i])} for i, (label, _) in enumerate(AGE_BUCKETS)],
             "sources": [{"name": k, "count": v} for k, v in self.sources.most_common()],
             "counters": dict(c), "first_start": self.first_start, "journal_lines": self.wal.size,
-            "hidden": len(hid),
             "tombstones": self.graves.count(),
             "storage": self.storage_stats(),
         }
@@ -2420,7 +2290,7 @@ class Store:
                         fresh.spill_dir = self.dir
                         self.cols = fresh
                         cols.release()
-        self._save_hidden(n)
+        self.hidden.save(n)
         for g, p in _WAL.files(self.dir):
             if g < extra["wal_gen"]:
                 try:
@@ -2449,6 +2319,7 @@ class Store:
         self.stats.flush(force)
 
     def close(self):
+        self.hidden.stop()
         self._ix_stop = True
         with self._ix_cond:
             self._ix_cond.notify_all()

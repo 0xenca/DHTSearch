@@ -30,7 +30,7 @@ print("rule validation: OK")
 
 # ---------------------------------------------------------------- modes and scopes
 def prev(term, scope="all", mode="word"):
-    return {x["ih"] for x in st.preview_rule(Matcher({"id": "p", "term": term, "scope": scope, "mode": mode}), 50)["sample"]}
+    return {x["ih"] for x in st.hidden.preview(Matcher({"id": "p", "term": term, "scope": scope, "mode": mode}), 50)["sample"]}
 assert prev("foo") == {H(4)}, prev("foo")                                  # whole word: not "foobar"
 assert prev("foo", mode="substring") == {H(3), H(4)}
 assert prev("foo bar") == {H(4)}                                           # word sequence
@@ -43,23 +43,23 @@ print("word / substring / regex modes and scopes: OK")
 
 # ---------------------------------------------------------------- hide from search
 assert H(2) in ids("holiday")
-r = st.rules.add("secretstuff", "files", "word"); st.recompute_hidden()
+r = st.rules.add("secretstuff", "files", "word"); st.hidden.sync(); st.hidden.run_now()
 assert set(st.hidden) == {H(2), H(5)}
 assert H(2) not in ids("holiday") and not ids("secretstuff") and H(5) not in ids("pack")
 assert H(2) not in ids("") and H(5) not in ids("")                         # not on the front page either
 assert st.search({"q": ""})["total"] == 4
 assert not any(s["text"].endswith("holiday") for s in st.suggest("holi")), st.suggest("holi")
 assert all(x["ih"] not in st.hidden for x in st.related(H(3)))
-assert st.analytics()["hidden"] == 2 and all(t["ih"] not in st.hidden for t in st.analytics()["top_seeded"])
+assert "hidden" not in st.analytics() and all(t["ih"] not in st.hidden for t in st.analytics()["top_seeded"])
 assert H(2) in st.torrents                                                 # NOT deleted
 # new torrent matching the rule: hidden when indexed
 mk(st, 7, "Another", [("x/SecretStuff.doc", 100)])
 assert H(7) in st.hidden and H(7) not in ids("another")
 # pause the rule -> visible again; re-enable -> hidden
-st.rules.update(r["id"], enabled=False); st.recompute_hidden()
+st.rules.update(r["id"], enabled=False); st.hidden.sync()
 assert not st.hidden and H(2) in ids("holiday")
-st.rules.update(r["id"], enabled=True); st.recompute_hidden()
-assert H(2) in st.hidden
+st.rules.update(r["id"], enabled=True); st.hidden.sync()
+assert set(st.hidden) == {H(2), H(5), H(7)}, "pausing and enabling apply at once, without a pass"
 det = st.match_details(H(2))
 assert det and det[0]["in_name"] is False and det[0]["files"][0]["path"] == "Holiday/SecretStuff/notes.txt"
 a, b = det[0]["files"][0]["spans"][0]
@@ -82,7 +82,7 @@ e = R(ps, H(2), "203.0.113.6")
 assert e["port"] == 6882 and e["role"] == 0 and e["src"] == "cd" and e["client"] == "Transmission", e
 ps.note(H(2), "203.0.113.6", 6882, -1, "", "a")                          # unknown role does not downgrade
 assert R(ps, H(2), "203.0.113.6")["role"] == 0
-agg = {x["ip"]: x for x in ps.aggregate(list(st.hidden), hidden=st.hidden)}
+agg = {x["ip"]: x for x in ps.aggregate(list(st.hidden), hidden=set(st.hidden))}
 assert agg["203.0.113.5"]["role"] == 1 and agg["203.0.113.5"]["elsewhere"] == 1
 assert agg["198.51.100.9"]["elsewhere"] == 1 and agg["203.0.113.6"]["elsewhere"] == 0
 found = ps.find([ipaddress.ip_network("203.0.113.0/24")])
@@ -126,6 +126,7 @@ from version import __version__
 v = c.get("/api/version").json
 assert v == {"version": __version__}, "only the number is published (no version history)"
 sj = c.get("/api/stats").json
+assert "hidden" not in str(sj), "the public must not know that there are hidden torrents (progress of the rules included)"
 assert sj["version"] == __version__ and "changelog" not in sj and "version_date" not in sj
 _cl = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "CHANGELOG.md"), encoding="utf-8").read()
 assert _cl.split("\n## ", 1)[1].startswith(__version__ + " "), "CHANGELOG.md: the first entry must be the current version"
@@ -144,6 +145,10 @@ print("torrent health history limited to 30 days in the API: OK")
 assert c.get("/api/admin/me").json == {"admin": False}
 assert c.get("/api/admin/rules").status_code == 401
 assert c.get(f"/api/torrent/{H(2)}").status_code == 404                       # hidden: public 404
+_un = "ab" * 20                                                               # not indexed: hidden ones must answer exactly the same
+for _u in ("/api/torrent/%s", "/api/torrent/%s/related"):
+    _a, _b = c.get(_u % H(2)), c.get(_u % _un)
+    assert (_a.status_code, _a.json) == (_b.status_code, _b.json), _u
 assert c.get(f"/api/torrent/{H(1)}").status_code == 200 and "hidden_by" not in c.get(f"/api/torrent/{H(1)}").json
 assert c.post("/api/admin/login", json={"password": "nope"}).status_code == 403
 assert c.post("/api/admin/login", data={"password": "admin"}).status_code == 415   # form post: rejected (CSRF)

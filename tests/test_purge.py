@@ -59,7 +59,7 @@ assert sorted(int(x) for x in st.dead_candidates(100, now)) == [], "100 days: no
 assert st.purge_dead(0) == 0, "0 days = off"
 
 live0 = st.live_count
-st.hidden[H(2)] = ("rule1",)                                     # hidden by a rule: deleted, but no tombstone
+st.rules.add("purge test 2", "name", "word"); st.hidden.sync(); st.hidden.run_now()   # hidden by a rule: deleted, but no tombstone
 assert st.purge_dead(60, now) == 3
 assert st.live_count == live0 - 3 and st.counters["dead_purged"] == 3
 assert st.get(H(1)) is None and st.get(H(7)) is None and st.get(H(3)) is not None

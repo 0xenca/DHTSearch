@@ -255,7 +255,8 @@ SECTIONS = {"Probe endings": {"probe_timeout", "nopeer_giveup", "fetch_lookups",
             "Unresponsive DHT nodes": {"dht_bad_min", "dht_bad_max"},                             # 5.8
             "DHT lookups": {"lookup_enough"},
             "Worker balance": {"cpu_balance", "cpu_balance_min"},                               # 5.9
-            "Sampled hashes": {"ask_origin"}, "Failed hashes": {"failed_retry_h"}}              # 5.10
+            "Sampled hashes": {"ask_origin"}, "Failed hashes": {"failed_retry_h"},              # 5.10
+            "Hide rules": {"rules_scan_rate"}}                                                  # 5.12
 for g, keys in SECTIONS.items():
     assert g in SET.GROUPS and {k for k, s in SET.SPEC.items() if s["group"] == g} == keys, g
     assert all(SET.SPEC[k]["apply"] == "live" and SET.SPEC[k]["env"] is None and SET.SPEC[k]["dest"] == k for k in keys), g

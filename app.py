@@ -86,7 +86,7 @@ def api_related(ih):
     if not _HASH_RE.match(ih):
         return jsonify([]), 400
     if STATE["store"].is_hidden(ih) and not admin.is_admin():
-        return jsonify([]), 404
+        return jsonify([])                          # the same answer as for a torrent nobody has indexed
     return jsonify(STATE["store"].related(ih))
 
 
@@ -214,6 +214,7 @@ def main():
     p.add_argument("--no-ask-origin", dest="ask_origin", action="store_false",
                    help="do not ask the DHT node whose BEP 51 sample brought a hash first in its metadata probe")
     p.add_argument("--failed-retry-h", type=int, default=6, help="hours a hash that gave no metadata is not probed again (0-24; 0 = only the last 20,000 failed hashes wait)")
+    p.add_argument("--rules-scan-rate", type=int, default=1000, metavar="N", help="torrents already indexed that a new hide rule checks per second, in the background (50-20000)")
     p.add_argument("--getpeers-share", type=float, default=1.0, help="most of the metadata probes that may take hashes seen only in get_peers queries (0-1; 1 = no limit)")
     p.add_argument("--scan-alive-h", type=int, default=6, help="re-scan interval of alive torrents (hours)")
     p.add_argument("--scan-weak-h", type=int, default=12, help="re-scan interval of torrents with leechers only (hours)")
@@ -294,6 +295,7 @@ def main():
     store.purge_dead_days = args.purge_dead_days if args.purge_dead_days <= 0 else max(args.purge_dead_days, 14)
     store.set_rescan(min(max(args.rescan_batch, 256), 50000), min(max(args.rescan_refill_s, 1), 60))
     store.set_failed_retry(min(max(args.failed_retry_h, 0), 24))
+    store.hidden.rate = min(max(args.rules_scan_rate, 50), 20000)
     store.getpeers_share = min(max(args.getpeers_share, 0.0), 1.0)
     store.set_intervals({k: min(max(getattr(args, k), SET.SPEC[k]["min"]), SET.SPEC[k]["max"]) for k in SCAN_KEYS})
     STATE["store"] = store
@@ -332,6 +334,7 @@ def main():
         from sysload import available_cores
         n_workers = resolve_workers(args.workers, available_cores(), args.mem_budget or auto_budget_mb())
         crawler = ShardedCrawler(store, ccfg, n_workers)
+        store.hidden.load = lambda: crawler.dispatch.factor      # hide rules: slower while the Store is busy
         logging.info("crawler: %d worker process(es), DHT ports %d-%d (%s)", n_workers,
                      args.dht_port, args.dht_port + n_workers - 1, "auto" if args.workers <= 0 else "--workers")
         STATE["workers"] = n_workers

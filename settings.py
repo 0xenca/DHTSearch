@@ -34,6 +34,7 @@ PC, DN = "Peer connections", "DHT node"          # 5.7
 BN, LK = "Unresponsive DHT nodes", "DHT lookups"   # 5.8
 WB = "Worker balance"                                # 5.9
 SO, FH = "Sampled hashes", "Failed hashes"         # 5.10
+HR = "Hide rules"                                    # 5.12
 # key, type, min, max, group, apply, installer variable, argparse dest (None = not a service option), label, help
 _S = [
     ("max_probes", int, 1, 5000, "Crawler", "live", "TS_MAX_PROBES", "max_probes", "Simultaneous probes",
@@ -161,6 +162,10 @@ _S = [
      "scrape still promotes those the trackers know)."),
     ("queue_max", int, 100, 100000, "Discovery", "live", None, "queue_max", "Queue size (each)",
      "Pending infohashes kept per queue (4 queues); the oldest are dropped when full."),
+    ("rules_scan_rate", int, 50, 20000, HR, "live", None, "rules_scan_rate", "Past torrents checked per second",
+     "A new or enabled hide rule applies at once to every torrent indexed from then on; those indexed before are checked in "
+     "the background, newest first, at most this many per second, and down to half of it while the storage is busy. "
+     "1 000 = a million torrents in 17-33 minutes. Higher = sooner, more CPU and disk reads in the main process."),
     ("mem_budget", int, 0, 65536, "Memory", "live", "TS_MEM_BUDGET", "mem_budget", "Memory budget (MB)",
      "Program memory the service may use; the memory guard slows the crawler above 75 %. 0 = automatic."),
     ("purge_dead_days", int, 0, 3650, "Maintenance", "live", "TS_PURGE_DEAD_DAYS", "purge_dead_days", "Delete dead torrents after (days)",
@@ -526,6 +531,10 @@ class Manager:
             st = self._hook("store")
             if st is not None:
                 st.set_failed_retry(value)
+        elif key == "rules_scan_rate":
+            st = self._hook("store")
+            if st is not None:
+                st.hidden.rate = int(value)
         elif key == "getpeers_share":
             st = self._hook("store")
             if st is not None:

@@ -132,18 +132,18 @@ def process_memory():
     return out
 
 
-def drop_cache(path_or_fd):
+def drop_cache(path_or_fd, start=0, size=0):
     """Asks the kernel to drop the (clean) page cache of a file the service has just read or written in bulk (journal at
-    startup, compaction, building the file-name index). Only a hint: the data stays on disk and is read again if needed."""
+    startup, compaction, building the file-name index), or of a part of it (size 0 = to the end). Only a hint: the data stays on disk and is read again if needed."""
     if not hasattr(os, "posix_fadvise"):
         return False
     try:
         if isinstance(path_or_fd, int):
-            os.posix_fadvise(path_or_fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            os.posix_fadvise(path_or_fd, start, size, os.POSIX_FADV_DONTNEED)
             return True
         fd = os.open(path_or_fd, os.O_RDONLY)
         try:
-            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            os.posix_fadvise(fd, start, size, os.POSIX_FADV_DONTNEED)
         finally:
             os.close(fd)
         return True

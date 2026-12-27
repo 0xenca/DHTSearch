@@ -16,12 +16,14 @@ import time
 from collections import deque
 from datetime import timedelta
 
+import numpy as np
 from flask import Blueprint, jsonify, request, session
 
 from hiderules import Matcher, check
 from peers import parse_ip_specs
 import settings as SET
 from records import health_state
+from store import RecView
 from textutil import magnet_of
 
 log = logging.getLogger("admin")
@@ -142,19 +144,11 @@ def me():
 
 
 # ------------------------------------------------------------------ status
-def _rule_counts(st):
-    c = {}
-    for rids in list(st.hidden.values()):
-        for r in rids:
-            c[r] = c.get(r, 0) + 1
-    return c
-
-
 @bp.get("/status")
 def status():
     st = _store()
     return jsonify({"hidden": len(st.hidden), "torrents": len(st.torrents), "rules": len(st.rules.list()),
-                    "recompute": st.hidden_info, "peers": st.peers.summary(), "forced_pending": st.forced_pending(),
+                    "rules_pass": st.hidden.status()[1], "peers": st.peers.summary(), "forced_pending": st.forced_pending(),
                     "default_password": default_password()})
 
 
@@ -400,11 +394,17 @@ def verify_get(vid):
 @bp.get("/rules")
 def rules_list():
     st = _store()
-    counts = _rule_counts(st)
-    rules = st.rules.list()
-    for r in rules:
-        r["count"] = counts.get(r["id"], 0)
-    return jsonify({"rules": rules, "hidden": len(st.hidden), "recompute": st.hidden_info})
+    known, scan = st.hidden.status()
+    rules = [{**r, **known.get(r["id"], {"count": 0, "matches": 0, "progress": 0.0})} for r in st.rules.list()]
+    return jsonify({"rules": rules, "hidden": len(st.hidden), "rules_pass": scan})
+
+
+def _rules_changed(st):
+    """Applies a change of the rules: at once to what is known, the rest in the background (rulescan.py). Waits a moment, so
+    a rule on few torrents answers with its final figures."""
+    st.hidden.sync()
+    st.hidden.settle(0.4)
+    return st.hidden.status()
 
 
 def _rule_input():
@@ -422,7 +422,7 @@ def rules_preview():
     if problem:
         return jsonify({"error": problem}), 400
     m = Matcher({"id": "preview", "term": term, "scope": scope, "mode": mode})
-    return jsonify(_store().preview_rule(m))
+    return jsonify(_store().hidden.preview(m))
 
 
 @bp.post("/rules")
@@ -433,9 +433,8 @@ def rules_add():
         rule, problem = st.rules.try_add(term, scope, mode, note)
     if problem:
         return jsonify({"error": problem}), 400
-    res = st.recompute_hidden()
-    rule["count"] = _rule_counts(st).get(rule["id"], 0)
-    return jsonify({"rule": rule, **res})
+    known, scan = _rules_changed(st)
+    return jsonify({"rule": {**rule, **known.get(rule["id"], {})}, "rules_pass": scan})
 
 
 @bp.patch("/rules/<rid>")
@@ -446,8 +445,8 @@ def rules_update(rid):
     rule = st.rules.update(rid, **changes)
     if not rule:
         return jsonify({"error": "does not exist"}), 404
-    res = st.recompute_hidden() if "enabled" in changes else {}
-    return jsonify({"rule": rule, **res})
+    known, scan = _rules_changed(st) if "enabled" in changes else st.hidden.status()
+    return jsonify({"rule": {**rule, **known.get(rid, {})}, "rules_pass": scan})
 
 
 @bp.delete("/rules/<rid>")
@@ -455,7 +454,8 @@ def rules_delete(rid):
     st = _store()
     if not st.rules.delete(rid):
         return jsonify({"error": "does not exist"}), 404
-    return jsonify({"ok": True, **st.recompute_hidden()})
+    st.hidden.sync()
+    return jsonify({"ok": True, "hidden": len(st.hidden)})
 
 
 # ------------------------------------------------------------ hidden content
@@ -464,11 +464,11 @@ def _brief(st, r):
             "peers": r.get("cpeers", 0), "claimed_seeders": r["seeders"], "verified": r.get("health_src") == "scrape",
             "state": health_state(r),
             "category": r["category"], "indexed_at": r.get("indexed_at", 0), "health_at": r.get("health_at", 0),
-            "known_peers": st.peers.count(r["ih"]), "hidden_by": list(st.hidden.get(r["ih"], ()))}
+            "known_peers": st.peers.count(r["ih"]), "hidden_by": list(st.hidden.get(r["ih"]))}
 
 
 def _hidden_ihs(st, rule=None):
-    return [ih for ih, rids in list(st.hidden.items()) if not rule or rule in rids]
+    return [st.cols.ih_hex(d) for d in st.hidden.docs(rule).tolist()]
 
 
 @bp.get("/hidden")
@@ -482,16 +482,18 @@ def hidden_list():
         per = min(100, max(5, int(request.args.get("per_page", 20))))
     except ValueError:
         page, per = 1, 20
-    with st.lock:
-        recs = [st.torrents[ih] for ih in _hidden_ihs(st, rule) if ih in st.torrents]
-        if q:
-            recs = [r for r in recs if q in r["name"].lower() or q == r["ih"][: len(q)]]
-        key = {"seeders": lambda r: (r.get("cseeds", 0), r.get("cpeers", 0)), "date": lambda r: r.get("indexed_at", 0),
-               "size": lambda r: r["size"], "name": lambda r: r["name"].lower(),
-               "peers_known": lambda r: st.peers.count(r["ih"])}.get(sort, lambda r: r.get("cseeds", 0))
-        recs.sort(key=key, reverse=sort != "name")
-        total = len(recs)
-        items = [_brief(st, r) for r in recs[(page - 1) * per: page * per]]
+    docs, C = st.hidden.docs(rule), st.cols.c               # sorted by columns, without the lock: may be many
+    if q:
+        docs = np.array([d for d in docs.tolist() if q in st.name_of(d).lower() or st.cols.ih_hex(d).startswith(q)], np.int64)
+    if sort == "name":
+        docs = sorted(docs.tolist(), key=lambda d: st.name_of(d).lower())
+    elif sort == "peers_known":
+        docs = sorted(docs.tolist(), key=lambda d: -st.peers.count(st.cols.ih_hex(d)))
+    else:
+        keys = {"date": ("indexed_at",), "size": ("size",)}.get(sort, ("cpeers", "cseeds"))     # the last one first
+        docs = docs[np.lexsort([-C[k][docs].astype(np.int64) for k in keys])].tolist()
+    total = len(docs)
+    items = [_brief(st, RecView(st, d)) for d in docs[(page - 1) * per: page * per]]
     for it in items:                                        # where it matches (outside the lock: decompresses files)
         it["matches"] = st.match_details(it["ih"], max_files=5)
     return jsonify({"total": total, "page": page, "per_page": per, "pages": max(1, -(-total // per)), "results": items})
@@ -516,10 +518,8 @@ def refresh():
     b = request.get_json(silent=True) or {}
     ihs = [str(x).lower() for x in (b.get("ihs") or [])][:1000]
     if not ihs:
-        ihs = _hidden_ihs(st, b.get("rule") or None)
-        with st.lock:                                       # those most likely to answer first
-            ihs.sort(key=lambda ih: (st.torrents[ih].get("cseeds", 0), st.torrents[ih]["seeders"]) if ih in st.torrents
-                     else (-1, -1), reverse=True)
+        docs, C = st.hidden.docs(b.get("rule") or None), st.cols.c       # those most likely to answer first
+        ihs = [st.cols.ih_hex(d) for d in docs[np.lexsort([-C[k][docs].astype(np.int64) for k in ("seeders", "cseeds")])].tolist()]
     n = st.request_refresh(ihs)
     return jsonify({"queued": n, "pending": st.forced_pending()})
 
@@ -533,7 +533,7 @@ def peers_of_hidden():
     only_seeds = request.args.get("seeds") == "1"
     only_else = request.args.get("elsewhere") == "1"
     ihs = _hidden_ihs(st, rule)
-    rows = st.peers.aggregate(ihs, hidden=st.hidden)
+    rows = st.peers.aggregate(ihs, hidden=set(st.hidden))
     if only_seeds:
         rows = [r for r in rows if r["role"] == 1]
     if only_else:
@@ -555,7 +555,7 @@ def peer_search():
     from_seeds = str(b.get("from_seeds", "")) in ("1", "true", "True")
     bad = []
     if from_rule is not None:                              # "all peers of the hidden content" (of one rule or all)
-        rows = st.peers.aggregate(_hidden_ihs(st, from_rule or None), hidden=st.hidden)
+        rows = st.peers.aggregate(_hidden_ihs(st, from_rule or None), hidden=set(st.hidden))
         specs = [ipaddress.ip_address(r["ip"]) for r in rows if not from_seeds or r["role"] == 1]
     else:
         specs, bad = parse_ip_specs(str(b.get("ips", "")))

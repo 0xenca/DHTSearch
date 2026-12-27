@@ -139,7 +139,7 @@
       trackers: buildTrackers(),
       rules: [card({ title: "Hide from search" },
         UI.help(null, "Torrents whose name or files match disappear from search, autocomplete, \"similar\" and their public page. ",
-          h("b", null, "They are not deleted"), ": they stay indexed, keep being measured, and you can show them again by pausing or deleting the rule. Case and accents do not matter. ",
+          h("b", null, "They are not deleted"), ": they stay indexed, keep being measured, and you can show them again by pausing or deleting the rule. A new rule applies at once to what is indexed from then on; past torrents are checked little by little in the background. Case and accents do not matter. ",
           h("b", null, "Whole word"), ": \"foo\" hides \"Foo.Bar.mkv\" but not \"foobar\"; several words = that sequence. ",
           h("b", null, "Contains"), ": also inside other words. ", h("b", null, "Regex"), ": Python regular expression."),
         E.ruleForm, E.preview, E.rulesBox)],
@@ -638,7 +638,7 @@
       E.status.textContent = `${fmtNum(s.hidden)} of ${fmtNum(s.torrents)} torrents hidden · ` +
         (p.enabled ? `${fmtNum(p.entries)} peers stored (${fmtNum(p.ips)} distinct IPs in ${fmtNum(p.torrents)} torrents, retention ${p.ttl_days} d)` : "peer logging DISABLED (--no-peers)") +
         (s.forced_pending ? ` · ${fmtNum(s.forced_pending)} requested probes queued` : "") +
-        (s.recompute && s.recompute.at ? ` · rules applied ${fmtRel(s.recompute.at)} (${s.recompute.took_s} s)` : "");
+        (s.rules_pass.pending ? ` · hide rules: ${passText(s.rules_pass)}` : "");
     } catch {}
   }
   /* ---------------------------------------------------------------- trackers (setting "trackers", edited here) */
@@ -761,12 +761,14 @@
   }
 
   /* ---------------------------------------------------------------- rules */
+  const passText = p => `${fmtNum(p.pending)} past torrents left to check, about ${p.eta_s < 90 ? Math.max(p.eta_s, 1) + " s" : p.eta_s < 5400 ? Math.round(p.eta_s / 60) + " min" : fmtDec(p.eta_s / 3600) + " h"}`;
   async function loadRules() {
     const r = await req("GET", "/api/admin/rules");
     A.rules = r.rules; A.byId = Object.fromEntries(r.rules.map(x => [x.id, x]));
     fillRuleSelects();
     if (!r.rules.length) { E.rulesBox.replaceChildren(UI.empty("No rules yet", "Search shows everything indexed.")); return; }
-    E.rulesBox.replaceChildren(UI.table(["Term", "Where", "Match", "Hidden", "Created", "Status", ""], r.rules.map(rule => {
+    const p = r.rules_pass;
+    E.rulesBox.replaceChildren(...[p.pending ? UI.note(`Checking in the background: ${passText(p)} (Settings → Hide rules sets the pace). New torrents are already filtered.`) : null, UI.table(["Term", "Where", "Match", "Hidden", "Created", "Status", ""], r.rules.map(rule => {
       const toggle = UI.btn(rule.enabled ? "Pause" : "Enable", { kind: "ghost", sm: true });
       toggle.onclick = async () => {
         busy(toggle, true, "Applying…");
@@ -783,10 +785,12 @@
       const see = UI.btn("Show hidden", { kind: "quiet", sm: true, onclick: () => { setRule(rule.id); showSub("hidden", true); } });
       return h("tr", { class: rule.enabled ? "" : "is-muted" },
         h("td", null, h("code", { class: "mono" }, rule.term)), h("td", null, lbl(SCOPES, rule.scope)), h("td", null, lbl(MODES, rule.mode)),
-        h("td", null, h("b", null, fmtNum(rule.count))), h("td", { title: fmtDateTime(rule.created) }, fmtRel(rule.created)),
-        h("td", null, rule.enabled ? UI.tag("active", "ok") : UI.tag("paused", "warn")),
+        h("td", null, h("b", null, fmtNum(rule.count)), rule.enabled || !rule.matches ? null : h("span", { class: "note" }, ` (${fmtNum(rule.matches)} if enabled)`)),
+        h("td", { title: fmtDateTime(rule.created) }, fmtRel(rule.created)),
+        h("td", null, rule.enabled ? UI.tag("active", "ok") : UI.tag("paused", "warn"),
+          rule.progress < 1 ? h("span", { class: "note", title: "Torrents indexed before the rule, checked in the background, newest first" }, ` ${Math.floor(rule.progress * 100)} % checked`) : null),
         h("td", null, h("div", { class: "toolbar toolbar--end" }, see, toggle, del)));
-    }), "tbl--left"));
+    }), "tbl--left")].filter(Boolean));
   }
   const ruleBody = () => ({ term: E.term.value.trim(), scope: E.scope.value, mode: E.mode.value });
   async function previewRule() {
@@ -797,7 +801,7 @@
       const r = await req("POST", "/api/admin/rules/preview", b);
       E.preview.hidden = false;
       E.preview.replaceChildren(
-        h("p", null, h("b", null, fmtNum(r.count)), ` torrents match` + (r.already_hidden ? ` (${fmtNum(r.already_hidden)} were already hidden)` : "") + (r.count ? ". Those with most seeders:" : ".")),
+        h("p", null, h("b", null, fmtNum(r.count)), r.partial ? ` of the newest ${fmtNum(r.scanned)} torrents checked match (about ${fmtNum(r.estimate)} in all)` : ` torrents match` + (r.already_hidden ? ` (${fmtNum(r.already_hidden)} were already hidden)` : "") + (r.count ? ". Those with most seeders:" : ".")),
         r.sample.length ? h("ul", { class: "plain" }, r.sample.map(x => h("li", null, h("a", { class: "tlink", href: "/torrent/" + x.ih, target: "_blank", rel: "noopener" }, x.name), h("span", { class: "note" }, ` · ${fmtNum(x.seeders)} seeders`)))) : null);
     } catch (e) { E.preview.hidden = false; E.preview.replaceChildren(errBox(e)); }
     finally { busy(E.prevBtn, false); }
@@ -809,7 +813,7 @@
     try {
       const r = await req("POST", "/api/admin/rules", b);
       E.term.value = ""; E.preview.hidden = true;
-      toast(`Rule “${r.rule.term}” created: ${fmtNum(r.rule.count)} torrents hidden (${r.took_s} s).`);
+      toast(`Rule “${r.rule.term}” created: ${fmtNum(r.rule.count)} torrents hidden` + (r.rule.progress < 1 ? ` so far; ${passText(r.rules_pass)}.` : "."));
       A.rule = r.rule.id; A.hpage = 1;
       await refreshAll();
     } catch (e) { toast(e.message, true); }
@@ -964,7 +968,7 @@
     loadStatus();
     const sub = curSub();
     if ((sub === "settings" && CFG.dirty) || (sub === "trackers" && TRK.dirty)) return;
-    if (sub === "overview" || sub === "settings" || sub === "trackers") loadSub(sub);
+    if (sub === "overview" || sub === "settings" || sub === "trackers" || sub === "rules") loadSub(sub);
     else if (sub === "ai") loadAI();
   };
 })();

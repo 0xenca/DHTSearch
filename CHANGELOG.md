@@ -2,6 +2,24 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 5.12.0 — 2026-12-27
+
+Hide rules no longer load the storage, and the panel answers at once. `hidden.json` becomes `hidden.bin` (read and converted at the
+first start, no pass needed; going back to an older version makes it work the rules out again).
+- **Adding, pausing or enabling a rule does not read the catalogue again.** Before, any change worked every active rule out again
+  over the file lists of all the torrents, at full speed and with the panel waiting. Now each rule keeps its own matches:
+  pausing, enabling again and deleting only change which ones count. New torrents are checked against every rule when they are
+  indexed (paused ones too).
+- **Past torrents are checked in the background**, newest first (`rulescan.py`): *Past torrents checked per second* (`rules_scan_rate`,
+  1,000; new section *Hide rules* of Admin → Settings, live; CLI `--rules-scan-rate`), down to half of it while the storage is busy and
+  never more than 40 % of one core. A million torrents take 17-33 minutes. Whole-word rules read only what the search index
+  has for those words; rules on names only read the names. The pass goes on where it was after a pause, a restart or a
+  compaction. The start no longer waits for it.
+- Admin → Hide rules shows how much of the past each rule has checked and the time left. *Preview* takes at most 1.5 s: on a big
+  catalogue it checks the newest torrents and estimates the rest. The *Hidden* list no longer locks the storage while it sorts.
+- **The public cannot tell that there are hidden torrents:** `/api/stats` no longer returns how many there are, and
+  `/api/torrent/<ih>/related` answers the same for a hidden torrent as for one that is not indexed.
+
 ## 5.11.0 — 2026-12-27
 
 - `install.sh` no longer asks to back up `data/` before updating and makes no copy of it: the service runs in containers and

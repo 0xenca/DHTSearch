@@ -217,7 +217,8 @@ for i in range(0, 4500, 50):
     st.delete(H(f"r{i}"))
 st.rules.add("secretfile", "files", "substring")
 want = sum(1 for i in range(4500) if i % 9 == 0 and i % 50)
-assert st.recompute_hidden()["hidden"] == want
+st.hidden.sync(); st.hidden.run_now()
+assert len(st.hidden) == want
 got = [d for d, _ in st.iter_cold(np.arange(st.cols.n)[::-1])]
 assert got == sorted(got) and len(got) == st.cols.n, "every document once, in order, from one pass"
 assert st.export_v3(os.path.join(d6, "x.jsonl")) == 4500 - 90

@@ -83,6 +83,7 @@ CI (`.github/workflows/tests.yml`) installs `requirements.txt` and runs every `t
 | `tools.py` | `info`, `upgrade`, `compact`, `settings`, `export-v3` maintenance commands |
 | `compact.py` | Compaction (4.12): rewrites meta.log/names.dat/state.bin/health.bin/health.strings without deleted docs (`compact`), admin/auto request file run at start (`request(by=)`, `run_if_requested`), last report; automatic decision `auto_due`/`next_window` (5.2) |
 | `graves.py` | Tombstones (5.2): `Graves` (`add`, `get`, `count`, `merge`, `disk_bytes`), immutable sorted segments in `data/graves/`, mmap + bisection |
+| `rulescan.py` | What the hide rules hide (5.12): `HiddenRules` (`store.hidden`): matches per rule, background pass over past torrents, `hidden.bin`, preview |
 | `failmem.py` | Failed hashes remembered compactly (5.10): `FailedMemory` (Bloom filter per time slice, fixed memory) |
 | `migrate_es.py` | Import of ≤ 2.9 Spanish-format data |
 | `demo.py` | Synthetic activity for `--demo` (uses the real Store) |
@@ -92,7 +93,7 @@ CI (`.github/workflows/tests.yml`) installs `requirements.txt` and runs every `t
 ## Data directory (`data/`, never committed)
 
 `meta.log` (immutable metadata), `names.dat`, `state.bin` (+`.prev`, column checkpoint; its JSON header carries extras such as
-`conf_backfill`), `health-N.wal`, `health.bin` + `health.strings`, `index/`, `hashes.json(l)`, `hidden.json`, `stats.json`,
+`conf_backfill`), `health-N.wal`, `health.bin` + `health.strings`, `index/`, `hashes.json(l)`, `hidden.bin` (≤ 5.11 `hidden.json`), `stats.json`,
 `history_raw.jsonl`, `history_m5.jsonl`, `nodes.json`, `blocklist.txt`, `hidden_rules.json`, `peers.jsonl` (IPs: personal data),
 `ai.json`, `admin_secret.key` (secret), `settings.json` (panel settings), `admin_password.hash` (panel password, 0600),
 `autotune.jsonl`, `dht_own.bin` (worker 0) / `dht_own-<i>.bin` (worker i): bencoded node id + compact nodes; `worker_cfg` still names
@@ -210,8 +211,8 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   source: panel > `--tracker` > `data/trackers.txt` > `DEFAULT_TRACKERS` (resolved in `app.main` before `unit_values`).
 - Groups = the sections (`fieldset.setgroup`) of Admin → Settings, in SPEC order. The user wants **each improvement in its own
   section** (5.6): *Probe endings*, *Unreachable peers*, *Re-scan intervals*, *BEP 51 sampling*, *get_peers hashes*, 5.7: *Peer
-  connections*, *DHT node*, 5.8: *Unresponsive DHT nodes*, *DHT lookups*, 5.9: *Worker balance*, 5.10: *Sampled hashes*, *Failed hashes* (constants `PE`, `UP`, `RI`, `B5`,
-  `GP`, `PC`, `DN`, `BN`, `LK`, `WB`, `SO`, `FH`; `tests/test_settings.py` checks the members). Engine
+  connections*, *DHT node*, 5.8: *Unresponsive DHT nodes*, *DHT lookups*, 5.9: *Worker balance*, 5.10: *Sampled hashes*, *Failed hashes*, 5.12: *Hide rules* (constants `PE`, `UP`, `RI`, `B5`,
+  `GP`, `PC`, `DN`, `BN`, `LK`, `WB`, `SO`, `FH`, `HR`; `tests/test_settings.py` checks the members). Engine
   keys passed as they are: `app.ENGINE_KEYS` (numbers, clamped to SPEC) and `app.CHOICE_KEYS` (str in `settings.CHOICES`, else the
   first choice). A str setting with `CHOICES` is a `<select>` in the panel (`describe()` → `choices`).
 - Apply: `live` via `Manager.apply_live` (crawler `apply_setting`, store `queue_max`, guard budget, `scraper_pps` hook; `trackers` →
@@ -449,6 +450,22 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   attempt (`compact.last.json` `at`), no request pending, free disk ≥ `space_needed`; then `compact.request(by="auto")` +
   `admin.restart_soon()`. `GET /compact` adds `revived`, `tombstones`, `auto` {pct, hour, next_at (`next_window`, systemd only)}.
 - Tests: `tests/test_purge.py`, `tests/test_compact.py`, `tests/test_graves.py`, `tests/test_bep33.py`.
+
+## Hide rules (5.12, `rulescan.py`)
+
+- `Store.hidden` = `HiddenRules`; `_Rule` {matcher, enabled, `docs` (sorted uint32 doc ids matched, replaced never mutated), `left` (docs ≥
+  left are checked), `total`, `cands`}. Every change of `store.rules` (RuleBook) must be followed by `hidden.sync()` (no disk reads).
+  `save_torrent`/`import_record` → `on_new` (paused rules too, so `left` stays true). `ver` changes with anything that changes what is
+  hidden (`_delete_doc` included); `docs(rule=None)` caches the union by `ver` and skips deleted docs.
+- Thread `hide-rules` (`_loop`, only with `indexing=True`): `_step(limit)` = next ≤ 500 docs below the highest `left`, rules at the same point
+  share the read. Pace: `rate` (setting `rules_scan_rate`, hook `store`) × `load()` (= `crawler.dispatch.factor`, ≥ `MIN_FACTOR` 0.5), rest ≥
+  `WORK_REST` 1.5 × work, `BURST` 2000 docs without pauses after a change. `_candidates`: word rules → index postings (+ the docs not
+  indexed yet, ≤ `INDEX_TAIL`); name-only rules read `names.dat`; else `meta.log` (range dropped from the page cache).
+- `hidden.bin`: `DHTHIDE1`, u32 header length, JSON {n, last (infohash of doc n−1), rules}, uint32 ids. Written with each checkpoint;
+  `open()` checks docs ≥ n. `compact.py` writes it with the new ids (`save(live=)`). A pass ≤ `START_NOW` 3000 ends before the web starts.
+- **The public must not know that hidden torrents exist** (user's rule): figures and progress only under `/api/admin/*`; nothing in
+  `/api/stats`, and a hidden torrent answers exactly like one not indexed (`tests/test_admin.py`).
+- Tests: `tests/test_rulescan.py`.
 
 ## Frontend conventions (5.1 interface)
 

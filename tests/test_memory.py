@@ -140,12 +140,12 @@ print(f"RAM per torrent in columns: {col_bytes} B (+ names on disk, index on dis
 d5 = tempfile.mkdtemp(); s5 = S.Store(d5)
 for i in range(50):
     s5.save_torrent(H(f"h{i}"), {"name": f"thing {i} {'secret' if i % 5 == 0 else ''}", "size": 1, "files": [(f"f{i}.mkv", 1)]})
-s5.rules.add("secret", "name", "substring"); assert s5.recompute_hidden()["hidden"] == 10; s5.close()
-s5 = S.Store(d5); assert len(s5.hidden) == 10 and s5.hidden_info["scanned"] == 0, s5.hidden_info
+s5.rules.add("secret", "name", "substring"); s5.hidden.sync(); s5.hidden.run_now(); assert len(s5.hidden) == 10; s5.close()
+s5 = S.Store(d5); assert len(s5.hidden) == 10 and s5.hidden.checked == 0, s5.hidden.checked
 s5.save_torrent(H("h99"), {"name": "new secret", "size": 1, "files": [("a", 1)]}); s5.flush()
-s5 = S.Store(d5); assert len(s5.hidden) == 11 and s5.hidden_info["scanned"] == 1, "crash: only the torrents after the save are evaluated"
+s5 = S.Store(d5); assert len(s5.hidden) == 11 and s5.hidden.checked == 1, "crash: only the torrents after the save are evaluated"
 s5.rules.add("thing 1", "name", "substring"); s5.close()          # rule added but never applied (crash before recompute)
-s5 = S.Store(d5); assert len(s5.hidden) == 20, "the saved list belongs to other rules: recomputed"; s5.close()
+s5 = S.Store(d5); assert len(s5.hidden) == 20, "a rule the saved list does not have: checked at the start"; s5.close()
 print("hidden list saved with the checkpoint and tied to its rules: OK")
 
 # ---------------------------------------------------------------- packed peers
