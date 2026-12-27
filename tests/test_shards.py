@@ -85,6 +85,11 @@ def main():
     assert sent == [True, True, False, False, False] and rs.counters["hash_events"] == 3, "1st and 2nd sighting travel"
     assert rs.add_hash("ab" * 20, "announce", prio=True, peer=("1.2.3.4", 5)), "announces always travel"
     assert [e[0] for e in rs.ev] == ["h", "h", "h"] and rs.ev[0][1] == "ab" * 20
+    rs.add_hash("cd" * 20, "bep51", node=("1.2.3.4", 6881))
+    assert rs.ev[-1][5] == ("1.2.3.4", 6881) and rs.ev[0][5] is None, "5.10: the sampling node travels with the hash"
+    rs.nd["cd" * 20] = ("1.2.3.4", 6881)
+    assert rs.hash_node("cd" * 20) == ("1.2.3.4", 6881) and rs.hash_node("cd" * 20) is None, "taken once"
+    del rs.ev[-1]
     assert "x" in rs.torrents and rs.next_pending() is None
     rs.peers.note("ab" * 20, "1.2.3.4", 1, -1, "", "d")
     assert rs.ev[-1][0] == "h", "DHT-only peers are not sent unless kept"

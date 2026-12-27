@@ -792,6 +792,12 @@ Knobs that DO increase the load — use them deliberately:
 - **get_peers hashes (5.6, `getpeers_share`, 1 = no limit).** Hashes seen only in someone's get_peers query rarely get metadata
   (~2 % in production, ~8 % for BEP 51 samples); at most this share of the last 1000 metadata probes takes them, the rest of the
   slots go to the other queues or to re-scans (`getpeers_held`).
+- **Sampled hashes (5.10, Admin → Settings → *Sampled hashes*, `ask_origin`, on).** The DHT node whose BEP 51 sample listed a hash
+  stores peers for it: the metadata probe asks it at once, along with the closest nodes. Counters `origin_asked`, `origin_gave`,
+  `origin_only`, `metadata_ok_origin` (Analytics → *Connections* → *DHT node*). CLI `--no-ask-origin`.
+- **Failed hashes (5.10, Admin → Settings → *Failed hashes*, `failed_retry_h`, 6 h, 0-24).** A hash that gave no metadata is not
+  probed again for this long unless someone announces it (≤ 7 MB, memory only; 0 = only the last 20,000 failed ones wait).
+  Counter `failed_skipped`. CLI `--failed-retry-h`.
 - Connecting directly to whoever announces (`connect_peer`) adds at most ~1 connection per announce with IP:port (~2/s in production).
 
 In `/api/stats` → `live`: `incoming_connections` (if it stays at 0, the port is not open on the router), `connection_attempts` and

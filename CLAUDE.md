@@ -81,6 +81,7 @@ CI (`.github/workflows/tests.yml`) installs `requirements.txt` and runs every `t
 | `tools.py` | `info`, `upgrade`, `compact`, `settings`, `export-v3` maintenance commands |
 | `compact.py` | Compaction (4.12): rewrites meta.log/names.dat/state.bin/health.bin/health.strings without deleted docs (`compact`), admin/auto request file run at start (`request(by=)`, `run_if_requested`), last report; automatic decision `auto_due`/`next_window` (5.2) |
 | `graves.py` | Tombstones (5.2): `Graves` (`add`, `get`, `count`, `merge`, `disk_bytes`), immutable sorted segments in `data/graves/`, mmap + bisection |
+| `failmem.py` | Failed hashes remembered compactly (5.10): `FailedMemory` (Bloom filter per time slice, fixed memory) |
 | `migrate_es.py` | Import of ≤ 2.9 Spanish-format data |
 | `demo.py` | Synthetic activity for `--demo` (uses the real Store) |
 | `static/` | Web interface (5.1, no build step): `core.js` (helpers, formats, icons, components `UI.*`, `Layers`, `plot`, `attachSuggest`, theme, version, **autoRefresh**), `search.js` (tab router + home + results + filters), `stats.js` (analytics), `torrent.js` (torrent page), `admin.js` (admin console), `ui.css` (the design system), `logo.svg`, `favicon.svg`, `index.html`, `torrent.html` |
@@ -152,6 +153,14 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
 - get_peers hashes (5.6, setting `getpeers_share`, group *get_peers hashes*, live via hook `store`): `Store.next_pending` skips the
   `getpeers` queue (counter `getpeers_held`) while it had ≥ that share of the last `GETPEERS_WINDOW` 1000 fetch starts (`_starts` deque
   of bools + `_starts_gp`, `_note_start`); 1 = no limit, 0 = never. The coordinator's `_fill` then gives the slot to a re-scan.
+- Failed hashes (5.10, setting `failed_retry_h`, group *Failed hashes*, live via hook `store` → `Store.set_failed_retry`): `hashes` keeps
+  the full state of ≤ `FAILED_MAX` failed ones; `mark_failed` (final) also adds to `Store.failed_mem` (`failmem.FailedMemory`: `SLICES` 6
+  Bloom filters of 1 MiB, new slice every ttl/6 or `SLICE_MAX` 500k, ≤ 7; memory only, cleared at critical memory). `add_hash` of an
+  unknown hash without peer/prio that is in it → False, counter `failed_skipped`. 0 = off.
+- Hash origin (5.10, setting `ask_origin`, group *Sampled hashes*, live, engine): `_on_samples` → `add_hash(..., node=)` → event `h` 6th
+  field → `HashState.nd` → `Store.hash_node` → 5th field of a job → `RemoteStore.nd` → `Job.origin` → `krpc.lookup(first=, on_first=)`:
+  asked at once whatever its distance or `bad` mark. node.stats `first_asked/_gave/_only` → `origin_asked`/`origin_gave`/`origin_only`
+  (`DHT_OTHER`); `metadata_ok_origin` = metadata from a peer in `Job.origin_peers`.
 - Batch scrape (`scraper.py`): `store.prescrape_candidates` marks `HashState.ps` = 1 (asked), `prescrape_result` sets 2 and enqueues in
   `prio`; `store.light_candidates` walks the catalogue with a cursor (≤ 4 chunks per call, one lap at most, rests 5 min after an
   empty lap); `store.update_light` → `_apply_light` (claims, health_at, src; never history, confirmed figures or checked_at).
@@ -199,8 +208,8 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   source: panel > `--tracker` > `data/trackers.txt` > `DEFAULT_TRACKERS` (resolved in `app.main` before `unit_values`).
 - Groups = the sections (`fieldset.setgroup`) of Admin → Settings, in SPEC order. The user wants **each improvement in its own
   section** (5.6): *Probe endings*, *Unreachable peers*, *Re-scan intervals*, *BEP 51 sampling*, *get_peers hashes*, 5.7: *Peer
-  connections*, *DHT node*, 5.8: *Unresponsive DHT nodes*, *DHT lookups*, 5.9: *Worker balance* (constants `PE`, `UP`, `RI`, `B5`,
-  `GP`, `PC`, `DN`, `BN`, `LK`, `WB`; `tests/test_settings.py` checks the members). Engine
+  connections*, *DHT node*, 5.8: *Unresponsive DHT nodes*, *DHT lookups*, 5.9: *Worker balance*, 5.10: *Sampled hashes*, *Failed hashes* (constants `PE`, `UP`, `RI`, `B5`,
+  `GP`, `PC`, `DN`, `BN`, `LK`, `WB`, `SO`, `FH`; `tests/test_settings.py` checks the members). Engine
   keys passed as they are: `app.ENGINE_KEYS` (numbers, clamped to SPEC) and `app.CHOICE_KEYS` (str in `settings.CHOICES`, else the
   first choice). A str setting with `CHOICES` is a `<select>` in the panel (`describe()` → `choices`).
 - Apply: `live` via `Manager.apply_live` (crawler `apply_setting`, store `queue_max`, guard budget, `scraper_pps` hook; `trackers` →
@@ -236,7 +245,7 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   counted as `hash_events`), `m` save_torrent, `u` update_health, `f` mark_failed, `d` defer_refresh, `n` note_node, `p` note_peer,
   `P` peers.note (src d/x dropped in the worker unless `keep_dht`). Reads return what the job carried (`hp` known peers, `np` number
   of pieces via `num_pieces(ih)`, popped) or None.
-- Messages main → worker: `jobs` [(ih, kind, peers, num_pieces)] (num_pieces = `Store.num_pieces(ih)` for re-scans, else 0; 3-tuples
+- Messages main → worker: `jobs` [(ih, kind, peers, num_pieces, node)] (num_pieces = `Store.num_pieces(ih)` for re-scans, else 0; 3-tuples
   still accepted), `cfg`, `mem`, `q` (length of the main `other` queue: BEP 51 back-pressure), `stop`.
   Worker → main: `b` batches (ev, cnt deltas, ended, aborted, traffic, live every `LIVE_S` 2 s, trk) every `FLUSH_S` 0.2 s, `bye`.
 - Coordinator (`ShardedCrawler.run`): `_apply` (events to the Store; `P` with src a/d only when the ih is in flight or indexed), `_fill`

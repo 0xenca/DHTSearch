@@ -187,4 +187,41 @@ mgr6.update({"getpeers_share": 0})
 assert take(34) == ["other"] * 34 and len(st6.queues["getpeers"]) == 34
 assert st6.next_pending() is None, "nothing else waits: the get_peers queue is held (the slots go to re-scans)"
 print("getpeers_share: get_peers probes capped to their share, held otherwise: OK")
+
+# 5.10: failed hashes stay remembered (compactly) after their full state is forgotten; the sampling node travels with a hash
+import hashlib
+import failmem as FM
+fm = FM.FailedMemory(6 * 3600)
+hx = lambda i: hashlib.sha1(b"fm%d" % i).hexdigest()
+for i in range(3000):
+    fm.add(hx(i), 1000.0 + i * 7)                     # spread over ~5.8 h: several slices
+assert all(fm.has(hx(i), 1000.0 + 3000 * 7) for i in range(3000)) and len(fm.slices) <= FM.SLICES + 1
+assert sum(fm.has(hx(i), 22000.0) for i in range(3000, 6000)) <= 2, "false positives"
+assert not fm.has(hx(0), 1000.0 + 6 * 3600) and fm.has(hx(2999), 1000.0 + 6 * 3600), "the oldest slice expires first"
+fm.set_ttl(0); fm.add(hx(1), 30000.0)
+assert not fm.has(hx(1), 30000.0) and not fm.slices, "0 = off"
+SLICE_MAX, FM.SLICE_MAX = FM.SLICE_MAX, 10
+fm.set_ttl(3600)
+for i in range(500):
+    fm.add(hx(i), 5.0)
+assert len(fm.slices) == FM.SLICES + 1 and len(fm) == 70, "memory capped whatever arrives"
+FM.SLICE_MAX = SLICE_MAX
+st7 = Store(tempfile.mkdtemp())
+f1, f2 = hx(1), hx(2)
+nd1, nd2 = ("1.2.3.4", 6881), ("5.6.7.8", 6881)
+assert st7.add_hash(f1, "bep51", node=nd1) and st7.hash_node(f1) == nd1
+st7.add_hash(f1, "bep51", node=nd2)
+assert st7.hash_node(f1) == nd2 and st7.hash_node(f2) is None, "the latest sample wins"
+st7.add_hash(f2, "bep51")
+for ih in (f1, f2):
+    st7.hashes[ih]["hits"] = 1
+    st7.mark_failed(ih)
+    assert st7.hashes[ih]["status"] == "failed"
+st7._purge_failed(0, time.time())
+assert f1 not in st7.hashes and st7.add_hash(f1, "bep51") is False and f1 not in st7.hashes
+assert st7.counters["failed_skipped"] == 1
+assert st7.add_hash(f1, "announce", prio=True, peer=("1.2.3.4", 5)) and f1 in st7.hashes, "an announce is always taken"
+st7.set_failed_retry(0)
+assert st7.add_hash(f2, "bep51") and st7.counters["failed_skipped"] == 1, "0 = off, as before 5.10"
+print("failed hashes remembered compactly, announces taken, sampling node kept: OK")
 print("ALL OK (schedule)")

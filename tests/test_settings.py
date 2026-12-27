@@ -254,7 +254,8 @@ SECTIONS = {"Probe endings": {"probe_timeout", "nopeer_giveup", "fetch_lookups",
             "DHT node": {"dht_full_nodes", "dht_in_qps"},
             "Unresponsive DHT nodes": {"dht_bad_min", "dht_bad_max"},                             # 5.8
             "DHT lookups": {"lookup_enough"},
-            "Worker balance": {"cpu_balance", "cpu_balance_min"}}                               # 5.9
+            "Worker balance": {"cpu_balance", "cpu_balance_min"},                               # 5.9
+            "Sampled hashes": {"ask_origin"}, "Failed hashes": {"failed_retry_h"}}              # 5.10
 for g, keys in SECTIONS.items():
     assert g in SET.GROUPS and {k for k, s in SET.SPEC.items() if s["group"] == g} == keys, g
     assert all(SET.SPEC[k]["apply"] == "live" and SET.SPEC[k]["env"] is None and SET.SPEC[k]["dest"] == k for k in keys), g
@@ -295,6 +296,14 @@ crN.got.clear()
 mgrN.update({"cpu_balance": False, "cpu_balance_min": 10})
 assert crN.got == {"cpu_balance": False, "cpu_balance_min": 10}, crN.got
 print("5.9 settings: Worker balance section, live to the crawler: OK")
+# 5.10: ask_origin goes to the crawler, failed_retry_h to the Store
+class FakeFailed:
+    def set_failed_retry(self, h): self.hours = h
+crO, stO = FakeCr(), FakeFailed()
+mgrO = SET.Manager(tempfile.mkdtemp(), {}, {}, {"crawler": lambda: crO, "store": lambda: stO}, ai_unit={})
+mgrO.update({"ask_origin": False, "failed_retry_h": 12})
+assert crO.got == {"ask_origin": False} and stO.hours == 12 and SET.check("failed_retry_h", 25)[1], crO.got
+print("5.10 settings: Sampled hashes and Failed hashes sections, live: OK")
 assert SET.check("compact_auto_pct", 10) == (10, None) and SET.check("compact_hour", 24)[1]
 assert TR.tracker_problem(U1) is None and TR.tracker_problem("dht:bep33")
 # precedence: panel > --tracker > data/trackers.txt > built-in (app.main resolves the unit's list before the panel)

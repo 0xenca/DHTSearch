@@ -39,6 +39,7 @@ from colstore import (AI_ALLOW, AI_DONE, AI_ERR, AI_HIDE, CATEGORY_LIST, F_DELET
 from hiderules import RuleBook, evaluate
 from jsonio import atomic_write, iter_jsonl_offsets, load_json, read_jsonl
 from memstat import drop_cache
+from failmem import FailedMemory
 from graves import Graves
 from metalog import MetaLog
 from packing import hh_append, unpack_hh
@@ -59,9 +60,9 @@ QUEUE_MAX = 5_000                # cap of pending hashes PER QUEUE; when full, t
 MAX_ATTEMPTS = 3                 # metadata download attempts for hashes with signs of life
 RETRY_DELAY = 300                # s before retrying a hash that failed
 RETRY_MAX = 5_000
-RETRY_FAILED_AFTER = 6 * 3600    # a failed hash that shows up again is retried after this long
+RETRY_FAILED_AFTER = 6 * 3600    # a failed hash that shows up again is retried after this long (setting failed_retry_h, 5.10)
 FAILED_TTL = 3 * 86400           # failed hashes are purged after this long without being seen
-FAILED_MAX = 20_000              # cap of retained failed hashes
+FAILED_MAX = 20_000              # cap of failed hashes kept with their full state (older ones: only in failmem, 5.10)
 MAX_NODES_PERSISTED = 20_000     # (the crawler only seeds itself with 20,000 of them at startup)
 FLUSH_MIN_INTERVAL = {"nodes": 600}
 CHECKPOINT_EVERY = 24 * 3600     # columns written to state.bin at most once a day (and on shutdown)…
@@ -148,7 +149,8 @@ def unanswered_run(hh):
 class HashState:
     """State of a discovered infohash (pending / probing / retry / failed). Behaves like the dict it replaces
     (h["status"], h.get("hits", 1), h.setdefault("pe", [])) but takes ~90 B instead of ~400 B."""
-    __slots__ = ("first_seen", "last_seen", "hits", "src", "attempts", "status", "failed_at", "pe", "qk", "ps")   # ps: batch scrape 1 asked · 2 found
+    __slots__ = ("first_seen", "last_seen", "hits", "src", "attempts", "status", "failed_at", "pe", "qk", "ps", "nd")
+    # ps: batch scrape 1 asked · 2 found; nd: (ip, port) of the DHT node whose BEP 51 sample brought it (5.10)
     _KEYS = frozenset(__slots__)
 
     def __init__(self, d=None):
@@ -389,6 +391,7 @@ class Store:
         self._union_cache = (None, -1, None)
         self._load_state()
         self.queue_max = QUEUE_MAX
+        self.failed_mem = FailedMemory(RETRY_FAILED_AFTER)   # setting failed_retry_h (5.10): see add_hash
         self.getpeers_share = 1.0                           # setting getpeers_share (5.6): see next_pending
         self._starts = deque(maxlen=GETPEERS_WINDOW)        # the last fetch probes started: True = from the getpeers queue
         self._starts_gp = 0
@@ -986,9 +989,23 @@ class Store:
             h = self.hashes.get(ih)
             return [tuple(x) for x in (h.get("pe") or ())] if h else []
 
-    def add_hash(self, ih: str, src: str, prio: bool = False, peer=None) -> bool:
+    def hash_node(self, ih):
+        """(ip, port) of the DHT node whose BEP 51 sample brought this hash (it stores peers for it), or None (5.10)."""
+        with self.lock:
+            h = self.hashes.get(ih)
+            nd = h.get("nd") if h else None
+            return tuple(nd) if nd else None
+
+    def set_failed_retry(self, hours):
+        """Setting failed_retry_h: hours before a failed hash that shows up again is probed again. 0 = only the hashes
+        still kept with their full state wait (RETRY_FAILED_AFTER), as before 5.10."""
+        with self.lock:
+            self.failed_mem.set_ttl(max(int(hours), 0) * 3600)
+
+    def add_hash(self, ih: str, src: str, prio: bool = False, peer=None, node=None) -> bool:
         """Records a seen infohash. Returns True if it is new.
-        peer = (ip, port) of whoever announced it (announce_peer): that node HAS the torrent -> its own queue."""
+        peer = (ip, port) of whoever announced it (announce_peer): that node HAS the torrent -> its own queue.
+        node = (ip, port) of the DHT node whose BEP 51 sample carried it: it stores peers for it (asked first, 5.10)."""
         ih = ih.lower()
         now = int(time.time())
         with self.lock:
@@ -1009,6 +1026,8 @@ class Store:
                 h["last_seen"] = now
                 h["hits"] = h.get("hits", 1) + 1
                 st = h.get("status")
+                if node:
+                    h["nd"] = tuple(node)                       # the latest sample: the freshest peers
                 if peer and self._note_hash_peer(h, peer):
                     if st in ("pending", "retry") or (st == "failed" and now - h.get("failed_at", 0) > RETRY_FAILED_AFTER / 6):
                         # now we know who has it: worth another attempt, and soon
@@ -1017,7 +1036,7 @@ class Store:
                             self._hlog_del(ih)
                         self._enqueue(ih, peer=True)
                         return False
-                if st == "failed" and now - h.get("failed_at", 0) > RETRY_FAILED_AFTER:
+                if st == "failed" and now - h.get("failed_at", 0) > (self.failed_mem.ttl or RETRY_FAILED_AFTER):
                     # a "dead" hash that shows up again in the DHT may have come back to life: retry
                     h["status"], h["attempts"] = "pending", 0
                     self._hlog_del(ih)
@@ -1029,9 +1048,16 @@ class Store:
                 elif st == "pending" and (prio or h["hits"] >= 2):
                     self._enqueue(ih, True)             # announced or seen repeatedly => live swarm: to the front
                 return False
+            if not peer and not prio and self.failed_mem.has(ih, now):
+                # 5.10: it failed lately and its state was already forgotten (FAILED_MAX): not probed again yet.
+                # An announce (someone is in the swarm right now) is always taken.
+                self.counters["failed_skipped"] += 1
+                return False
             h = HashState()
             h.first_seen = h.last_seen = now
             h.hits, h.src, h.attempts, h.status = 1, sys.intern(src), 0, "pending"
+            if node:
+                h.nd = tuple(node)
             self.hashes[ih] = h
             self.counters["hashes_new"] += 1
             if peer:
@@ -1136,6 +1162,7 @@ class Store:
             if h["attempts"] >= limit:
                 h["status"] = "failed"
                 h["failed_at"] = int(now)
+                self.failed_mem.add(ih, now)
             else:
                 h["status"] = "retry"
                 self.retry.append((now + RETRY_DELAY, ih))
@@ -2321,6 +2348,8 @@ class Store:
             if res["queued_dropped"] > 1000:
                 self.hashes = dict(self.hashes)
                 self._inq = {k: set(v) for k, v in self._inq.items()}
+            if level >= 2:
+                self.failed_mem.clear()
             while len(self.retry) > RETRY_MAX // (2 if level < 2 else 8):
                 _, old = self.retry.popleft()
                 oh = self.hashes.get(old)

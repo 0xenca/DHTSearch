@@ -609,11 +609,13 @@ class Node(asyncio.DatagramProtocol):
 
     # -------------------------------------------------------------- iterative lookups
     async def lookup(self, target, q="get_peers", alpha=8, max_queries=100, time_limit=20.0, seeds=(), on_values=None,
-                     on_scrape=None, enough=0):
+                     on_scrape=None, enough=0, first=None, on_first=None):
         """Iterative find_node / get_peers towards target: ends when the K closest nodes known have all been asked, or
         (enough > 0, 5.8) once `enough` nodes answered with peers. Nodes in `bad` count as failed without a query.
         Calls on_values(list of (ip, port)) as peers arrive and, with on_scrape (get_peers asks scrape=1, BEP 33),
-        on_scrape(BFsd, BFpe) for every answer carrying both filters. Returns the number of queries sent."""
+        on_scrape(BFsd, BFpe) for every answer carrying both filters. first (5.10): a node asked at once whatever its
+        distance (its BEP 51 sample listed the hash: it stores peers for it); on_first(peers) gets the peers it gives,
+        before on_values. Returns the number of queries sent."""
         loop = asyncio.get_running_loop()
         end = loop.time() + time_limit
         cand = {}                                   # addr -> node id (None: a seed whose id is unknown)
@@ -628,7 +630,13 @@ class Node(asyncio.DatagramProtocol):
         extra = {b"scrape": 1} if on_scrape is not None and q == "get_peers" else {}
         far = 1 << 161
         gave = 0                                    # nodes that answered with peers
+        first_gave = False
         try:
+            if first is not None:
+                asked.add(first)
+                sent += 1
+                self.stats["first_asked"] += 1
+                running[self.query(first, q, {key: target, **extra})] = first
             while loop.time() < end:
                 now = time.time()
                 while True:
@@ -666,6 +674,11 @@ class Node(asyncio.DatagramProtocol):
                         ps = [p for p in unpack_peers(r[b"values"]) if is_global(p[0], self.allow_private)]
                         if ps:
                             gave += 1
+                            if a == first:
+                                first_gave = True
+                                self.stats["first_gave"] += 1
+                                if on_first is not None:
+                                    on_first(ps)
                             on_values(ps)
                     if on_scrape is not None:
                         sd, pe = r.get(b"BFsd"), r.get(b"BFpe")
@@ -677,6 +690,8 @@ class Node(asyncio.DatagramProtocol):
                     self.stats["lookup_early"] += 1     # enough nodes gave peers: the rest would mostly repeat them
                     break
         finally:
+            if first_gave and gave == 1:
+                self.stats["first_only"] += 1       # no other node gave peers while the search ran
             for f in running:
                 if not f.done():
                     f.cancel()

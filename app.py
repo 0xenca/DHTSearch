@@ -211,6 +211,9 @@ def main():
     p.add_argument("--dht-bad-min", type=int, default=15, help="minutes a DHT node that did not answer is skipped by lookups (0 = off)")
     p.add_argument("--dht-bad-max", type=int, default=200000, help="silent DHT nodes remembered, in total (split among the workers; ~120 B each)")
     p.add_argument("--lookup-enough", type=int, default=3, help="a metadata probe's DHT search ends once this many nodes gave peers (0 = off)")
+    p.add_argument("--no-ask-origin", dest="ask_origin", action="store_false",
+                   help="do not ask the DHT node whose BEP 51 sample brought a hash first in its metadata probe")
+    p.add_argument("--failed-retry-h", type=int, default=6, help="hours a hash that gave no metadata is not probed again (0-24; 0 = only the last 20,000 failed hashes wait)")
     p.add_argument("--getpeers-share", type=float, default=1.0, help="most of the metadata probes that may take hashes seen only in get_peers queries (0-1; 1 = no limit)")
     p.add_argument("--scan-alive-h", type=int, default=6, help="re-scan interval of alive torrents (hours)")
     p.add_argument("--scan-weak-h", type=int, default=12, help="re-scan interval of torrents with leechers only (hours)")
@@ -290,6 +293,7 @@ def main():
     store.queue_max = args.queue_max
     store.purge_dead_days = args.purge_dead_days if args.purge_dead_days <= 0 else max(args.purge_dead_days, 14)
     store.set_rescan(min(max(args.rescan_batch, 256), 50000), min(max(args.rescan_refill_s, 1), 60))
+    store.set_failed_retry(min(max(args.failed_retry_h, 0), 24))
     store.getpeers_share = min(max(args.getpeers_share, 0.0), 1.0)
     store.set_intervals({k: min(max(getattr(args, k), SET.SPEC[k]["min"]), SET.SPEC[k]["max"]) for k in SCAN_KEYS})
     STATE["store"] = store
@@ -309,7 +313,7 @@ def main():
         from demo import DemoCrawler
         dcfg = {k: getattr(args, k) for k in ("max_probes", "connection_speed", "connections_limit", "probe_timeout",
                                               "nopeer_giveup", "refresh_share", "refresh_share_max", "sample_qps",
-                                              "bep51_buffer", "workers", "dead_peer_min", "dead_peers_max") + ENGINE_KEYS + CHOICE_KEYS}
+                                              "bep51_buffer", "workers", "dead_peer_min", "dead_peers_max", "ask_origin") + ENGINE_KEYS + CHOICE_KEYS}
         crawler = DemoCrawler(store, dict(dcfg, trackers=list(args.tracker)))
         STATE["mode"] = "demo"
     else:
@@ -318,7 +322,7 @@ def main():
                 "connection_speed": args.connection_speed, "nopeer_giveup": args.nopeer_giveup, "bep51_buffer": args.bep51_buffer, "sample_qps": args.sample_qps,
                 "refresh_share": args.refresh_share, "refresh_share_max": args.refresh_share_max, "trackers": list(args.tracker),
                 "use_trackers": not args.no_trackers, "probe_trackers": args.probe_trackers, "refresh": not args.no_refresh,
-                "connections_limit": args.connections_limit,
+                "connections_limit": args.connections_limit, "ask_origin": bool(args.ask_origin),
                 "cpu_balance": bool(args.cpu_balance), "cpu_balance_min": min(max(args.cpu_balance_min, 1), 60),
                 "dead_peer_min": min(max(args.dead_peer_min, 0), 1440), "dead_peers_max": min(max(args.dead_peers_max, 1000), 2000000),
                 **{k: min(max(getattr(args, k), SET.SPEC[k]["min"]), SET.SPEC[k]["max"]) for k in ENGINE_KEYS},

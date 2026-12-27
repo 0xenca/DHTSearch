@@ -33,6 +33,7 @@ PE, UP, RI, B5, GP = "Probe endings", "Unreachable peers", "Re-scan intervals", 
 PC, DN = "Peer connections", "DHT node"          # 5.7
 BN, LK = "Unresponsive DHT nodes", "DHT lookups"   # 5.8
 WB = "Worker balance"                                # 5.9
+SO, FH = "Sampled hashes", "Failed hashes"         # 5.10
 # key, type, min, max, group, apply, installer variable, argparse dest (None = not a service option), label, help
 _S = [
     ("max_probes", int, 1, 5000, "Crawler", "live", "TS_MAX_PROBES", "max_probes", "Simultaneous probes",
@@ -96,6 +97,14 @@ _S = [
      "closest nodes: those store the same announcements, so the rest mostly repeat the same peers. The probe is already "
      "connecting to them, and a second search still comes when every peer was tried (“DHT lookups per metadata probe”). "
      "Health re-scans always ask every close node (their DHT figures are a measurement). 0 = off (as before 5.8)."),
+    ("ask_origin", bool, None, None, SO, "live", None, "ask_origin", "Ask the node that gave the hash first",
+     "A DHT node that lists a hash in a BEP 51 sample stores peers for it. On: the DHT search of a metadata probe asks that "
+     "node first, along with the closest nodes known. One more query per sampled hash; more peers found = more connections. "
+     "Off: the node is not asked (as before 5.10). Analytics → Connections → DHT node shows how often it gives peers."),
+    ("failed_retry_h", int, 0, 24, FH, "live", None, "failed_retry_h", "Do not probe a failed hash again for (h)",
+     "A hash that gave no metadata and shows up again is ignored for this many hours, unless someone announces it. Fixed "
+     "memory, at most 7 MB; emptied by a restart, and shorter than asked past ~500 000 failures per sixth of this time. "
+     "0 = off: only the last 20 000 failed hashes wait (as before 5.10), a few minutes on a busy crawler."),
     ("cpu_balance", bool, None, None, WB, "live", None, "cpu_balance", "Balance probes by CPU",
      "The workers do not cost the same: the one with a full DHT node also answers other nodes. On: every “Rebalance every” "
      "minutes the probes (with their share of “Connection attempts / s” and “Connections at once”) move one small step "
@@ -513,6 +522,10 @@ class Manager:
             st = self._hook("store")
             if st is not None:
                 st.set_intervals({key: int(value)})
+        elif key == "failed_retry_h":
+            st = self._hook("store")
+            if st is not None:
+                st.set_failed_retry(value)
         elif key == "getpeers_share":
             st = self._hook("store")
             if st is not None:

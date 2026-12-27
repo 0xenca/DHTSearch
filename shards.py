@@ -221,14 +221,15 @@ class RemoteStore:
         self.seen = _LRU(int(lru_max))
         self.hp = {}                             # ih -> peers that announced it (fetch probes)
         self.np = {}                             # ih -> number of pieces (re-scans: seeders told by their bitfield)
+        self.nd = {}                             # ih -> DHT node whose BEP 51 sample brought it (fetch probes, 5.10)
         self.sent_counters = Counter()           # running totals already sent (snapshot figures)
 
-    def add_hash(self, ih, src, prio=False, peer=None):
+    def add_hash(self, ih, src, prio=False, peer=None, node=None):
         ih = ih.lower()
         if peer is None and not prio and self.seen.hit(ih) > 2:     # 1st and 2nd sighting matter (2 = promoted)
             self.counters["hash_events"] += 1
             return False
-        self.ev.append(("h", ih, src, bool(prio), tuple(peer) if peer else None))
+        self.ev.append(("h", ih, src, bool(prio), tuple(peer) if peer else None, tuple(node) if node else None))
         return True
 
     def save_torrent(self, ih, info, seeders=0, peers=0, src="none"):
@@ -255,6 +256,9 @@ class RemoteStore:
 
     def num_pieces(self, ih):
         return self.np.pop(ih, 0)
+
+    def hash_node(self, ih):
+        return self.nd.pop(ih, None)
 
     # the engine's own _fill_probes is replaced by the coordinator's assignments
     def next_forced(self):
@@ -305,6 +309,7 @@ class Link:
             st.hp.pop(ih, None)                  # the engine took them at the start (or the probe did not start):
             st.peers.known.pop(ih, None)         # never kept beyond that
             st.np.pop(ih, None)
+            st.nd.pop(ih, None)
             if ih not in eng.jobs:               # could not start: the engine already reported failed/deferred
                 self.assigned.discard(ih)
                 self._ended.append(ih)
@@ -320,6 +325,8 @@ class Link:
                 self.assigned.add(ih)
                 if kind == "fetch":
                     self.store.hp[ih] = [tuple(p) for p in peers]
+                    if len(job) > 4 and job[4]:
+                        self.store.nd[ih] = tuple(job[4])
                 else:
                     self.store.peers.known[ih] = [tuple(p) for p in peers]
                     if len(job) > 3 and job[3]:
@@ -842,7 +849,7 @@ class ShardedCrawler(threading.Thread):
             t = e[0]
             try:
                 if t == "h":
-                    st.add_hash(e[1], e[2], prio=e[3], peer=e[4])
+                    st.add_hash(e[1], e[2], prio=e[3], peer=e[4], node=e[5] if len(e) > 5 else None)
                 elif t == "m":
                     st.save_torrent(e[1], e[2])
                 elif t == "u":
@@ -929,8 +936,9 @@ class ShardedCrawler(threading.Thread):
                 if kind == "fetch":
                     break
                 continue
-            np_ = 0
+            np_, node = 0, None
             if kind == "fetch":
+                node = st.hash_node(ih)
                 peers = [p for p in st.hash_peers(ih) if is_global(p[0])]
             else:
                 peers = known_peers(st, ih)
@@ -938,7 +946,7 @@ class ShardedCrawler(threading.Thread):
                 n_ref += 1
             busy.add(ih)
             w.inflight[ih] = kind
-            out[w.i].append((ih, kind, peers, np_))
+            out[w.i].append((ih, kind, peers, np_, node))
         for w in alive:
             if out[w.i] and not self._send(w, ("jobs", out[w.i])):
                 self._lost(w, "send failed")

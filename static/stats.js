@@ -407,6 +407,8 @@ function connsTable(d) {
      "Share of the finished metadata probes where every connection attempt failed"],
     ["Metadata probes ended early", `${fmtNum(g("probe_idle_end"))} · ${fmtPct(g("probe_idle_end"), g("fail_nopeers") + g("fail_noconnect") + g("fail_nometa"))} of the failed ones`,
      "Failed probes that ended once nothing was left to try (DHT searches done, every peer tried) instead of waiting for the timeout: their slot went to another hash or a re-scan"],
+    ["Failed hashes not probed again", fmtNum(g("failed_skipped")),
+     "Times a hash that gave no metadata lately showed up again and was ignored (Admin → Settings → Failed hashes)"],
     ["get_peers hashes held back", fmtNum(g("getpeers_held")),
      "Times a slot skipped the get_peers queue because it already had its share of the metadata probes (Admin → Settings: get_peers hashes)"],
   ];
@@ -492,6 +494,9 @@ function dhtCard(d) {
         h("dd", null, `${fmtNum(g("dht_q_skipped_bad"))} queries not sent (${fmtPct(g("dht_q_skipped_bad"), rout + g("dht_q_skipped_bad"))} of the lookups' queries) · ${fmtNum(g("dht_bad_marked"))} marked · ${fmtNum(lv.dht_bad || 0)} remembered now`),
       h("dt", { title: "Metadata searches that stopped once enough nodes gave peers, instead of asking every close node (Admin → Settings → DHT lookups)" },
         "Searches ended early"), h("dd", null, fmtNum(g("dht_lookups_early"))),
+      h("dt", { title: "Searches that also asked the node whose BEP 51 sample listed the hash (Admin → Settings → Sampled hashes). Only it: no other node gave peers in that search. Metadata: downloaded from a peer that node gave" },
+        "Node that gave the hash"),
+        h("dd", null, `${fmtNum(g("origin_asked"))} asked · ${fmtPct(g("origin_gave"), g("origin_asked"))} gave peers · ${fmtPct(g("origin_only"), g("origin_asked"))} only it · ${fmtNum(g("metadata_ok_origin"))} metadata from its peers`),
       h("dt", { title: "Queries a search no longer waited for (it had ended): not counted as unanswered" },
         "Left behind when a search ended"), h("dd", null, fmtNum(g("dht_q_cancelled")))),
     UI.note(`Totals ${d.wt || "since the start"}. Every query to or from a different node is a new entry in a router's connection table.`));

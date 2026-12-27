@@ -317,6 +317,17 @@ def _protocols(aux):
             found = []
             sent = await a.lookup(ih, "get_peers", alpha=1, time_limit=5, on_values=found.extend)   # enough=0: all asked
             assert sent >= 3 and len(set(found)) == 3 and a.stats["lookup_early"] == 1, (sent, found)
+            ih2, far_ih = os.urandom(20), []            # 5.10: `first` is asked although the table does not know it
+            o = krpc.Node(None, allow_private=True)
+            to, _ = await loop.create_datagram_endpoint(lambda: o, local_addr=("127.0.0.1", 0))
+            ts.append(to)
+            o._store(ih2, ("127.0.0.1", 6200), time.time())
+            oa, found = to.get_extra_info("sockname")[:2], []
+            await a.lookup(ih2, "get_peers", time_limit=5, on_values=found.extend, first=oa, on_first=far_ih.extend)
+            assert found == far_ih == [("127.0.0.1", 6200)], (found, far_ih)
+            assert (a.stats["first_asked"], a.stats["first_gave"], a.stats["first_only"]) == (1, 1, 1), dict(a.stats)
+            await a.lookup(ih2, "get_peers", time_limit=5, first=ma)          # a silent one: the search just goes on
+            assert (a.stats["first_asked"], a.stats["first_gave"]) == (2, 1), dict(a.stats)
             a.mark_bad(holders[0])
             await a.query(holders[0], "ping")           # it answers: forgotten at once
             assert not a.is_bad(holders[0], time.time()) and len(a.bad) == 1

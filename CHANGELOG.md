@@ -2,6 +2,20 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 5.10.0 — 2026-12-27
+
+Two changes to get metadata from more of the hashes probed. In production ~3 % of the metadata probes succeed and two of
+every three failures find no peers. Each has its own section in Admin → Settings (live). No data format change.
+- **Sampled hashes** (`ask_origin`, on): the DHT node whose BEP 51 sample listed a hash stores peers for it, but its address was
+  thrown away and the search started from scratch. It now travels with the hash, and the metadata probe's DHT search asks
+  that node at once, along with the closest nodes known. Counters `origin_asked`, `origin_gave` (it gave peers), `origin_only`
+  (no other node did), `metadata_ok_origin` (metadata downloaded from a peer it gave). CLI `--no-ask-origin`.
+- **Failed hashes** (`failed_retry_h`, 6 h; 0 = off): a failed hash was meant to rest 6 hours, but only the last 20,000 were kept, a
+  few minutes at ~3,000 failures per minute; the DHT then brought them back as new. They are now remembered in a fixed amount
+  of memory (`failmem.py`: Bloom filters by time slice, at most 7 MB, empty after a restart). An announce is always taken.
+  Counter `failed_skipped`. CLI `--failed-retry-h`.
+- Analytics → Connections: *Node that gave the hash* (DHT node card) and *Failed hashes not probed again* (probes card).
+
 ## 5.9.1 — 2026-12-23
 
 - History points in memory no longer store the traffic counters (`rxb`, `txb`) twice: 272 bytes per point instead of 288.

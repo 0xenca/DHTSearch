@@ -73,7 +73,8 @@ DEAD_ERRNOS = (errno.ECONNREFUSED, errno.EHOSTUNREACH)   # connect errors that s
 TRANSPORTS = ("both", "utp", "tcp")   # 5.7: cfg peer_transport (uTP first + TCP after tcp_after_s / uTP only / TCP only)
 DHT_OTHER = {"dropped": "dht_q_in_dropped", "ignored": "dht_q_in_ignored", "timeouts": "dht_q_timeouts",   # node.stats → counters
              "cancelled": "dht_q_cancelled", "bad_marked": "dht_bad_marked", "bad_skipped": "dht_q_skipped_bad",
-             "lookup_early": "dht_lookups_early"}                                                          # (5.8)
+             "lookup_early": "dht_lookups_early",                                                          # (5.8)
+             "first_asked": "origin_asked", "first_gave": "origin_gave", "first_only": "origin_only"}      # (5.10)
 LOOKUP_ENOUGH = 3                     # 5.8: a metadata probe's get_peers lookup ends once this many nodes gave peers (0 = off)
 DHT_FULL_ALL = 16                     # cfg dht_full_nodes: workers whose DHT node answers others (the rest are read-only, BEP 43)
 
@@ -133,6 +134,8 @@ class Job:
         self.bf_sd = self.bf_pe = None  # BEP 33: OR of the seed / peer Bloom filters the DHT answered with
         self.announced = []             # trackers that took our announce ("stopped" at the end)
         self.dht_ips = set()
+        self.origin = None              # DHT node whose BEP 51 sample brought the hash: asked first (5.10)
+        self.origin_peers = set()       # (ip, port) it gave us
         self.peer_ips = set()           # (ip, port) with the handshake done (any role)
         self.seed_ips = set()           # (ip, port) seeders
         self.cand = set()               # every candidate address (why a probe failed)
@@ -243,6 +246,8 @@ class Job:
             self.eng.store.counters["own_meta_bad"] += 1
             return
         self.info_bytes = blob
+        if self.kind == "fetch" and (s.ip, s.port) in self.origin_peers:
+            self.eng.store.counters["metadata_ok_origin"] += 1
         self.num_pieces = _num_pieces(info)
         self.eng._on_metadata(self, info)
 
@@ -389,7 +394,7 @@ class OwnEngine(threading.Thread):
              "peer_transport": "both", "tcp_after_s": peerwire.UTP_HEADSTART,
              "dht_full_nodes": DHT_FULL_ALL, "dht_in_qps": krpc.IN_QPS_MAX,
              "dht_bad_min": krpc.BAD_MIN, "dht_bad_max": krpc.BAD_MAX, "lookup_enough": LOOKUP_ENOUGH,
-             "encryption": "prefer",
+             "encryption": "prefer", "ask_origin": True,
              "utp": True,
              "bootstrap": None, "allow_private": False, "state_file": os.path.join(store.dir, "dht_state.bin")}
         c.update(cfg or {})
@@ -822,7 +827,7 @@ class OwnEngine(threading.Thread):
         if isinstance(samples, bytes):
             for i in range(0, min(len(samples), 20 * 200) - 19, 20):
                 st.counters["bep51_hashes"] += 1
-                new += bool(st.add_hash(samples[i:i + 20].hex(), "bep51"))
+                new += bool(st.add_hash(samples[i:i + 20].hex(), "bep51", node=t))
         for _nid, a in krpc.unpack_nodes(r.get(b"nodes"))[:16]:
             self._add_node(a, "~")                         # "~": nodes a BEP 51 answer pointed to
         if e is None:
@@ -867,6 +872,10 @@ class OwnEngine(threading.Thread):
                           counter="known_connects")
         else:
             job.add_peers([tuple(p) for p in self.store.hash_peers(ih)], front=True, counter="direct_connects")
+            hash_node = getattr(self.store, "hash_node", None)
+            nd = hash_node(ih) if hash_node and self.cfg.get("ask_origin", True) else None
+            if nd and krpc.is_global(nd[0], self.cfg["allow_private"]):
+                job.origin = tuple(nd)
         if self.cfg["use_trackers"] and self.cfg.get("probe_trackers"):    # 5.2: off by default (DHT first)
             job.tr = {u: {} for u in self.cfg["trackers"]}
             job.scrape_asked = len(self.cfg["trackers"])
@@ -893,6 +902,9 @@ class OwnEngine(threading.Thread):
             if room > 0:
                 job.dht_conn += job.add_peers(fresh[:room], counter="dht_connects")
 
+        def first_values(ps):                        # 5.10: what the node that listed the hash gave
+            job.origin_peers.update((ip, int(p)) for ip, p in ps[:200])
+
         def scrape(sd, pe):                          # BEP 33: the union of every node's filters estimates the swarm
             if job.finished:
                 return
@@ -913,7 +925,7 @@ class OwnEngine(threading.Thread):
         enough = int(self.cfg.get("lookup_enough", LOOKUP_ENOUGH) or 0) if job.kind == "fetch" else 0
         job.lookup_task = self._spawn(self.node.lookup(job.ih_bytes, "get_peers", on_values=values, on_scrape=scrape,
                                                        time_limit=min(25.0, max(job.deadline - time.time(), 5.0)),
-                                                       enough=enough))
+                                                       enough=enough, first=job.origin, on_first=first_values))
         job.lookup_task.add_done_callback(done)
 
     async def _announce(self, job, url):
@@ -1242,7 +1254,8 @@ class OwnEngine(threading.Thread):
     def _dht_counters(self):
         """5.7: the DHT node's query counts as store counters (persistent, 30-day window): dht_q_in_<type>, dht_q_out_<type>,
         dht_q_in_dropped (above dht_in_qps), dht_q_in_ignored (read-only node), dht_q_timeouts; 5.8: dht_q_cancelled (the
-        lookup ended first), dht_bad_marked, dht_q_skipped_bad (not sent: the node did not answer lately), dht_lookups_early."""
+        lookup ended first), dht_bad_marked, dht_q_skipped_bad (not sent: the node did not answer lately), dht_lookups_early;
+        5.10: origin_asked, origin_gave (it gave peers), origin_only (no other node did while the search ran)."""
         st, seen = self.node.stats, self._dht_seen
         c = self.store.counters
         for k in [k for k in st if k.startswith(("q_in_", "q_out_"))] + list(DHT_OTHER):
