@@ -203,14 +203,14 @@ missing, without changing the system.
 | Peer connections at once (`--connections-limit`) | suggested 3 × memory budget (MB), 3000 … 6000 × workers |
 | Worker processes (`--workers`) | `0` = auto: cores − 1 (1 with 1–2 cores, at most 8, ~150 MB of budget each) |
 | Admin password | random (printed at the end, stored in `/etc/torrent-search/env`, root only) |
-| Open firewall (ufw / firewalld, if active) · back up existing data | yes · yes |
+| Open firewall (ufw / firewalld, if active) | yes |
 
 It installs the packages (Debian/Ubuntu/Proxmox LXC, Fedora/RHEL), a virtualenv with the dependencies of `requirements.txt`
 (pure Python wheels: no compiled BitTorrent library since 5.0), writes `/etc/systemd/system/torrent-search.service`, runs the
 crawler engine's self-test on 127.0.0.1, starts the service and prints the URLs.
 **Running it again updates** the code and keeps the data; the current settings become the defaults.
 Unattended: `sudo ./install.sh --yes` (defaults, or environment variables `TS_DIR TS_DATA TS_USER TS_HOST TS_WEB_PORT
-TS_DHT_PORT TS_WORKERS TS_MAX_PROBES TS_CONNECTION_SPEED TS_CONNECTIONS_LIMIT TS_MEM_BUDGET TS_ADMIN_PASSWORD TS_FIREWALL TS_BACKUP`). `sudo ./install.sh --uninstall` removes the service
+TS_DHT_PORT TS_WORKERS TS_MAX_PROBES TS_CONNECTION_SPEED TS_CONNECTIONS_LIMIT TS_MEM_BUDGET TS_ADMIN_PASSWORD TS_FIREWALL`). `sudo ./install.sh --uninstall` removes the service
 and the code but keeps the data. **Cores** come from `nproc` limited by the cgroup CPU quota (Proxmox/Docker `cpu.max`); on an
 update the current values of the unit are kept and the summary says what is suggested for the cores now available (e.g. after
 going from 2 to 8 cores: `sudo env TS_MAX_PROBES=600 TS_CONNECTION_SPEED=300 ./install.sh --yes`). The service user (`TS_USER`, default `torrentsearch`) must be a lowercase name (letters, digits,
@@ -242,10 +242,10 @@ else). The version history is in `CHANGELOG.md` (it travels with the code but is
 <details>
 <summary><b>Upgrading (and rolling back)</b></summary>
 
-**The installer does everything:** `sudo ./install.sh` (or `--yes`) on an existing installation shows `Updating X -> Y`, offers a
-backup of `data/`, stops the service, copies the code, reinstalls/upgrades the Python dependencies, runs the engine self-test and then
+**The installer does everything:** `sudo ./install.sh` (or `--yes`) on an existing installation shows `Updating X -> Y`,
+stops the service, copies the code, reinstalls/upgrades the Python dependencies, runs the engine self-test and then
 **converts the data offline** with `tools.py upgrade` (as the service user) before starting it again. If the conversion fails it stops,
-prints the log and leaves the service stopped (the backup path is shown).
+prints the log and leaves the service stopped. **It does not back up `data/`** (since 5.11): take a snapshot or backup of the VM or container before updating.
 
 **A failed update does not leave the service down (4.9.1).** Before copying, the code being replaced is kept in `<dir>.prev` (e.g.
 `/opt/torrentcrawler.prev`, without data or virtualenv). If a step fails before the data conversion (dependencies, self-test…), the

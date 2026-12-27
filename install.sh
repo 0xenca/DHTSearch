@@ -7,7 +7,7 @@
 #
 # Any setting can also be given as an environment variable (used as the default, or as the value with --yes):
 #   TS_DIR TS_DATA TS_USER TS_HOST TS_WEB_PORT TS_DHT_PORT TS_WORKERS TS_MAX_PROBES TS_CONNECTION_SPEED
-#   TS_CONNECTIONS_LIMIT TS_MEM_BUDGET TS_PURGE_DEAD_DAYS TS_ADMIN_PASSWORD TS_FIREWALL TS_BACKUP
+#   TS_CONNECTIONS_LIMIT TS_MEM_BUDGET TS_PURGE_DEAD_DAYS TS_ADMIN_PASSWORD TS_FIREWALL
 #   TS_COMPACT (y/n: rewrite the data without the deleted torrents during this update; offered when ≥ 10 % are deleted)
 #   TS_AI (y/n: local AI moderation model) TS_AI_PORT TS_AI_THREADS TS_AI_LLAMA (llama.cpp .tar.gz file or URL)
 #   (TS_USER: lowercase letters, digits, - and _, not root; empty = torrentsearch)
@@ -16,7 +16,7 @@
 # copies the code, writes the systemd unit (listening on every network interface by default), stores the admin
 # password outside the unit (/etc/torrent-search/env, mode 600), opens the firewall if one is active, runs the
 # crawler self-test (127.0.0.1 only), starts the service and prints the addresses where it answers.
-# Run it again to update: the current settings become the defaults and the data is kept (backup offered first).
+# Run it again to update: the current settings become the defaults and the data is kept (no backup is made: back up the VM/container).
 # Copied through Windows (CRLF line endings)? Fixed here and restarted. The trailing '#' keeps this line working
 # even with a CR at its end.
 if grep -q $'\r' "$0" 2>/dev/null; then echo "install.sh: converting Windows line endings (CRLF) to LF and restarting"; sed -i 's/\r$//' "$0" && exec bash "$0" "$@"; fi #
@@ -444,16 +444,6 @@ if [ $FW != none ]; then
   ask_yn "Open TCP $WEB_PORT and UDP+TCP $DHT_RANGE in the firewall ($FW)" "${TS_FIREWALL:-y}" && OPEN_FW=y
 fi
 
-DO_BACKUP=n
-if [ -d "$DATA" ] && [ -n "$(ls -A "$DATA" 2>/dev/null)" ]; then
-  used=$(du -sm "$DATA" | cut -f1); free=$(df -Pm "$(dirname "$DATA")" | awk 'NR==2{print $4}')
-  if [ "$used" -lt "$free" ]; then
-    ask_yn "Back up the existing data ($used MB) before updating" "${TS_BACKUP:-y}" && DO_BACKUP=y
-  else
-    warn "existing data ($used MB) does not fit twice on the disk ($free MB free): no backup will be made"
-  fi
-fi
-
 DO_COMPACT=n
 if [ -f "$DATA/state.bin" ] && command -v python3 >/dev/null; then
   read -r DOCS LIVE <<< "$(python3 "$SRC/tools.py" info --data "$DATA" 2>/dev/null \
@@ -508,7 +498,7 @@ WAS_ACTIVE=0
 # From here on a failure must not leave the service down: on exit without finishing, on_exit puts things back by STAGE.
 #   stopped    -> start the service again (nothing was replaced)
 #   copied     -> restore the previous code from $PREV and start it (the data is untouched until the conversion)
-#   converting -> leave it stopped (the conversion failed: see its message; the backup is kept)
+#   converting -> leave it stopped (the conversion failed: see its message)
 #   converted  -> start this version (the data is already in its format: the previous code must not read it)
 STAGE=stopped; PREV=""; KEEP=()
 RSYNC_EX=(--exclude 'data/' --exclude 'data-demo/' --exclude 'data.bak*' --exclude '.venv/' --exclude 'venv/'
@@ -538,11 +528,6 @@ trap on_exit EXIT
 if systemctl is-active -q $SERVICE; then
   WAS_ACTIVE=1; echo "  stopping the service (it writes its checkpoint; may take up to a minute)…"
   systemctl stop $SERVICE
-fi
-if [ $DO_BACKUP = y ]; then
-  BK="${DATA%/}.bak-$(date +%Y%m%d-%H%M%S)"
-  cp -a --reflink=auto "$DATA" "$BK"
-  ok "data backed up to $BK"
 fi
 mkdir -p "$DIR" "$DATA"
 if [ "$(realpath "$SRC")" != "$(realpath "$DIR")" ]; then
@@ -598,7 +583,6 @@ if "${RUNAS[@]}" "$VENV/bin/python" "$DIR/tools.py" upgrade --data "$DATA" --for
   else ok "${RES:-done}"; fi
 else
   tail -n 40 /tmp/ts-upgrade.log
-  [ "${BK:-}" ] && warn "your data before this update is in $BK"
   die "the data conversion failed (log above, full log in /tmp/ts-upgrade.log). The service was left stopped."
 fi
 if [ $DO_COMPACT = y ]; then

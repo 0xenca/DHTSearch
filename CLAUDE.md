@@ -32,6 +32,8 @@ Never write public domains, deployment hosts/IPs, admin passwords or any other c
   start; converting → leave stopped; converted → start the new version; done → nothing. Keep `STAGE` updated if steps move.
 - **Every `install.sh` option has an entry in `settings.SPEC`** (env `TS_*`, apply `live`/`restart`/`installer`) so it can be
   seen and changed in Admin → Settings; a new installer question needs its SPEC row, its `parse_panel` case and its precedence.
+- `install.sh` makes no backup of `data/` and does not ask (5.11): backups are made at VM level. Its `data.bak*` excludes stay: they
+  protect the copies made by older versions.
 - Installer inputs: every value read from the installed unit goes through `trim()`/`unit_line()`/`unit_arg()` (CR and
   blanks removed) and every answer is validated **before** the first change to the system (user name, ports, sizes).
 - Never commit `__pycache__/` or `*.pyc` (ignored in `.gitignore`).
@@ -432,7 +434,7 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   Store that `live_count` matches; any failure removes the new files (`REPLACED` + `MOVED_ONLY`) and restores. The index is rebuilt.
 - Admin: `GET /api/admin/compact` (estimate: deleted, reclaim_bytes, last report, requested, systemd), `POST` writes the request and
   restarts (`restart_soon`, systemd only). Overview card `#adm-disk`. `tools.py compact --data DIR [--keep]` (refuses while running).
-  `install.sh` offers it when ≥ 10 % deleted (`TS_COMPACT`, one-shot like `TS_BACKUP`: no SPEC row), STAGE converting → converted.
+  `install.sh` offers it when ≥ 10 % deleted (`TS_COMPACT`, one-shot: no SPEC row), STAGE converting → converted.
 - Tombstones (5.2, `graves.py`): `purge_dead` builds `Store._grave(d, now)` records (None for hidden, AI-hidden or blocked; peak = max of
   `hh` cs and `cseeds`) and `graves.add()`s them **before** deleting the batch (OSError → log, nothing deleted, stop the pass); counters
   `dead_life_s_<cat>`/`dead_n_<cat>` (alive_at − indexed_at) and history key `dpg` (`shards.history_point`). Record `REC` `<20sIIIIQIHBB108s`

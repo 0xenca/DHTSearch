@@ -391,7 +391,7 @@
     const info = d.info || {};
     groups.push(h("fieldset", { class: "setgroup" }, h("legend", null, "Installer only (run install.sh to change)"),
       h("dl", { class: "facts" }, [["Install directory", info.install_dir], ["Data directory", info.data_dir], ["Service user", info.service_user], ["Version", info.version],
-        ["Firewall · backup", "asked by install.sh"]].map(([l, v]) => [h("dt", null, l), h("dd", { class: "mono" }, v || "—")]))));
+        ["Firewall", "asked by install.sh"]].map(([l, v]) => [h("dt", null, l), h("dd", { class: "mono" }, v || "—")]))));
     E.setBox.replaceChildren(h("div", { class: "setgrid" }, groups));
     mark();
     const log = d.autotune_log || [];

@@ -2,6 +2,13 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 5.11.0 — 2026-12-27
+
+- `install.sh` no longer asks to back up `data/` before updating and makes no copy of it: the service runs in containers and
+  the backup is made at VM level. `TS_BACKUP` is gone (ignored if still set). A failed data conversion still leaves the service
+  stopped, but there is no copy to go back to other than the VM's. Copies made by older versions (`data.bak-<date>`) are not
+  touched. No data format change.
+
 ## 5.10.1 — 2026-12-27
 
 - **Metadata probes get the peers of libtorrent nodes again.** Since 5.2 every get_peers asked for the DHT scrape (BEP 33,
