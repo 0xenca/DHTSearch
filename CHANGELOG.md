@@ -2,6 +2,11 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 5.13.1 — 2026-12-27
+
+- **A hide rule that ends its pass over the past torrents is saved at that moment.** It was saved only on shutdown and once a day,
+  so after a power cut or a forced stop a rule that had just ended could go through every torrent again. No data format change.
+
 ## 5.13.0 — 2026-12-27
 
 Public figures count only what the public can see, and hide rules work through the past one at a time. No data format change.

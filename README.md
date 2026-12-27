@@ -333,7 +333,7 @@ Other directories: `--src DIR --dst DIR`.
 | `health.bin`, `health.strings` | Last 40 measurements + latest per-tracker breakdown: one 1 KiB slot per torrent updated in place (one 4 KiB page per measurement) |
 | `index/` | Search index (names, file names, extensions): immutable segments written sequentially, merged in the background. Safe to delete: it is rebuilt |
 | `hashes.json` + `hashes.jsonl` | Discovered infohashes: snapshot on shutdown + change log |
-| `hidden.bin` | What each hide rule matches and how far its check of the past torrents has gone (saved with the checkpoint; `hidden.json` until 5.11) |
+| `hidden.bin` | What each hide rule matches and how far its check of the past torrents has gone (saved with the checkpoint and when a rule ends its check; `hidden.json` until 5.11) |
 | `stats.json`, `history_raw.jsonl`, `history_m5.jsonl` | Counters, running ranges of the last 30 days (`life.runs`) and history at 2 resolutions (10 s · 24 h, 5 min · 30 days). `history_h1.jsonl` (≤ 4.4) is deleted |
 | `nodes.json`, `blocklist.txt`, `hidden_rules.json`, `peers.jsonl` | As before (`peers.jsonl` holds IPs: personal data) |
 | `admin_secret.key` | Session signing key — never share or commit it |

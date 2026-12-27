@@ -129,6 +129,8 @@ assert st.hidden.checked == 1 and H(N + 24) in st.hidden
 st.hidden.run_now()
 full = want(N, secret, gamma, gone=dead) | {H(N), H(N + 6), H(N + 15), H(N + 24), H(N + 33)}
 assert set(st.hidden) == full, len(set(st.hidden) ^ full)
+st = Store(d, indexing=False)                                    # power cut right after the pass: no close, no checkpoint
+assert set(st.hidden) == full and st.hidden.pending() == 0 and st.hidden.checked == 0, "a pass that ended is not repeated"
 st.close()
 print("a pass half way survives pause, restart, compaction and crash: OK")
 

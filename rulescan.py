@@ -15,8 +15,9 @@ speed, with the panel waiting for the answer.
 What a pass reads: a whole-word rule only the documents the search index has for its words; a rule on names only, the names
 (names.dat); the rest, meta.log. ONE rule at a time (5.13), in the order they were added or enabled; the others wait their turn.
 
-Saved in DATA/hidden.bin with each checkpoint (JSON header + document ids, 4 bytes per match), so a restart goes on where it
-was. (<= 5.11: hidden.json, read once.) Document ids change with a compaction: compact.py writes them translated.
+Saved in DATA/hidden.bin with each checkpoint and when a rule ends its pass (JSON header + document ids, 4 bytes per match),
+so a restart goes on where it was and a power cut does not repeat a pass that had ended. (<= 5.11: hidden.json, read once.)
+Document ids change with a compaction: compact.py writes them translated.
 """
 import hashlib
 import json
@@ -93,6 +94,7 @@ class HiddenRules:
         self._turns = 0
         self._cond = threading.Condition()
         self._step_lock = threading.Lock()
+        self._save_lock = threading.Lock()       # the checkpoint and the end of a pass write the same file
         self._stop = False
         self._thread = None
         self._ready = False                      # open() done: before that there is nothing valid to save
@@ -248,7 +250,19 @@ class HiddenRules:
                         r.cands = None
                         log.info("hide rule %s: every torrent checked, %d match", r.id, len(r.docs))
             self.checked += len(docs)
+            if not r.left:
+                self._save_ended()
             return len(docs)
+
+    def _save_ended(self):
+        """A rule ended its pass: saved now, the next checkpoint may be a day away."""
+        with self.st.lock:
+            n = self.st.cols.n
+        try:
+            self.st.meta.sync()                             # hidden.bin is only valid with its n documents on disk
+            self.save(n)
+        except OSError as e:
+            log.warning("hide rules: %s could not be saved (%s): left for the next checkpoint", FILE, e)
 
     def run_now(self):
         """The whole pass at once, without pauses (a short one at the start; tests)."""
@@ -358,8 +372,11 @@ class HiddenRules:
     def save(self, n, path=None, live=None):
         """hidden.bin, valid for the first n documents (later ones are checked again when it is loaded). live: the documents a
         compaction keeps (sorted); ids are written as their new numbers."""
-        if not self._ready:
-            return
+        if self._ready:
+            with self._save_lock:
+                self._save(n, path, live)
+
+    def _save(self, n, path, live):
         with self.st.lock:
             rules = [(r.id, r.sig, r.docs, r.left, r.total) for r in self.rules]
         dst = path or os.path.join(self.st.dir, FILE)

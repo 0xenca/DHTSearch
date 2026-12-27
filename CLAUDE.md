@@ -463,7 +463,8 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   first one. `pending()` = sum over the waiting rules; `status()` rows carry `state` (done, running, waiting, paused) and `slow`. Pace: `rate` (setting `rules_scan_rate`, hook `store`) × `load()` (= `crawler.dispatch.factor`, ≥ `MIN_FACTOR` 0.5), rest ≥
   `WORK_REST` 1.5 × work, `BURST` 2000 docs without pauses after a change. `_candidates`: word rules → index postings (+ the docs not
   indexed yet, ≤ `INDEX_TAIL`); name-only rules read `names.dat`; else `meta.log` (range dropped from the page cache).
-- `hidden.bin`: `DHTHIDE1`, u32 header length, JSON {n, last (infohash of doc n−1), rules}, uint32 ids. Written with each checkpoint;
+- `hidden.bin`: `DHTHIDE1`, u32 header length, JSON {n, last (infohash of doc n−1), rules}, uint32 ids. Written with each checkpoint and when a rule
+  ends its pass (5.13.1, `_save_ended`: `meta.sync()` first, `n` must be on disk; `_save_lock`);
   `open()` checks docs ≥ n. `compact.py` writes it with the new ids (`save(live=)`). A pass ≤ `START_NOW` 3000 ends before the web starts.
 - **The public must not know that hidden torrents exist** (user's rule): figures and progress only under `/api/admin/*`; nothing in
   `/api/stats`, and a hidden torrent answers exactly like one not indexed (`tests/test_admin.py`).
