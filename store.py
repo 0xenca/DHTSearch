@@ -35,7 +35,7 @@ import numpy as np
 
 import records
 import search as _search
-from colstore import (AI_ALLOW, AI_DONE, AI_ERR, AI_HIDE, CATEGORY_LIST, F_DELETED, F_PRIVATE, SRC_LIST, Columns, Names,
+from colstore import (AI_ALLOW, AI_DONE, AI_ERR, AI_HIDE, CATEGORY_LIST, EXT_BITS, F_DELETED, F_PRIVATE, SRC_LIST, Columns, Names,
                       ext_mask, mask_exts)
 from hiderules import RuleBook, evaluate
 from jsonio import atomic_write, iter_jsonl_offsets, load_json, read_jsonl
@@ -73,7 +73,6 @@ LIGHT_MIN_AGE = 6 * 3600         # batch scrape (scraper.py): a torrent's tracke
 PRESCRAPE_LOOK = 1000            # newest hashes of a queue looked at for pre-scraping (older ones are stale anyway)
 SCAN_CHUNK = 262_144             # rows per step of the whole-catalogue passes (refresh schedule, analytics): bounded
                                  # temporary memory (~15 MB) whatever the size of the catalogue
-EXT_COUNTER_MAX = 4096           # distinct extensions counted for the analytics (only the top ones are shown)
 FORCED_MAX = 1000                # refreshes requested from the admin panel, pending at most
 QUEUES = ("peer", "prio", "getpeers", "other")
 GETPEERS_WINDOW = 1000           # 5.6: getpeers_share is measured over this many fetch probes started
@@ -230,6 +229,14 @@ class _WAL:
         return sorted(out)
 
 
+# counters that follow the number of torrents, hidden ones included (Store.public_analytics)
+_OF_TORRENTS = ("metadata_ok", "meta_t_", "torrents_indexed", "health_checks", "light_scans", "scans", "seeds_reached")
+
+
+def _visible_part(counters, share):
+    return {k: round(v * share) if k.startswith(_OF_TORRENTS) else v for k, v in counters.items() if not k.startswith("blocked")}
+
+
 class RecView:
     """One torrent seen as the dict of 3.x (rec["seeders"], rec.get("hh"), rec["health_src"] = …), backed by the
     columns and the slot files. For the code paths that handle ONE torrent (admin, tests, demo)."""
@@ -380,7 +387,6 @@ class Store:
         self.torrents = TorrentsView(self)
         self.legacy_converted = 0
         self.n_ready = 0                                   # documents below this are complete (cols.n grows first)
-        self.ext_counter = Counter()
         self.live_count = 0
         self._last_checkpoint = time.time()
         self.wal = None
@@ -490,7 +496,6 @@ class Store:
         if cols is not None:
             self.cols = cols
             cols.spill_dir = self.dir
-            self.ext_counter = Counter(dict(Counter(hdr.get("ext_counter") or {}).most_common(EXT_COUNTER_MAX // 2)))
             self.names.truncate(hdr["names_size"])
             self.blocklist_seen = hdr.get("blocklist", "")
             self.conf_backfilled = bool(hdr.get("conf_backfill"))
@@ -719,7 +724,7 @@ class Store:
     def purge_dead(self, days=None, now=None, limit=None):
         """Deletes the dead torrents (dead_candidates) like Store.delete: a "d" record in meta.log and the deleted flag.
         A tombstone is written first for each (graves.py; if it cannot be written nothing of that batch is deleted).
-        Counters: dead_purged, dead_life_s_<category> / dead_n_<category> (days seen alive since indexed). The disk
+        Counters (hidden torrents not included): dead_purged, dead_life_s_<category> / dead_n_<category> (days seen alive). The disk
         space comes back with a compaction (compact.py: automatic, tools.py compact or the admin panel). Returns how many."""
         days = self.purge_dead_days if days is None else days
         if not days or days <= 0 or not self.alive_backfilled:
@@ -738,16 +743,18 @@ class Store:
                 except OSError:
                     log.exception("dead torrents: tombstones could not be written: nothing deleted in this pass")
                     break
+                shown = {g["ih"] for g in graves}         # the counters are public: hidden ones do not count
                 for d in batch:
                     ih = self.cols.ih_hex(d)
-                    cat = CATEGORY_LIST[int(C["cat"][d])]
-                    self.counters["dead_life_s_" + cat] += max(int(C["alive_at"][d]) - int(C["indexed_at"][d]), 0)
-                    self.counters["dead_n_" + cat] += 1
+                    if ih in shown:
+                        cat = CATEGORY_LIST[int(C["cat"][d])]
+                        self.counters["dead_life_s_" + cat] += max(int(C["alive_at"][d]) - int(C["indexed_at"][d]), 0)
+                        self.counters["dead_n_" + cat] += 1
                     self.meta.append({"t": "d", "ih": ih})
                     self._delete_doc(d)
                     k += 1
                 self.live_count -= k
-                self.counters["dead_purged"] += k
+                self.counters["dead_purged"] += len(shown)
                 self._invalidate()
             done += k
         if done:
@@ -820,13 +827,6 @@ class Store:
         C["src"][d] = SRC_IX.get(raw.get("health_src") or "legacy", SRC_IX["swarm"])
         C["flags"][d] = F_PRIVATE if raw.get("private") else 0
         C["unk"][d] = 0
-        for x in files or ():
-            if isinstance(x, (list, tuple)) and x:
-                e = ext_of(x[0])
-                if e:
-                    self.ext_counter[e] += 1
-        if len(self.ext_counter) > EXT_COUNTER_MAX:          # bounded: rare extensions (numbers, garbage) are forgotten
-            self.ext_counter = Counter(dict(self.ext_counter.most_common(EXT_COUNTER_MAX // 2)))
         self.n_ready = self.cols.n                            # every column of d is written: the indexer may read it
         return d
 
@@ -1403,6 +1403,7 @@ class Store:
                 "category": category, "exts": exts,
             }
             off = self.meta.append({"t": "n", "r": raw})
+            self.hidden.on_new(self.cols.n, info["name"], [p for p, _ in stored])      # before the document exists for a reader
             d = self._ingest({"t": "n", "r": raw}, off)
             self.live_count += 1
             self.hist.put(d, [])
@@ -1410,7 +1411,6 @@ class Store:
             if src != "none":
                 self._apply(d, seeders, peers, now, src)
                 self.wal.append({"t": "h", "ih": ih, "s": seeders, "p": peers, "a": now, "g": src, "n": 1})
-            self.hidden.on_new(d, info["name"], [p for p, _ in stored])
             self.counters["torrents_indexed"] += 1
             if self.graves.segs and self.graves.get(ih) is not None:
                 self.counters["revived"] += 1            # purged as dead, and back (its tombstone stays)
@@ -1424,19 +1424,17 @@ class Store:
         it was added (False: already present, invalid or blocked)."""
         ih = str(raw.get("ih", "")).lower()
         with self.lock:
-            if len(ih) != 40 or self.doc(ih) >= 0 or self._blocked(raw.get("name", ""), raw.get("files") or []):
+            if not re.fullmatch("[0-9a-f]{40}", ih) or self.doc(ih) >= 0 or self._blocked(raw.get("name", ""), raw.get("files") or []):
                 return False
             raw = {k: v for k, v in raw.items() if k not in ("hh", "hd")}
             raw["ih"] = ih
             off = self.meta.append({"t": "n", "r": raw})
+            self.hidden.on_new(self.cols.n, raw.get("name", ""), [x[0] for x in raw.get("files") or []])     # see save_torrent
             d = self._ingest({"t": "n", "r": raw}, off)
-            if d < 0:
-                return False
             self.hist.put(d, [list(e) for e in hh or []][-HH_MAX:])
             self.hdf.put(d, hd or None)
             self._refresh_flags(d)
             self.live_count += 1
-            self.hidden.on_new(d, raw.get("name", ""), [x[0] for x in raw.get("files") or []])
             self._invalidate()
         with self._ix_cond:
             self._ix_cond.notify()
@@ -2045,6 +2043,8 @@ class Store:
 
     # ================================================================== analytics
     def analytics(self):
+        """Figures of the VISIBLE catalogue, plus "all" (hidden torrents included: advisor, history points). The public gets
+        them through public_analytics()."""
         now = time.time()
         cached_at, cached = self._analytics_cache
         if cached and now - cached_at < 8:
@@ -2068,9 +2068,13 @@ class Store:
         size_b = np.zeros(len(SIZE_BUCKETS), np.int64)
         cats = np.zeros(len(CATEGORY_LIST), np.int64)
         cat_bytes = np.zeros(len(CATEGORY_LIST), np.float64)
+        ext_lo, ext_hi = np.zeros(1 << 16, np.int64), np.zeros(1 << 16, np.int64)      # torrents per value of each half of the mask
+        shown = np.ones(n, bool)
+        shown[hidden_docs[hidden_docs < n]] = False
         top_d, top_s = np.zeros(0, np.int64), np.zeros(0, np.int64)
         for s in range(0, n, SCAN_CHUNK):                     # by chunks: temporary memory does not grow with the catalogue
-            live = np.flatnonzero((C["flags"][s:min(n, s + SCAN_CHUNK)] & F_DELETED) == 0)
+            e = min(n, s + SCAN_CHUNK)
+            live = np.flatnonzero(((C["flags"][s:e] & F_DELETED) == 0) & shown[s:e])
             if not len(live):
                 continue
             live += s
@@ -2109,17 +2113,31 @@ class Store:
             cat = C["cat"][live]
             cats += np.bincount(cat, minlength=len(CATEGORY_LIST))[: len(CATEGORY_LIST)]
             cat_bytes += np.bincount(cat, weights=size.astype(np.float64), minlength=len(CATEGORY_LIST))[: len(CATEGORY_LIST)]
+            ex = C["exts"][live]
+            ext_lo += np.bincount(ex & 0xFFFF, minlength=1 << 16)
+            ext_hi += np.bincount(ex >> 16, minlength=1 << 16)
             cand = live[C["cseeds"][live] > 0]
-            if len(hidden_docs) and len(cand):
-                cand = cand[~np.isin(cand, hidden_docs, assume_unique=True)]
             if len(cand):
                 cs = C["cseeds"][cand].astype(np.int64)
                 k = np.argsort(-cs, kind="stable")[:8]
                 top_d, top_s = np.concatenate((top_d, cand[k])), np.concatenate((top_s, cs[k]))
-            del live, ver, sd, sdv, age, size, cat, cand
+            del live, ver, sd, sdv, age, size, cat, cand, ex
+        bits = np.arange(1 << 16)
+        exts = {x: int((ext_lo if i < 16 else ext_hi)[(bits >> (i % 16) & 1) == 1].sum()) for i, x in enumerate(EXT_BITS)}
+        whole = {"torrents": n_live, "files": n_files, "verified": n_ver, "overdue": int(cov[2]), "demand_per_h": demand,
+                 "scans_24h": scans_24h}
+        hid = hidden_docs[hidden_docs < n]
+        if len(hid):
+            ck = C["checked_at"][hid]
+            due, iv = self.due(hid, with_iv=True)
+            for k, v in (("torrents", len(hid)), ("files", int(C["file_count"][hid].sum())),
+                         ("verified", int((C["src"][hid] == _SCRAPE).sum())), ("overdue", int(((due <= now) & (ck != 0)).sum())),
+                         ("demand_per_h", float((3600.0 / np.maximum(iv, 1)).sum())), ("scans_24h", int((ck >= now - 86400).sum()))):
+                whole[k] += v
         top = top_d[np.argsort(-top_s, kind="stable")[:8]].tolist()
         c = self.counters
         data = {
+            "all": whole,
             "torrents": n_live, "files": n_files, "bytes_indexed": sum_size,
             "hashes_known": n_live + len(self.hashes),
             "hashes_discovered": c.get("hashes_new", 0), "hashes_dropped": c.get("stale_dropped", 0),
@@ -2144,13 +2162,12 @@ class Store:
                            for d in top],
             "categories": sorted(({"name": CATEGORY_LIST[i], "count": int(cats[i]), "bytes": int(cat_bytes[i])}
                                   for i in range(len(CATEGORY_LIST)) if cats[i]), key=lambda x: -x["count"]),
-            "extensions": [{"name": k, "count": v} for k, v in self.ext_counter.most_common(12)],
+            "extensions": [{"name": k, "count": v} for k, v in sorted(exts.items(), key=lambda x: -x[1])[:12] if v],
             "size_buckets": [{"name": label, "count": int(size_b[i])} for i, (label, _) in enumerate(SIZE_BUCKETS)],
             "age_buckets": [{"name": label, "count": int(age_b[i])} for i, (label, _) in enumerate(AGE_BUCKETS)],
             "sources": [{"name": k, "count": v} for k, v in self.sources.most_common()],
-            "counters": dict(c), "first_start": self.first_start, "journal_lines": self.wal.size,
+            "counters": dict(c), "first_start": self.first_start,
             "tombstones": self.graves.count(),
-            "storage": self.storage_stats(),
         }
         snap = self.stats.snapshot()
         data["life"] = snap
@@ -2163,27 +2180,40 @@ class Store:
                           "indexed": indexed_30d,              # live torrents indexed in the last 30 days (columns: exact)
                           "hashes_discovered": wc.get("hashes_new", 0), "hashes_dropped": wc.get("stale_dropped", 0),
                           "checks": wc.get("health_checks", 0), "light_scans": wc.get("light_scans", 0)}
-        data["file_index"] = {"docs": self.index.indexed_upto(), "backlog": max(self.cols.n - self.index.indexed_upto(), 0),
+        data["file_index"] = {"backlog": max(self.cols.n - self.index.indexed_upto(), 0),
                               "bytes": self.index.stats()["bytes"]}
         self._analytics_cache = (now, data)
         return data
-
-    def storage_stats(self):
-        def size(p):
-            try:
-                return os.path.getsize(os.path.join(self.dir, p))
-            except OSError:
-                return 0
-        ix = self.index.stats() if hasattr(self, "index") else {"bytes": 0, "segments": 0}
-        return {"meta_log": size("meta.log"), "names": size("names.dat"), "state": _disk_size(os.path.join(self.dir, "state.bin")),
-                "health": size("health.bin"), "wal": self.wal.size if self.wal else 0,
-                "index": ix["bytes"], "index_segments": ix["segments"]}
 
     def record_point(self, point: dict):
         self.stats.record_point(point)
 
     def get_history(self, seconds=3600):
         return self.stats.get_history(seconds)
+
+    # ---- what the public gets: the visible torrents only, and nothing telling that there are others
+    def public_analytics(self):
+        """analytics() for the web. What the crawler counted without knowing what is hidden (downloads, scans) is given in
+        proportion to the visible part of the catalogue, or it would not add up with the torrents shown."""
+        a = self.analytics()
+        r = a["torrents"] / max(a["all"]["torrents"], 1)
+        w, ck = a["window"], a["checks"]
+        out = {k: v for k, v in a.items() if k != "all"}
+        out["counters"] = _visible_part(a["counters"], r)
+        out["window"] = {**w, "counters": _visible_part(w["counters"], r), "checks": round(w["checks"] * r),
+                         "light_scans": round(w["light_scans"] * r)}
+        out["checks"] = {**ck, "done": round(ck["done"] * r), "light_scans": round(ck["light_scans"] * r)}
+        return out
+
+    def public_history(self, seconds=3600):
+        """History points for the web. They are stored with the whole catalogue and given in proportion to its visible part
+        NOW: a new hide rule moves the entire curve instead of leaving a step in it."""
+        a = self.analytics()
+        r = {k: a[k] / max(a["all"][k], 1) for k in ("torrents", "files")}
+        r["verified"] = a["health_verified"] / max(a["all"]["verified"], 1)
+        r["overdue"] = a["checks"]["coverage"]["overdue"] / max(a["all"]["overdue"], 1)
+        r["ok"] = r["chk"] = r["torrents"]
+        return [{k: round(v * r[k]) if k in r and v is not None else v for k, v in p.items()} for p in self.get_history(seconds)]
 
     # ================================================================== maintenance / persistence
     def _purge_failed(self, cap, now):
@@ -2273,7 +2303,7 @@ class Store:
                 self.wal.close()
             self.wal = _WAL(self.dir, old_gen + 1)
             extra = {"meta_size": self.meta.size, "names_size": self.names.size, "wal_gen": self.wal.gen,
-                     "ext_counter": dict(self.ext_counter), "blocklist": self.blocklist_seen or "",
+                     "blocklist": self.blocklist_seen or "",
                      "saved_at": int(time.time()), "conf_backfill": int(self.conf_backfilled),
                      "alive_backfill": int(self.alive_backfilled)}
             cols, n = self.cols, self.cols.n

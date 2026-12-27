@@ -1,6 +1,6 @@
 """5.12: hide rules applied in the background (rulescan.py): new torrents at once, past ones little by little; pausing and
 enabling without a pass; what is saved survives a restart, a crash, a compaction and the upgrade from hidden.json. No network."""
-import hashlib, json, os, sys, tempfile, time
+import hashlib, json, os, sys, tempfile, threading, time
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import compact
 import rulescan
@@ -33,20 +33,22 @@ st = Store(d, indexing=False)                                  # no background t
 for i in range(N):
     add(st, i)
 
-# ---- a pass in steps, newest first; two rules at different points; new torrents meanwhile
+# ---- a pass in steps, newest first; two rules, one after the other; new torrents meanwhile
 a = rule(st, "secretfile", "files", "substring")
 assert len(st.hidden) == 0 and st.hidden.pending() == N
 assert st.hidden._step(500) == 500 and st.hidden.rules[0].left == N - 500
 assert set(st.hidden) == {H(i) for i in range(N - 500, N) if secret(i)}, "newest first"
 b = rule(st, "betamax", "name", "substring")
+rows, scan = st.hidden.status()
+assert (rows[a]["state"], rows[b]["state"], scan["pending"]) == ("running", "waiting", N - 500 + N), (rows, scan)
 add(st, N)                                                       # indexed during the pass: checked at once, not by the pass
 add(st, N + 6)                                                  # 3006 = 9 * 334: hidden by a
 assert H(N + 6) in st.hidden and st.hidden.rules[1].left == N
 reads, read = [], st.hidden._read
 st.hidden._read = lambda docs, names: reads.append((len(docs), names)) or read(docs, names)
 st.hidden.run_now()
-assert reads[0] == (500, True), "the rule on names catches up reading the names only"
-assert sum(n for n, _ in reads) == N, ("the rest is read once for both rules", reads)
+assert [names for _, names in reads] == [False] * 5 + [True] * 6, ("one rule at a time, in order; the one on names reads only names", reads)
+assert sum(n for n, _ in reads) == N - 500 + N, reads
 assert set(st.hidden) == want(N, secret, beta) | {H(N + 6)}
 assert st.hidden.pending() == 0 and st.hidden._step(500) is None
 c = st.cols.find(bytes.fromhex(H(99)))                           # 99 = 9 * 11: both rules
@@ -64,7 +66,41 @@ st.rules.update(a, enabled=True); st.hidden.sync()
 assert set(st.hidden) == want(N, secret, beta) | {H(N + 6), H(N + 15)} and not reads
 st.rules.delete(b); st.hidden.sync()
 assert set(st.hidden) == want(N, secret) | {H(N + 6), H(N + 15)} and not reads
-print("steps newest first, shared reads, new torrents at once; pause, enable and delete without a pass: OK")
+print("steps newest first, one rule at a time, new torrents at once; pause, enable and delete without a pass: OK")
+
+# ---- a new torrent that a rule hides is never visible: not even to a search that runs while it is being stored
+seen, ingest = {}, st._ingest
+def slow_ingest(rec, off):
+    d = ingest(rec, off)                                         # the document exists; save_torrent has not finished
+    def look():
+        seen["search"] = {x["ih"] for x in st.search({"q": "", "sort": "date", "per_page": 100})["results"]}
+        seen["hidden"] = st.is_hidden(H(N + 33))
+        seen["analytics"] = st.analytics()["torrents"]
+    seen["t"] = threading.Thread(target=look)
+    seen["t"].start()
+    seen["t"].join(0.3)
+    return d
+st._ingest = slow_ingest
+visible = st.live_count - len(st.hidden)
+add(st, N + 33)                                                  # 3033 = 9 * 337
+st._ingest = ingest
+seen["t"].join(10)
+assert H(N + 33) not in seen["search"] and H(N + 15) not in seen["search"] and seen["hidden"], seen["hidden"]
+assert seen["analytics"] == visible == st.search({"q": ""})["total"], (seen["analytics"], visible)
+print("a hidden torrent is never visible while it is stored: OK")
+
+# ---- the public figures are those of the visible torrents, whatever the rules do
+st.record_point({"t": int(time.time()), "torrents": st.live_count, "files": 2 * st.live_count, "verified": 0, "overdue": 0, "ok": st.live_count})
+pub = st.public_analytics()
+assert pub["torrents"] == visible and pub["files"] == 2 * visible and "all" not in pub and st.analytics()["all"]["torrents"] == st.live_count
+f = st.search({"q": ""})["facets"]
+assert {x["name"]: x["count"] for x in pub["extensions"]} == {x["name"]: x["count"] for x in f["extensions"]}, "same figures as the search"
+assert {x["name"]: x["count"] for x in pub["categories"]} == {x["name"]: x["count"] for x in f["categories"]}
+assert sum(sum(row) for row in pub["checks"]["matrix"]) == sum(x["count"] for x in pub["size_buckets"]) == visible
+assert abs(pub["counters"]["torrents_indexed"] - visible) <= 1, "activity counters in proportion: they add up with the torrents shown"
+pt = st.public_history(60)[-1]
+assert (pt["torrents"], pt["files"], pt["ok"]) == (visible, 2 * visible, visible), pt
+print("public figures: visible torrents only: OK")
 
 # ---- half way: paused, restarted, compacted, crashed
 g = rule(st, r"gamma\s+delta", "files", "regex")
@@ -91,7 +127,7 @@ st.flush()
 st = Store(d, indexing=False)
 assert st.hidden.checked == 1 and H(N + 24) in st.hidden
 st.hidden.run_now()
-full = want(N, secret, gamma, gone=dead) | {H(N), H(N + 6), H(N + 15), H(N + 24)}
+full = want(N, secret, gamma, gone=dead) | {H(N), H(N + 6), H(N + 15), H(N + 24), H(N + 33)}
 assert set(st.hidden) == full, len(set(st.hidden) ^ full)
 st.close()
 print("a pass half way survives pause, restart, compaction and crash: OK")
@@ -112,7 +148,7 @@ assert not os.path.exists(os.path.join(d, "hidden.json")) and os.path.exists(os.
 some = set(sorted(full)[:20])
 old_file(some, sig="other")
 st = Store(d, indexing=False)
-assert set(st.hidden) == some and st.hidden.pending() == st.cols.n, "still hidden while the pass runs again"
+assert set(st.hidden) == some and st.hidden.pending() == 2 * st.cols.n, "still hidden while the pass runs again"
 st.close()
 print("hidden.json of 5.11 read once: OK")
 
@@ -139,7 +175,7 @@ assert 0 < rows[s]["progress"] < 1 and 1 <= scan["eta_s"] <= 30, (rows[s], scan)
 st.rules.delete(s); st.hidden.sync()
 m = Matcher({"id": "p", "term": "secretfile", "scope": "files", "mode": "substring"})
 p = st.hidden.preview(m)
-assert not p["partial"] and p["count"] == p["already_hidden"] == len(want(N, secret, gone=dead)) + 3 and len(p["sample"]) == 20, p
+assert not p["partial"] and p["count"] == p["already_hidden"] == len(want(N, secret, gone=dead)) + 4 and len(p["sample"]) == 20, p
 rulescan.PREVIEW_S = 0.01
 p = st.hidden.preview(m)
 assert p["partial"] and p["scanned"] < p["total"] == st.live_count and p["estimate"] > p["count"], p

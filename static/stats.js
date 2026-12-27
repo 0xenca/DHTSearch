@@ -174,7 +174,7 @@ const DEFS = [
   { sec: "content", id: "cats", kind: "bars", title: "Torrents by category", extraHead: "Size", get: a => a.categories.map(x => ({ name: x.name, v: x.count, extra: fmtBytes(x.bytes) })) },
   { sec: "content", id: "sizes", kind: "bars", title: "Size distribution", get: a => a.size_buckets.map(x => ({ name: x.name, v: x.count })) },
   { sec: "content", id: "seeds", kind: "bars", title: "Seeders reached by connecting", get: a => (a.seed_buckets || []).map(x => ({ name: x.name, v: x.count })) },
-  { sec: "content", id: "exts", kind: "bars", title: "Most frequent extensions", get: a => a.extensions.map(x => ({ name: "." + x.name, v: x.count })) },
+  { sec: "content", id: "exts", kind: "bars", title: "Torrents with files of each type", get: a => a.extensions.map(x => ({ name: "." + x.name, v: x.count })) },
   { sec: "content", id: "src", kind: "bars", title: "How infohashes are discovered", get: a => (win(a).sources || []).map(x => ({ name: SRC_NAMES[x.name] || x.name, v: x.count })) },
   { sec: "content", id: "health", kind: "bars", title: "Evidence behind the figures", wideLabel: true,
     get: a => [{ name: "Crawler connected", v: a.health_reached || 0 }, { name: "DHT estimate or tracker answered", v: a.health_verified }, { name: "Neither answered", v: a.health_unverified }] },

@@ -399,10 +399,9 @@ def rules_list():
     return jsonify({"rules": rules, "hidden": len(st.hidden), "rules_pass": scan})
 
 
-def _rules_changed(st):
-    """Applies a change of the rules: at once to what is known, the rest in the background (rulescan.py). Waits a moment, so
-    a rule on few torrents answers with its final figures."""
-    st.hidden.sync()
+def _rules_settled(st):
+    """After a change of the rules (already in force; past torrents are checked in the background: rulescan.py). Waits a
+    moment, so a rule on few torrents answers with its final figures."""
     st.hidden.settle(0.4)
     return st.hidden.status()
 
@@ -430,10 +429,12 @@ def rules_add():
     st = _store()
     term, scope, mode, note, problem = _rule_input()
     if not problem:
-        rule, problem = st.rules.try_add(term, scope, mode, note)
+        with st.lock:                                       # no torrent gets in between the rule and its first check
+            rule, problem = st.rules.try_add(term, scope, mode, note)
+            st.hidden.sync()
     if problem:
         return jsonify({"error": problem}), 400
-    known, scan = _rules_changed(st)
+    known, scan = _rules_settled(st)
     return jsonify({"rule": {**rule, **known.get(rule["id"], {})}, "rules_pass": scan})
 
 
@@ -445,7 +446,9 @@ def rules_update(rid):
     rule = st.rules.update(rid, **changes)
     if not rule:
         return jsonify({"error": "does not exist"}), 404
-    known, scan = _rules_changed(st) if "enabled" in changes else st.hidden.status()
+    if "enabled" in changes:
+        st.hidden.sync()
+    known, scan = _rules_settled(st)
     return jsonify({"rule": {**rule, **known.get(rid, {})}, "rules_pass": scan})
 
 

@@ -2,6 +2,21 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 5.13.0 — 2026-12-27
+
+Public figures count only what the public can see, and hide rules work through the past one at a time. No data format change.
+- **Every public figure counts only visible torrents**: `/api/stats`, `/api/history` and the Stats page (torrents, files, size, health,
+  categories, scans due, last 30 days) agree with what the search returns. Charts are drawn with the visible share of today, so a new
+  rule moves the whole line and leaves no step. Totals of activity (metadata downloaded, scans) are not kept per torrent: they are
+  given in proportion to the visible share. `/api/stats` no longer returns the blocked counters, the storage sizes nor the number of
+  indexed documents. The dead-torrent totals leave out hidden ones from now on.
+- **One rule at a time.** Several rules added or enabled together used to share the same pass; now they wait in the order they were
+  switched on, and the panel says which one is running and which ones wait. Each rule that has to read the file lists takes its own pass.
+- **A new torrent that matches a rule is hidden before it is stored as visible**; until now there was an instant between the two.
+  It stays stored, so pausing or deleting the rule shows it.
+- Admin → Hide rules marks an expression that was stopped for being too slow.
+- The Stats card of extensions counts torrents with files of each type (as the search filter does), not files.
+
 ## 5.12.0 — 2026-12-27
 
 Hide rules no longer load the storage, and the panel answers at once. `hidden.json` becomes `hidden.bin` (read and converted at the

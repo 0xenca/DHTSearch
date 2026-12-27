@@ -469,7 +469,9 @@ Use "Preview" before applying it. Matches are **not deleted** (unlike `blocklist
 search, the front page, autocomplete, "Did you mean", "Similar torrents", the analytics top list and their public page (404).
 Rules apply at once to what is indexed from then on; the torrents indexed before are checked in the background, newest first (5.12: at most
 *Past torrents checked per second*, Admin → Settings → *Hide rules*, 1,000, less while the storage is busy; CLI `--rules-scan-rate`), and
-the panel shows the progress and the time left. They can be paused or removed and the content comes back at once. The panel lists hidden torrents with
+the panel shows the progress and the time left. Several rules changed together are checked one at a time, in the order they were
+switched on (5.13). A new torrent is checked before it becomes visible, and every public figure (search, Stats, `/api/stats`,
+`/api/history`) counts only visible torrents. Rules can be paused or removed and the content comes back at once. The panel lists hidden torrents with
 **why** (which rule, and whether it matched the name or which files, highlighted).
 
 **Peers and seeders.** While probing each torrent the crawler records the IPs of its swarm: connected ones (with port, client and whether it

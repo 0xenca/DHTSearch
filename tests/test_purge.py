@@ -61,7 +61,7 @@ assert st.purge_dead(0) == 0, "0 days = off"
 live0 = st.live_count
 st.rules.add("purge test 2", "name", "word"); st.hidden.sync(); st.hidden.run_now()   # hidden by a rule: deleted, but no tombstone
 assert st.purge_dead(60, now) == 3
-assert st.live_count == live0 - 3 and st.counters["dead_purged"] == 3
+assert st.live_count == live0 - 3 and st.counters["dead_purged"] == 2, "public counter: the hidden one is not in it"
 assert st.get(H(1)) is None and st.get(H(7)) is None and st.get(H(3)) is not None
 assert st.purge_dead(60, now) == 0, "idempotent"
 
@@ -72,7 +72,7 @@ assert g["alive_at"] == now - 90 * D and g["indexed_at"] == now - 120 * D and g[
 assert st.grave(H(7)) and st.grave(H(2)) is None, "hidden by a rule: 404 like before"
 assert st.grave(H(3)) is None, "alive: no tombstone"
 assert st.graves.count() == 2 and st.analytics()["tombstones"] == 2
-assert sum(v for k, v in st.counters.items() if k.startswith("dead_n_")) == 3
+assert sum(v for k, v in st.counters.items() if k.startswith("dead_n_")) == 2
 life = sum(v for k, v in st.counters.items() if k.startswith("dead_life_s_"))
 assert life == 30 * D + 30 * D + 59 * D, life                    # alive_at - indexed_at of the 3
 dead_like(10)                                                    # tombstones cannot be written: nothing deleted

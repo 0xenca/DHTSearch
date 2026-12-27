@@ -760,8 +760,8 @@ def run(store, p):
 
 def _visible_count(store, key):
     """Documents with this key that are not hidden."""
-    hid = store.hidden_docs()
     p = store.index.postings(key)
+    hid = store.hidden_docs()                    # after the postings: a torrent indexed in between is already in it
     return int(len(p) - np.isin(p, hid).sum()) if len(hid) else int(len(p))
 
 

@@ -282,7 +282,7 @@ def compact(data_dir, keep=False, progress=None):
         cols.c["name_off"][:m] = name_off
         cols.c["name_len"][:m] = name_len
         extra = {"meta_size": os.path.getsize(os.path.join(work, "meta.log")), "names_size": os.path.getsize(os.path.join(work, "names.dat")),
-                 "wal_gen": 1, "ext_counter": dict(st.ext_counter), "blocklist": st.blocklist_seen or "",
+                 "wal_gen": 1, "blocklist": st.blocklist_seen or "",
                  "saved_at": int(time.time()), "conf_backfill": int(st.conf_backfilled), "alive_backfill": int(st.alive_backfilled)}
         cols.save(os.path.join(work, "state.bin"), extra, n=m, rotate=False)
         st.hidden.save(m, path=os.path.join(work, "hidden.bin"), live=live)

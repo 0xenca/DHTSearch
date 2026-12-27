@@ -1105,7 +1105,7 @@ def flow_counts(c):
 def history_point(store, lv, now, probes, rprobes):
     """The 10 s history point: store analytics + the crawler's live figures (the sum of the workers)."""
     a = store.analytics()
-    c = a["counters"]
+    c, al = a["counters"], a["all"]                         # hidden torrents included: see Store.public_history
     return {
         "t": int(now),
         "rx_bps": round(lv.get("rx_bps", 0)), "tx_bps": round(lv.get("tx_bps", 0)),
@@ -1113,14 +1113,14 @@ def history_point(store, lv, now, probes, rprobes):
         "peers": lv.get("peers_connected", 0),
         "connections": lv.get("peers_connected", 0) + lv.get("peers_half_open", 0),
         "probes": probes,
-        "torrents": a["torrents"], "files": a["files"],
+        "torrents": al["torrents"], "files": al["files"],
         "hashes": a["hashes_discovered"], "pending": a["hashes_pending"],
         # cumulative counters: allow deriving rates (per min/h) and success rates on the web
         "ok": c.get("metadata_ok", 0), "fail": c.get("probe_timeouts", 0),
         "drop": c.get("stale_dropped", 0),
         "bq": c.get("bep51_queries", 0), "br": c.get("bep51_replies", 0),
-        "verified": a["health_verified"],
-        "chk": c.get("health_checks", 0), "overdue": a["checks"]["coverage"]["overdue"],
+        "verified": al["verified"],
+        "chk": c.get("health_checks", 0), "overdue": al["overdue"],
         "dpg": c.get("dead_purged", 0),                     # 5.2: dead torrents removed (cumulative)
         **flow_counts(c),                                   # 5.7: new network flows (cumulative)
         "cpu": lv.get("cpu", 0), "cpu_cores": lv.get("cpu_cores", 0), "loop_ms": lv.get("loop_ms", 0),

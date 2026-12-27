@@ -98,7 +98,7 @@ def api_stats():
         "mode": STATE["mode"],
         "uptime": int(time.time() - STATE["started"]),
         "live": c.snapshot() if c else {},
-        "analytics": STATE["store"].analytics(),
+        "analytics": STATE["store"].public_analytics(),
         "memory": dict(process_memory(), guard=STATE["guard"].info() if STATE.get("guard") else None,
                        workers_mb=_workers_mb(), **_workers_trend()),
     })
@@ -130,7 +130,7 @@ def api_history():
         secs = int(request.args.get("seconds", 3600))
     except ValueError:
         secs = 3600
-    return jsonify(STATE["store"].get_history(secs))
+    return jsonify(STATE["store"].public_history(secs))
 
 
 @app.get("/api/categories")

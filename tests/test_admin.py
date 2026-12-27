@@ -127,6 +127,7 @@ v = c.get("/api/version").json
 assert v == {"version": __version__}, "only the number is published (no version history)"
 sj = c.get("/api/stats").json
 assert "hidden" not in str(sj), "the public must not know that there are hidden torrents (progress of the rules included)"
+assert sj["analytics"]["torrents"] == st2.search({"q": ""})["total"] < st2.live_count, "Stats counts what the search shows"
 assert sj["version"] == __version__ and "changelog" not in sj and "version_date" not in sj
 _cl = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "CHANGELOG.md"), encoding="utf-8").read()
 assert _cl.split("\n## ", 1)[1].startswith(__version__ + " "), "CHANGELOG.md: the first entry must be the current version"

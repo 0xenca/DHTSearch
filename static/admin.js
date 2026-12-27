@@ -768,7 +768,7 @@
     fillRuleSelects();
     if (!r.rules.length) { E.rulesBox.replaceChildren(UI.empty("No rules yet", "Search shows everything indexed.")); return; }
     const p = r.rules_pass;
-    E.rulesBox.replaceChildren(...[p.pending ? UI.note(`Checking in the background: ${passText(p)} (Settings → Hide rules sets the pace). New torrents are already filtered.`) : null, UI.table(["Term", "Where", "Match", "Hidden", "Created", "Status", ""], r.rules.map(rule => {
+    E.rulesBox.replaceChildren(...[p.pending ? UI.note(`Checking in the background: ${passText(p)} (one rule at a time; Settings → Hide rules sets the pace). New torrents are already filtered.`) : null, UI.table(["Term", "Where", "Match", "Hidden", "Created", "Status", ""], r.rules.map(rule => {
       const toggle = UI.btn(rule.enabled ? "Pause" : "Enable", { kind: "ghost", sm: true });
       toggle.onclick = async () => {
         busy(toggle, true, "Applying…");
@@ -788,7 +788,9 @@
         h("td", null, h("b", null, fmtNum(rule.count)), rule.enabled || !rule.matches ? null : h("span", { class: "note" }, ` (${fmtNum(rule.matches)} if enabled)`)),
         h("td", { title: fmtDateTime(rule.created) }, fmtRel(rule.created)),
         h("td", null, rule.enabled ? UI.tag("active", "ok") : UI.tag("paused", "warn"),
-          rule.progress < 1 ? h("span", { class: "note", title: "Torrents indexed before the rule, checked in the background, newest first" }, ` ${Math.floor(rule.progress * 100)} % checked`) : null),
+          rule.slow ? UI.tag("too slow: stopped", "bad", "The expression took too long on some torrent and is no longer applied. Delete it and write a simpler one") : null,
+          rule.progress < 1 ? h("span", { class: "note", title: "Torrents indexed before the rule, checked in the background, newest first, one rule at a time" },
+            rule.state === "waiting" ? " waiting its turn" : ` ${Math.floor(rule.progress * 100)} % checked`) : null),
         h("td", null, h("div", { class: "toolbar toolbar--end" }, see, toggle, del)));
     }), "tbl--left")].filter(Boolean));
   }

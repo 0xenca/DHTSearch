@@ -13,7 +13,7 @@ Before 5.12 every change read the file lists of the whole catalogue again (or of
 speed, with the panel waiting for the answer.
 
 What a pass reads: a whole-word rule only the documents the search index has for its words; a rule on names only, the names
-(names.dat); the rest, meta.log. Rules at the same point share the read.
+(names.dat); the rest, meta.log. ONE rule at a time (5.13), in the order they were added or enabled; the others wait their turn.
 
 Saved in DATA/hidden.bin with each checkpoint (JSON header + document ids, 4 bytes per match), so a restart goes on where it
 was. (<= 5.11: hidden.json, read once.) Document ids change with a compaction: compact.py writes them translated.
@@ -60,11 +60,12 @@ def _old_sig(matchers):
 
 
 class _Rule:
-    __slots__ = ("id", "sig", "matcher", "enabled", "docs", "left", "total", "cands")
+    __slots__ = ("id", "sig", "matcher", "enabled", "docs", "left", "total", "cands", "turn")
 
     def __init__(self, rule, left, matcher=None):
         self.id, self.sig, self.enabled = rule["id"], _sig(rule), bool(rule.get("enabled", True))
         self.matcher = matcher or Matcher(rule)
+        self.turn = 0                            # the lowest unfinished one goes first
         self.docs = _NONE                        # matches, sorted (replaced, never changed in place)
         self.restart(left)
 
@@ -89,6 +90,7 @@ class HiddenRules:
         self.speed = 0.0                         # torrents checked per second lately
         self.checked = 0                         # torrents checked by passes since the start
         self._credit = 0
+        self._turns = 0
         self._cond = threading.Condition()
         self._step_lock = threading.Lock()
         self._stop = False
@@ -99,7 +101,8 @@ class HiddenRules:
     def docs(self, rule=None):
         """Sorted document ids hidden by one enabled rule, or by any."""
         if rule is not None:
-            return next((self._live(r.docs) for r in self.rules if r.id == rule and r.enabled), _NONE)
+            with self.st.lock:
+                return next((self._live(r.docs) for r in self.rules if r.id == rule and r.enabled), _NONE)
         ver, arr = self._docs
         if ver != self.ver:
             with self.st.lock:
@@ -109,7 +112,7 @@ class HiddenRules:
                 self._docs = (ver, arr)
         return arr
 
-    def _live(self, docs):
+    def _live(self, docs):                       # (with the Store's lock when `docs` may include the torrent being added)
         return docs[(self.st.cols.c["flags"][docs] & F_DELETED) == 0] if len(docs) else docs
 
     def __contains__(self, ih):
@@ -139,6 +142,9 @@ class HiddenRules:
                 elif on and not r.enabled and r.matcher.slow:      # a regex given up as too slow gets another try
                     r.matcher = Matcher(rule)
                     r.restart(n)
+                if on and (rule["id"] not in old or not r.enabled):
+                    self._turns += 1
+                    r.turn = self._turns                           # after those already waiting
                 r.enabled = on
                 new.append(r)
             self.rules = new
@@ -152,7 +158,8 @@ class HiddenRules:
         self.st._invalidate()
 
     def on_new(self, d, name, paths):
-        """A torrent just indexed (the Store holds its lock)."""
+        """A torrent about to be stored as document d (the Store holds its lock): hidden before any reader can see it. docs()
+        waits for the lock, so whoever sees the document sees it hidden."""
         hits = evaluate([r.matcher for r in self.rules], name, paths)
         if hits:
             for r in self.rules:
@@ -179,21 +186,15 @@ class HiddenRules:
         c = np.unique(np.concatenate(parts)).astype(np.uint32)
         return c[:np.searchsorted(c, left)]
 
-    def _pick(self, group, hi, floor, limit):
-        """(documents to read, new left): the newest `limit` below hi, never below floor."""
-        for r in group:
-            if r.cands is None:
-                r.cands = self._candidates(r.matcher, r.left)
-        if any(r.cands is False for r in group):
-            lo = max(floor, hi - limit)
-            return self._live(np.arange(lo, hi, dtype=np.int64)), lo
-        u = np.unique(np.concatenate([r.cands[np.searchsorted(r.cands, floor):np.searchsorted(r.cands, hi)][-limit:] for r in group]))
-        lo = floor
-        if len(u) > limit:
-            u = u[-limit:]
-        if len(u) == limit:                      # there may be more below
-            lo = int(u[0])
-        return self._live(u.astype(np.int64)), lo
+    def _pick(self, r, limit):
+        """(documents to read, new left): the newest `limit` a rule has to check."""
+        if r.cands is None:
+            r.cands = self._candidates(r.matcher, r.left)
+        if r.cands is False:
+            lo = max(r.left - limit, 0)
+            return self._live(np.arange(lo, r.left, dtype=np.int64)), lo
+        c = r.cands[:np.searchsorted(r.cands, r.left)][-limit:]
+        return self._live(c.astype(np.int64)), int(c[0]) if len(c) == limit else 0
 
     def _read(self, docs, names_only):
         """(doc, name, file paths) of a few documents."""
@@ -221,35 +222,31 @@ class HiddenRules:
                 rec = {}
             yield d, *_text(st, d, rec)
 
+    def _waiting(self):
+        """The enabled rules with torrents left to check, the one being worked on first (a regex given up as too slow has
+        nothing to do until it is enabled again)."""
+        return sorted((r for r in list(self.rules) if r.enabled and r.left > 0 and not r.matcher.slow), key=lambda r: r.turn)
+
     def _step(self, limit):
-        """Checks the next `limit` documents, for the rules that are furthest behind. Returns how many were read, or None
-        when nothing is left."""
+        """Checks the next `limit` documents of the first rule waiting. Returns how many were read, or None when nothing is
+        left."""
         with self._step_lock:
+            wait = self._waiting()
+            if not wait:
+                return None
+            r = wait[0]
+            m, left = r.matcher, r.left
+            docs, lo = self._pick(r, limit)
+            found = [d for d, name, paths in self._read(docs, m.scope == "name") if evaluate([m], name, paths)]
             with self.st.lock:
-                pend = [r for r in self.rules if r.enabled and r.left > 0]
-                if not pend:
-                    return None
-                hi = max(r.left for r in pend)
-                group = [r for r in pend if r.left == hi]
-                floor = max((r.left for r in pend if r.left < hi), default=0)
-            docs, lo = self._pick(group, hi, floor, limit)
-            ms = [r.matcher for r in group]
-            found = {r.id: [] for r in group}
-            for d, name, paths in self._read(docs, all(m.scope == "name" for m in ms)):
-                for rid in evaluate(ms, name, paths):
-                    found[rid].append(d)
-            with self.st.lock:
-                for r in group:
-                    if r.left != hi:                            # started again meanwhile
-                        continue
-                    if found[r.id]:
-                        r.docs = np.union1d(r.docs, np.array(found[r.id], np.uint32))
+                if r.left == left:                          # else: started again meanwhile
+                    if found:
+                        r.docs = np.union1d(r.docs, np.array(found, np.uint32))
+                        self._changed()
                     r.left = lo
                     if not lo:
                         r.cands = None
                         log.info("hide rule %s: every torrent checked, %d match", r.id, len(r.docs))
-                if any(found.values()):
-                    self._changed()
             self.checked += len(docs)
             return len(docs)
 
@@ -261,13 +258,13 @@ class HiddenRules:
             self._cond.notify_all()
 
     def pending(self):
-        """Torrents still to check (rules at different points share what is left)."""
-        return max((r.remaining() for r in list(self.rules) if r.enabled and r.left > 0), default=0)
+        """Torrents still to check, all the rules waiting together."""
+        return sum(r.remaining() for r in self._waiting())
 
     def settle(self, timeout):
         """Waits a moment for the pass: a rule on few torrents is done by then."""
         with self._cond:
-            return self._cond.wait_for(lambda: not self.pending(), timeout)
+            return self._cond.wait_for(lambda: not self._waiting(), timeout)
 
     def start(self):
         if self.pending() <= START_NOW:
@@ -305,7 +302,7 @@ class HiddenRules:
                 if n is None:
                     self.speed = 0.0
                     self._cond.notify_all()
-                    self._cond.wait_for(lambda: self._stop or self._unfinished())
+                    self._cond.wait_for(lambda: self._stop or bool(self._waiting()))
                     continue
                 if self._credit > 0:
                     self._credit -= max(n, 1)
@@ -317,17 +314,18 @@ class HiddenRules:
             if n:
                 self.speed = now if not self.speed else self.speed * 0.9 + now * 0.1
 
-    def _unfinished(self):
-        return any(r.enabled and r.left > 0 for r in self.rules)
-
     # ------------------------------------------------------------ admin panel
     def status(self):
-        """{rule id: {count, matches, progress}} and the whole pass: torrents left, their time."""
-        rules = {}
-        for r in list(self.rules):
-            m = len(self._live(r.docs))
+        """{rule id: {count, matches, progress, state: done | running | waiting | paused, slow}} and the whole pass: torrents
+        left, their time."""
+        rules, wait = {}, self._waiting()
+        with self.st.lock:
+            rs = [(r, len(self._live(r.docs))) for r in self.rules]
+        for r, m in rs:
             rules[r.id] = {"count": m if r.enabled else 0, "matches": m,
-                           "progress": round(1 - r.left / r.total, 4) if r.total and r.left else 1.0}
+                           "progress": round(1 - r.left / r.total, 4) if r.total and r.left else 1.0,
+                           "state": "paused" if not r.enabled else "done" if r not in wait else "running" if r is wait[0] else "waiting",
+                           "slow": r.matcher.slow}
         left = self.pending()
         return rules, {"pending": left, "eta_s": int(left / (self.speed or self._allowed())), "rate": self.rate}
 
@@ -339,7 +337,7 @@ class HiddenRules:
         end = time.monotonic() + PREVIEW_S
         while r.left > 0 and time.monotonic() < end:
             t0 = time.monotonic()
-            docs, lo = self._pick([r], r.left, 0, 200)
+            docs, lo = self._pick(r, 200)
             if total is None:
                 total = r.remaining() if r.cands is not False else self.st.live_count
             for d, name, paths in self._read(docs, matcher.scope == "name"):
@@ -405,6 +403,9 @@ class HiddenRules:
             for d, name, paths in self._read(tail[s:s + 2000], False):
                 self.on_new(d, name, paths)
         self.checked += len(tail)
+        for r in self.rules:
+            if r.left < r.total:                                 # half way at the stop: goes on before the others
+                r.turn = 0
         self._changed()
 
     def _load(self):

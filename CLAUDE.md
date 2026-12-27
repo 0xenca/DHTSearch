@@ -455,16 +455,22 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
 
 - `Store.hidden` = `HiddenRules`; `_Rule` {matcher, enabled, `docs` (sorted uint32 doc ids matched, replaced never mutated), `left` (docs ≥
   left are checked), `total`, `cands`}. Every change of `store.rules` (RuleBook) must be followed by `hidden.sync()` (no disk reads).
-  `save_torrent`/`import_record` → `on_new` (paused rules too, so `left` stays true). `ver` changes with anything that changes what is
+  `save_torrent`/`import_record` → `on_new(cols.n, …)` **before** `_ingest` (5.13: never visible, not even for an instant; paused rules too, so
+  `left` stays true). `ver` changes with anything that changes what is
   hidden (`_delete_doc` included); `docs(rule=None)` caches the union by `ver` and skips deleted docs.
-- Thread `hide-rules` (`_loop`, only with `indexing=True`): `_step(limit)` = next ≤ 500 docs below the highest `left`, rules at the same point
-  share the read. Pace: `rate` (setting `rules_scan_rate`, hook `store`) × `load()` (= `crawler.dispatch.factor`, ≥ `MIN_FACTOR` 0.5), rest ≥
+- Thread `hide-rules` (`_loop`, only with `indexing=True`): **one rule at a time** (5.13, user's rule): `_waiting()` = enabled rules with `left` > 0
+  and not `matcher.slow`, by `_Rule.turn` (order switched on; half-done ones first after a start); `_step(limit)` = next ≤ 500 docs of the
+  first one. `pending()` = sum over the waiting rules; `status()` rows carry `state` (done, running, waiting, paused) and `slow`. Pace: `rate` (setting `rules_scan_rate`, hook `store`) × `load()` (= `crawler.dispatch.factor`, ≥ `MIN_FACTOR` 0.5), rest ≥
   `WORK_REST` 1.5 × work, `BURST` 2000 docs without pauses after a change. `_candidates`: word rules → index postings (+ the docs not
   indexed yet, ≤ `INDEX_TAIL`); name-only rules read `names.dat`; else `meta.log` (range dropped from the page cache).
 - `hidden.bin`: `DHTHIDE1`, u32 header length, JSON {n, last (infohash of doc n−1), rules}, uint32 ids. Written with each checkpoint;
   `open()` checks docs ≥ n. `compact.py` writes it with the new ids (`save(live=)`). A pass ≤ `START_NOW` 3000 ends before the web starts.
 - **The public must not know that hidden torrents exist** (user's rule): figures and progress only under `/api/admin/*`; nothing in
   `/api/stats`, and a hidden torrent answers exactly like one not indexed (`tests/test_admin.py`).
+- Public figures count visible torrents only (5.13). `Store.analytics()` = visible figures + `"all"` (totals with hidden: advisor, history
+  points; never public). The web serves `public_analytics()` (no `all`, no `blocked*`; counters in `_OF_TORRENTS` × visible share) and
+  `public_history()` (points are stored with totals, served × today's visible share). A new public figure or counter of torrents goes
+  through them. `purge_dead` counters leave out hidden torrents.
 - Tests: `tests/test_rulescan.py`.
 
 ## Frontend conventions (5.1 interface)
