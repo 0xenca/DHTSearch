@@ -2,6 +2,14 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 5.10.1 — 2026-12-27
+
+- **Metadata probes get the peers of libtorrent nodes again.** Since 5.2 every get_peers asked for the DHT scrape (BEP 33,
+  `scrape=1`), and libtorrent answers it with the two Bloom filters *instead of* the peers. Metadata probes were left with the
+  peers of the other clients: "no peers" became their main failure, and `ask_origin` (5.10) got peers from 0.1 % of the nodes
+  asked. A metadata probe no longer asks for the filters; health re-scans still do (their DHT estimate is a measurement), so a
+  new torrent has its DHT estimate from its first re-scan. No setting, no data format change.
+
 ## 5.10.0 — 2026-12-27
 
 Two changes to get metadata from more of the hashes probed. In production ~3 % of the metadata probes succeed and two of

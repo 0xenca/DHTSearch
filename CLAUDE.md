@@ -308,7 +308,8 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   before, the probe ended 1 s after the trackers, cutting connections still opening). Re-scans never shorten on metadata.
   5.2: trackers are asked per probe only with `use_trackers` and `probe_trackers` (cfg, default False, live); the DHT lookup's end
   sets `settle_at` = now + 1 (fetch and re-scan).
-- BEP 33 (5.2): `lookup(..., on_scrape=)` adds `scrape: 1` to get_peers and calls `on_scrape(BFsd, BFpe)` for 256-byte filters; the Job ORs
+- BEP 33 (5.2; re-scans only since 5.10.1: **libtorrent answers `scrape=1` with the filters INSTEAD of `values`**, so a fetch must never
+  ask for it; re-scans still lose those peers): `lookup(..., on_scrape=)` adds `scrape: 1` to get_peers and calls `on_scrape(BFsd, BFpe)` for 256-byte filters; the Job ORs
   them (`bf_sd`/`bf_pe`), `dht_estimate()` = `krpc.bloom_estimate` of each (`bloom_add`: sha1(ip.packed), indices h0|h1<<8 and h2|h3<<8
   mod 2048, bit 1 << (i % 8); `bloom_size` = log(c/m) / (k·log(1−1/m)), c = max(1, min(m−1, zeros))); `detail()` appends the
   `dht:bep33` entry, `_report` takes the max with it and src "scrape" when trackers or BEP 33 answered. Counters `bep33_replies`,

@@ -538,6 +538,24 @@ def _probe_endings():
         looked.append(job.ih)
         job.lookups += 1
         job.lookup_task = Done()
+    # 5.10.1: only re-scans ask for the BEP 33 filters (libtorrent sends them instead of the peers)
+    asked = {}
+
+    class Nd:
+        async def lookup(self, ih, q, **kw):
+            asked[len(asked)] = kw["on_scrape"] is not None
+    eng.node = Nd()
+
+    async def both():
+        eng.loop = asyncio.get_running_loop()
+        for kind in ("fetch", "refresh"):
+            jb = E.Job(eng, "b1" * 20, kind, 60)
+            OwnEngine._lookup(eng, jb)
+            await jb.lookup_task
+    asyncio.run(both())
+    assert asked == {0: False, 1: True}, asked
+    eng.node = eng.loop = None
+    st.counters.clear()
     eng._lookup = lookup
 
     def new_job(ih):

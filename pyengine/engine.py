@@ -922,8 +922,11 @@ class OwnEngine(threading.Thread):
                 job.settle_at = min(job.settle_at or x, x)
         # 5.8: a metadata probe stops asking once lookup_enough nodes gave peers; a re-scan asks every close node (its DHT
         # figures and BEP 33 estimate are a measurement)
+        # 5.10.1: only a re-scan asks for the BEP 33 filters. libtorrent nodes (most of the DHT) answer scrape=1 with the
+        # filters INSTEAD of the peers: a metadata probe that asked for them was told of almost nobody to connect to.
         enough = int(self.cfg.get("lookup_enough", LOOKUP_ENOUGH) or 0) if job.kind == "fetch" else 0
-        job.lookup_task = self._spawn(self.node.lookup(job.ih_bytes, "get_peers", on_values=values, on_scrape=scrape,
+        job.lookup_task = self._spawn(self.node.lookup(job.ih_bytes, "get_peers", on_values=values,
+                                                       on_scrape=scrape if job.kind == "refresh" else None,
                                                        time_limit=min(25.0, max(job.deadline - time.time(), 5.0)),
                                                        enough=enough, first=job.origin, on_first=first_values))
         job.lookup_task.add_done_callback(done)

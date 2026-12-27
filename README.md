@@ -595,7 +595,8 @@ Fixes behind the "fake-looking" figures:
 **A health scan** is a probe of up to 20 s (`refresh_window`) that never announces us in the DHT:
 1. only with *Ask trackers in every scan* on (`probe_trackers`, off by default since 5.2): it asks **every configured tracker for a scrape** (what each one
    *claims*: seeders/leechers) and UDP trackers for peers (announce, then `stopped`);
-2. it **looks the swarm up in the DHT** (`get_peers` with `scrape=1`): addresses of peers and the BEP 33 estimate of the swarm;
+2. it **looks the swarm up in the DHT** (`get_peers`): addresses of peers and, in health re-scans (`scrape=1`), the BEP 33 estimate of the swarm (metadata
+   probes do not ask for it: libtorrent nodes answer it instead of the peers);
 3. it **connects** to those peers, to the ones that announced it or seeded it in the last 24 h (`known_connects`) and to the ones
    connected peers tell it about (PEX, 5.0), over uTP or TCP, and counts who accepts: a complete bitfield (checked against the
    torrent's number of pieces) or have_all = seeder ✓, the rest = leecher ✓.
