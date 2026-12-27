@@ -274,7 +274,10 @@ const UI = {
   alert(tone, ...kids) { return h("div", { class: "alert alert--" + tone, role: tone === "bad" ? "alert" : null }, icon(tone === "info" ? "info" : "warn", 16), h("div", null, kids)); },
   empty(title, text) { return h("div", { class: "empty" }, h("p", { class: "empty__title" }, title), text ? h("p", { class: "empty__text" }, text) : null); },
   note(...kids) { return h("p", { class: "note" }, kids); },
+  // "tbl--stack" / "tbl--stack-wide": where the table does not fit, each row becomes a block of labelled values (no sideways scroll)
   table(head, body, cls) {
+    if (cls && cls.includes("tbl--stack"))
+      for (const tr of body) [...tr.children].forEach((td, i) => td.dataset.label = Array.isArray(head[i]) ? head[i][0] : head[i]);
     return h("div", { class: "tbl-wrap" + (cls && cls.includes("tbl--tall") ? " tbl-wrap--tall" : "") }, h("table", { class: "tbl" + (cls ? " " + cls : "") },
       head ? h("thead", null, h("tr", null, head.map(c => Array.isArray(c) ? h("th", { title: c[1], class: c[2] }, c[0]) : h("th", null, c)))) : null,
       h("tbody", null, body)));
@@ -349,9 +352,9 @@ function peerTable(rows, onIp) {
   return h("div", { class: "stack" },
     UI.note(`${plural(rows.length, "peer")} · ${fmtNum(seeds)} seeders · ${fmtNum(leech)} leechers · ${fmtNum(rows.length - seeds - leech)} with unknown role`),
     UI.table(["IP", "Port", "Role", "Client", "Source", "First seen", "Last seen"], rows.map(r => h("tr", null,
-      h("td", null, onIp ? h("button", { type: "button", class: "iplink", title: "Search this IP in other torrents", onclick: () => onIp(r.ip) }, r.ip) : h("span", { class: "mono" }, r.ip)),
+      h("td", { class: "is-key" }, onIp ? h("button", { type: "button", class: "iplink", title: "Search this IP in other torrents", onclick: () => onIp(r.ip) }, r.ip) : h("span", { class: "mono" }, r.ip)),
       h("td", { class: "mono" }, r.port || "—"), h("td", null, UI.role(r.role)), h("td", null, r.client || "—"),
-      h("td", { class: "muted" }, srcText(r.src)), h("td", { title: fmtDateTime(r.first) }, fmtRel(r.first)), h("td", { title: fmtDateTime(r.last) }, fmtRel(r.last)))), "tbl--left tbl--tall"));
+      h("td", { class: "muted" }, srcText(r.src)), h("td", { title: fmtDateTime(r.first) }, fmtRel(r.first)), h("td", { title: fmtDateTime(r.last) }, fmtRel(r.last)))), "tbl--left tbl--tall tbl--stack"));
 }
 
 /* ---------------------------------------------------------------- shared line chart

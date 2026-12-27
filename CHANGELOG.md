@@ -2,6 +2,18 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 5.14.0 — 2026-12-27
+
+The admin panel uses the whole screen. Interface only: no data format, API or setting change.
+- **Sections in a bar at the top** instead of a column on the left; it stays in view while scrolling (on phones it is two rows of buttons).
+- **The whole width of the window** in Admin, whatever its size. Overview and AI moderation show their cards in two columns, Peers puts
+  the search beside the list on wide screens, Settings flows in as many columns as fit, and hidden torrents and search results are a
+  grid of cards.
+- **No sideways scrolling**: text wraps inside the tables, and where a table does not fit each row becomes a block of labelled values.
+- Settings: *Find a setting* filters by name, key, help or section; the help text is shown whole. The bar with *Save* follows the page only
+  while there is something to save (also in Trackers).
+- Fixed: every page without the search box in the header was a little wider than windows of about 1,000 px.
+
 ## 5.13.1 — 2026-12-27
 
 - **A hide rule that ends its pass over the past torrents is saved at that moment.** It was saved only on shutdown and once a day,

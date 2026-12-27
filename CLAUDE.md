@@ -504,8 +504,13 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   hovered); kinds: line, bars, top, life (5.5: *The last 30 days*, was *All-time record*), coverage, matrix, workers, conns, dead
   (5.2: `deaths` line of `dpg`, `dead` = `deadTable`), transport, dhtq (5.7). Rate units `UNIT` d/h/m/s. Totals come from `analytics.window` (see Analytics and uptime).
   Range in `#range`, prefs in `localStorage.prefs`.
-- Admin console (`admin.js`): `.console` = side nav (`SUBTABS`, `localStorage.admSub`, `aria-selected`) + one `.console__pane`
-  per section; only the visible one loads/refreshes; settings refresh is skipped while the form has unsaved edits (`CFG.dirty`).
+- Admin console (`admin.js`, 5.14 layout): `.console` = `.console__head`, a sticky top bar `.console__nav` (`SUBTABS`, `localStorage.admSub`,
+  `aria-selected`; two rows of buttons ≤ 720 px) and one `.console__pane--<id>` per section. **It uses the whole window**
+  (`body[data-tab="admin"]` sets `--maxw: none`, header and footer too): panes are grids, `column(...cards)` puts cards side by side from
+  1280 px (Peers from 1600), `.setgrid` is CSS columns, `.cards` a card grid. **Nothing in admin may scroll sideways**: tables get
+  `tbl--stack` (or `tbl--stack-wide` with many columns): `UI.table` writes each column's name in `data-label` and a container query turns
+  rows into labelled blocks where the box is narrow; the cell naming the row has class `is-key`. `filterSettings` = *Find a setting*;
+  `.savebar.is-dirty` is sticky only with unsaved changes. Only the visible one loads/refreshes; settings refresh is skipped while the form has unsaved edits (`CFG.dirty`).
   Settings: one `fieldset.setgroup` per group in `.setgrid`, rows `.setting`; a `list` setting shows a link to its own tab.
   Trackers tab (5.2): `buildTrackers`/`loadTrackers`/`renderTrackers`, state `TRK = {data, draft, dirty, tests, deleted}` (5.5: a
   *Delete* button per row removes the URL from `draft` and hides the row via `deleted` until reload/Discard; column *Per packet*); saves through

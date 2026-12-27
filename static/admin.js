@@ -81,6 +81,7 @@
   const SUBTABS = [["overview", "Overview", "pulse"], ["settings", "Settings", "sliders"], ["trackers", "Trackers", "info"], ["rules", "Hide rules", "close"],
                    ["hidden", "Hidden", "folder"], ["peers", "Peers", "search"], ["ai", "AI moderation", "sparkle"]];
   const card = (o, ...body) => UI.panel(o, ...body);
+  const column = (...cards) => h("div", { class: "console__col" }, ...cards);   // side by side on wide screens
 
   function build() {
     if (A.built) return;
@@ -152,19 +153,17 @@
           UI.toggle("Seeders only", A.pSeeds, v => { A.pSeeds = v; loadPeers(); }),
           UI.toggle("Only those in other torrents", A.pElse, v => { A.pElse = v; loadPeers(); }), h("span", { class: "spacer" }), allBtn),
         E.psum, E.pbox), E.searchCard],
-      ai: [buildAI()],
+      ai: buildAI(),
     };
     E.subBtns = {}; E.panes = {};
     const nav = h("nav", { class: "console__nav", role: "tablist", "aria-label": "Admin sections" }, SUBTABS.map(([id, label, ic]) => {
       const b = h("button", { type: "button", role: "tab", "aria-selected": "false", onclick: () => showSub(id) }, icon(ic, 16), h("span", null, label));
       E.subBtns[id] = b; return b;
     }));
-    for (const [id] of SUBTABS) E.panes[id] = h("div", { class: "console__pane stack stack--lg", role: "tabpanel", hidden: true }, panes[id]);
+    for (const [id] of SUBTABS) E.panes[id] = h("div", { class: "console__pane console__pane--" + id, role: "tabpanel", hidden: true }, panes[id]);
     $("#view-admin").replaceChildren(h("div", { class: "console" },
-      h("aside", { class: "console__side" },
-        h("div", { class: "console__id" }, h("p", { class: "kicker" }, "Admin"), h("h1", { class: "display display--sm" }, "Control room"), E.status, logout),
-        nav),
-      h("div", { class: "console__body" }, E.pwdWarn, ...SUBTABS.map(([id]) => E.panes[id]))));
+      h("header", { class: "console__head" }, h("h1", { class: "display display--sm" }, "Control room"), E.status, logout),
+      nav, E.pwdWarn, ...SUBTABS.map(([id]) => E.panes[id])));
   }
 
   /* ---------------------------------------------------------------- sub-tabs */
@@ -203,22 +202,22 @@
     E.ovFc = h("div", { class: "fig-grid" });
     E.ovScale = h("div");
     E.ovDisk = h("div", null, "Loading…");
-    return [
+    const forecast = card({ title: "Forecast" }, E.ovFc);
+    return [column(
       card({ title: "Suggestions", tools: [E.ovAuto, E.ovApplyAll] }, E.ovNotes, E.ovSugg),
-      card({ title: "Forecast" }, E.ovFc),
       card({ title: "Scaling: what more cores would give" },
         UI.help(null, "Suggested sizing for each number of cores (same formulas as install.sh: probes 125 × cores, attempts 40 × cores, ",
           "connections 3 × memory budget) and the re-scan capacity it would give, from the scans per re-scan slot and hour measured on this machine. ",
           "The crawler is limited by the network, not the CPU: more cores mostly allow more probes and connection attempts without the CPU brake."),
-        E.ovScale),
-      card({ title: "Dead torrents and disk", id: "adm-disk" },
+        E.ovScale)),
+      column(forecast, card({ title: "Dead torrents and disk", id: "adm-disk" },
         UI.help(null, "Torrents with no sign of life for the days set in Settings → Maintenance (nobody reached, no DHT address or sighting, ",
           "no tracker claiming a swarm, and the last 3 scans reached nobody) are deleted once a day; a tombstone keeps their name and ",
           "dates, so their page says when they died instead of \"not found\". Deleted torrents keep their disk until a compaction rewrites ",
           "the data without them: the service restarts, compacts (minutes with millions of torrents: the web is unavailable meanwhile) and ",
           "rebuilds the search index in the background. It runs by itself (Settings → Maintenance: share deleted and hour, at most once a ",
           "week, under systemd), with the button below, or with tools.py compact with the service stopped."),
-        E.ovDisk)];
+        E.ovDisk))];
   }
 
   async function loadDisk() {
@@ -287,9 +286,9 @@
     E.ovScale.replaceChildren(
       UI.table([["", null, "is-left"], "Workers", "Probes", "Attempts/s", "Connections", "Re-scan slots", ["Scan capacity/h", "Slots × measured scans per slot and hour"], ["Up to date in", "Backlog ÷ (capacity − needed)"]],
         sca.rows.map(r => h("tr", { class: r.label === "now" ? "is-highlight" : "" },
-          h("th", { class: "is-left" }, r.label === "now" ? "Current settings" : r.label), h("td", null, fmtNum(r.workers || 1)), h("td", null, fmtNum(r.max_probes)), h("td", null, fmtNum(r.connection_speed)),
+          h("th", { class: "is-left is-key" }, r.label === "now" ? "Current settings" : r.label), h("td", null, fmtNum(r.workers || 1)), h("td", null, fmtNum(r.max_probes)), h("td", null, fmtNum(r.connection_speed)),
           h("td", null, fmtNum(r.connections_limit)), h("td", null, fmtNum(r.rescan_slots)), h("td", null, fmtNum(r.scans_h)),
-          h("td", { class: r.catch_up_h == null && sc.overdue ? "is-bad" : "" }, r.catch_up_h == null ? (sc.overdue ? "never (grows)" : "—") : fmtH(r.catch_up_h))))),
+          h("td", { class: r.catch_up_h == null && sc.overdue ? "is-bad" : "" }, r.catch_up_h == null ? (sc.overdue ? "never (grows)" : "—") : fmtH(r.catch_up_h)))), "tbl--stack"),
       UI.note(`Re-scan share now ${fmtDec(sca.share * 100)} % · ≈ ${fmtDec(sca.per_slot_h)} scans per slot and hour (measured) · memory budget ${fmtNum(sca.budget_mb)} MB · needed ${fmtNum(sc.needed_h)} scans/h.`));
   }
 
@@ -313,7 +312,10 @@
     E.setSave = UI.btn("Save changes", { kind: "primary", type: "submit", disabled: true });
     E.setUndo = UI.btn("Discard", { kind: "ghost", disabled: true, onclick: () => { CFG.dirty = false; renderSettings(CFG.data); } });
     E.dirty = h("span", { class: "note" });
-    const form = h("form", { class: "stack" }, E.setBox, h("div", { class: "savebar" }, E.dirty, h("span", { class: "spacer" }), E.setUndo, E.setSave));
+    E.setFind = h("input", { type: "search", placeholder: "Find a setting…", "aria-label": "Find a setting" });
+    E.setFind.oninput = filterSettings;
+    E.setNone = UI.note("No setting matches.");
+    const form = h("form", { class: "stack" }, E.setNone, E.setBox, E.setBar = h("div", { class: "savebar" }, E.dirty, h("span", { class: "spacer" }), E.setUndo, E.setSave));
     form.onsubmit = e => {
       e.preventDefault();
       const ch = {};
@@ -324,6 +326,8 @@
       }
       if (Object.keys(ch).length) saveChanges(ch, E.setSave);
     };
+    // a field with a bad value hidden by the filter could not be shown by the browser: show everything again
+    form.addEventListener("invalid", () => { if (E.setFind.value) { E.setFind.value = ""; filterSettings(); } }, true);
     E.autoLog = h("div");
     E.pw = { cur: h("input", { type: "password", autocomplete: "current-password", placeholder: "Current password", "aria-label": "Current password" }),
              nw: h("input", { type: "password", autocomplete: "new-password", placeholder: "New password (10+ characters)", "aria-label": "New password", minlength: "10" }),
@@ -339,7 +343,7 @@
     };
     E.pwNote = h("span", { class: "note" });
     return [
-      card({ title: "Settings" },
+      card({ title: "Settings", tools: E.setFind },
         UI.help(null, "Every install.sh option is here. Saved values go to data/settings.json and win over the options of the systemd unit: ",
           "the service applies them when it starts and install.sh uses them as its defaults (and writes its final answers back). ",
           h("b", null, "live"), " = applied at once · ", h("b", null, "restart"), " = after restarting the service · ",
@@ -347,6 +351,19 @@
         E.setNotes, form),
       card({ title: "Auto-tune log" }, E.autoLog),
       card({ title: "Admin password", tools: E.pwNote }, pwForm)];
+  }
+  /* shows only the settings whose name, key, help or section has every word written in "Find a setting" */
+  function filterSettings() {
+    const words = E.setFind.value.toLowerCase().split(/\s+/).filter(Boolean);
+    let any = false;
+    for (const g of E.setBox.querySelectorAll(".setgroup")) {
+      const title = g.querySelector("legend").textContent.toLowerCase(), rows = [...g.querySelectorAll(".setting")];
+      const has = el => { const t = title + " " + el.textContent.toLowerCase(); return words.every(w => t.includes(w)); };
+      rows.forEach(el => el.hidden = !has(el));
+      g.hidden = rows.length ? rows.every(el => el.hidden) : !has(g);
+      any = any || !g.hidden;
+    }
+    E.setNone.hidden = any;
   }
 
   function renderSettings(d) {
@@ -356,7 +373,7 @@
     const valueOf = el => el.type === "checkbox" ? el.checked : el.type === "number" ? Number(el.value) : el.value.trim();
     const mark = () => {
       const n = Object.entries(CFG.inputs).filter(([k, el]) => valueOf(el) !== d.settings.find(x => x.key === k).value).length;
-      CFG.dirty = n > 0; E.setSave.disabled = E.setUndo.disabled = !n;
+      CFG.dirty = n > 0; E.setBar.classList.toggle("is-dirty", CFG.dirty); E.setSave.disabled = E.setUndo.disabled = !n;
       E.dirty.textContent = n ? `${n} unsaved change${n > 1 ? "s" : ""}` : "";
     };
     const input = r => {
@@ -379,13 +396,12 @@
       const reset = r.source === "panel" ? h("button", { type: "button", class: "linkish", title: "Forget the panel value: back to the unit's" }, "reset") : null;
       if (reset) reset.onclick = async () => { try { renderConfig(await req("POST", "/api/admin/config/reset", { keys: [r.key] })); toast(`${r.label}: back to the unit's value`); } catch (e) { toast(e.message, true); } };
       return h("div", { class: "setting" },
-        h("div", { class: "setting__what", title: r.help }, h("span", { class: "setting__label" }, r.label),
-          h("span", { class: "setting__key mono" }, r.key + (r.env ? " · " + r.env : "")), r.help ? h("span", { class: "setting__help" }, r.help) : null),
-        h("div", { class: "setting__control" }, input(r)),
+        h("span", { class: "setting__label" }, r.label), h("div", { class: "setting__control" }, input(r)),
+        r.help ? h("span", { class: "setting__help" }, r.help) : null,
         h("div", { class: "setting__meta" },
           UI.tag(r.apply, tone, tip), r.pending ? UI.tag("pending", "warn", "saved; the service still runs with " + fmtVal(r.running)) : null,
           h("span", { class: "setting__src setting__src--" + r.source }, r.source, r.source === "panel" && r.unit_value != null ? ` (unit ${fmtVal(r.unit_value)})` : ""),
-          reset, use));
+          reset, use, h("span", { class: "setting__key mono" }, r.key + (r.env ? " · " + r.env : ""))));
     };
     const groups = d.groups.map(g => h("fieldset", { class: "setgroup" }, h("legend", null, g), d.settings.filter(r => r.group === g).map(row)));
     const info = d.info || {};
@@ -393,11 +409,12 @@
       h("dl", { class: "facts" }, [["Install directory", info.install_dir], ["Data directory", info.data_dir], ["Service user", info.service_user], ["Version", info.version],
         ["Firewall", "asked by install.sh"]].map(([l, v]) => [h("dt", null, l), h("dd", { class: "mono" }, v || "—")]))));
     E.setBox.replaceChildren(h("div", { class: "setgrid" }, groups));
+    filterSettings();
     mark();
     const log = d.autotune_log || [];
     E.autoLog.replaceChildren(log.length ? UI.table(["When", "Setting", "From", "To", "Why"],
       log.map(e => h("tr", { class: e.undo ? "is-muted" : "" }, h("td", null, fmtRel(e.at)), h("td", { class: "mono" }, e.key),
-        h("td", null, fmtVal(e.from)), h("td", null, fmtVal(e.to)), h("td", null, (e.undo ? "undone: " : "") + e.reason))), "tbl--left")
+        h("td", null, fmtVal(e.from)), h("td", null, fmtVal(e.to)), h("td", null, (e.undo ? "undone: " : "") + e.reason))), "tbl--left tbl--stack")
       : UI.note("Auto-tune has not changed anything yet (it is off by default: \"Auto-tune\" in Automation)."));
     E.pwNote.textContent = d.panel_password ? "set from this panel" : "from the service options (TS_ADMIN_PASSWORD)";
   }
@@ -463,7 +480,7 @@
       UI.field("“Controversial” counts as", f.cw, "0-1 of an “unsafe” answer"),
       UI.field("Timeout per request (s)", f.timeout, "how long to wait for one answer before retrying (slow model: 600)"),
       h("div", { class: "field field--wide" }, f.backlog),
-      h("div", { class: "field field--wide toolbar toolbar--end" }, f.save));
+      h("div", { class: "field--wide toolbar toolbar--end" }, f.save));
     form.onsubmit = e => { e.preventDefault(); saveAI(); };
 
     f.testIn = h("input", { type: "text", placeholder: "A torrent name, or an infohash of an indexed torrent…", "aria-label": "Text to test" });
@@ -500,16 +517,15 @@
     f.list = h("div", { class: "cards" });
     f.pager = h("nav", { class: "pager" });
 
-    return card({ title: "AI moderation", sub: "NSFW / harmful content", id: "adm-ai" },
+    return [card({ title: "AI moderation", sub: "NSFW / harmful content" },
       UI.help(null, "A safety model reads the name and first file names of each torrent and gives a confidence that it is NSFW or harmful. ",
         "Above the threshold the torrent is ", h("b", null, "hidden"), " like with a rule: not deleted, you can show it again at any time. ",
         "The model runs in its own server (llama.cpp), so this service uses no extra RAM."),
-      f.warn, f.status, form,
-      h("h3", { class: "subhead" }, "Try it"), tform, f.testOut,
-      h("h3", { class: "subhead" }, "Analysed torrents"),
-      h("div", { class: "toolbar" }, f.hist, h("span", { class: "spacer" }), f.reBtn),
+      f.warn, f.status, form),
+    column(card({ title: "Try it" }, tform, f.testOut),
+      card({ title: "Analysed torrents", id: "adm-ai", tools: f.reBtn }, f.hist,
       h("div", { class: "toolbar" }, f.state, f.cat, h("span", { class: "note" }, "confidence"), f.min, h("span", { class: "note" }, "–"), f.max, f.q, sort),
-      f.sum, f.bulk, f.list, f.pager);
+      f.sum, f.bulk, f.list, f.pager))];
   }
   function aiForm() {
     const f = E.ai;
@@ -684,11 +700,12 @@
         "A tracker that refuses big scrapes (\u201cExceeded maximum number of torrents\u201d) is sent smaller packets: ", h("b", null, "Per packet"), ". ",
         "Changes apply at once when saved; nothing changes until you click Save."),
       E.trNotes, addForm, E.trBox,
-      h("div", { class: "savebar" }, E.trDirty, E.trReset, h("span", { class: "spacer" }), E.trUndo, E.trSave))];
+      E.trBar = h("div", { class: "savebar" }, E.trDirty, E.trReset, h("span", { class: "spacer" }), E.trUndo, E.trSave))];
   }
   function trMark() {
     const cur = TRK.data ? TRK.data.in_use : [];
     TRK.dirty = TRK.draft.join("\n") !== cur.join("\n");
+    E.trBar.classList.toggle("is-dirty", TRK.dirty);
     E.trSave.disabled = E.trUndo.disabled = !TRK.dirty;
     E.trDirty.textContent = TRK.dirty ? `${TRK.draft.length} trackers in the list · unsaved changes` : "";
   }
@@ -747,7 +764,7 @@
         };
         return h("tr", { class: inUse ? "" : "is-muted" },
           h("td", null, h("label", { class: "toggle toggle--bare" }, tg, h("span", { class: "toggle__track", "aria-hidden": "true" }))),
-          h("td", { class: "is-left mono", title: u }, u),
+          h("td", { class: "is-left is-key mono" }, u),
           h("td", null, status(r, inUse)),
           h("td", null, r && r.last_ok ? fmtRel(r.last_ok) : "—"),
           h("td", null, b ? `${fmtNum(b.ok)} / ${fmtNum(b.err)}` : "—"),
@@ -757,7 +774,7 @@
           h("td", { class: "is-left" }, test, t ? h("span", { class: "note " + (t.ok ? "is-ok" : "is-bad") },
             " " + (t.ok ? `ok · ${fmtNum(t.ms)} ms · ${fmtNum(t.seeders)} seeders` : (t.error || "failed").slice(0, 60))) : null),
           h("td", null, del));
-      }), "tbl--left"));
+      }), "tbl--left tbl--stack-wide"));
   }
 
   /* ---------------------------------------------------------------- rules */
@@ -784,7 +801,7 @@
       };
       const see = UI.btn("Show hidden", { kind: "quiet", sm: true, onclick: () => { setRule(rule.id); showSub("hidden", true); } });
       return h("tr", { class: rule.enabled ? "" : "is-muted" },
-        h("td", null, h("code", { class: "mono" }, rule.term)), h("td", null, lbl(SCOPES, rule.scope)), h("td", null, lbl(MODES, rule.mode)),
+        h("td", { class: "is-key" }, h("code", { class: "mono" }, rule.term)), h("td", null, lbl(SCOPES, rule.scope)), h("td", null, lbl(MODES, rule.mode)),
         h("td", null, h("b", null, fmtNum(rule.count)), rule.enabled || !rule.matches ? null : h("span", { class: "note" }, ` (${fmtNum(rule.matches)} if enabled)`)),
         h("td", { title: fmtDateTime(rule.created) }, fmtRel(rule.created)),
         h("td", null, rule.enabled ? UI.tag("active", "ok") : UI.tag("paused", "warn"),
@@ -792,7 +809,7 @@
           rule.progress < 1 ? h("span", { class: "note", title: "Torrents indexed before the rule, checked in the background, newest first, one rule at a time" },
             rule.state === "waiting" ? " waiting its turn" : ` ${Math.floor(rule.progress * 100)} % checked`) : null),
         h("td", null, h("div", { class: "toolbar toolbar--end" }, see, toggle, del)));
-    }), "tbl--left")].filter(Boolean));
+    }), "tbl--left tbl--stack")].filter(Boolean));
   }
   const ruleBody = () => ({ term: E.term.value.trim(), scope: E.scope.value, mode: E.mode.value });
   async function previewRule() {
@@ -893,13 +910,13 @@
       return;
     }
     E.pbox.replaceChildren(UI.table(["IP", "Ports", "Role", "In hidden", "Elsewhere", "Client", "Source", "Last seen"], d.results.map(r => h("tr", null,
-      h("td", null, h("button", { type: "button", class: "iplink", title: "Search this IP in other torrents", onclick: () => searchIp(r.ip) }, r.ip)),
+      h("td", { class: "is-key" }, h("button", { type: "button", class: "iplink", title: "Search this IP in other torrents", onclick: () => searchIp(r.ip) }, r.ip)),
       h("td", { class: "mono" }, r.ports.join(", ") || "—"),
       h("td", null, UI.role(r.role)),
       h("td", { title: `seeder in ${r.seed_in}` }, fmtNum(r.in_set), r.seed_in ? h("span", { class: "muted" }, ` (${fmtNum(r.seed_in)} as seeder)`) : null),
       h("td", null, r.elsewhere ? h("button", { type: "button", class: "iplink iplink--strong", title: "See which other torrents it is in", onclick: () => searchIp(r.ip) }, fmtNum(r.elsewhere) + " →") : h("span", { class: "muted" }, "0")),
       h("td", null, r.clients.join(", ") || "—"), h("td", { class: "muted" }, srcText(r.src)),
-      h("td", { title: fmtDateTime(r.last) }, fmtRel(r.last)))), "tbl--left tbl--tall"));
+      h("td", { title: fmtDateTime(r.last) }, fmtRel(r.last)))), "tbl--left tbl--tall tbl--stack"));
   }
 
   /* ---------------------------------------------------------------- peer search */

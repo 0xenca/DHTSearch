@@ -401,6 +401,7 @@ peak_seeders}`) and the page shows "Removed" with its dates and *Find similar*; 
 On any page press **Ctrl+Alt+A** (Mac: ⌃⌥A) to open a password prompt. On a phone (no keyboard shortcut) open the site's URL
 followed by **`/#admin`**: it shows the same prompt, or the panel straight away when the session is still open. Nothing on the
 pages advertises the panel. With the right password the **Admin** tab appears.
+Its sections are in a bar at the top and it uses the whole width of the window, from a phone to a wide monitor, without scrolling sideways (5.14).
 The password is checked **on the server** and yields a signed session cookie (HttpOnly, SameSite=Strict, 12 h); without it `/api/admin/*` returns 401.
 5 failed attempts per IP within 5 min → temporary lockout. Changing the password closes open sessions.
 
