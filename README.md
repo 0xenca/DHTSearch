@@ -378,8 +378,9 @@ Syntax (also on the site: **All operators** on the home page, or **Filters → S
 Ranking weighs name > files, rarity of each word (IDF), density, exact phrase and, slightly, the seeders **reached by connecting**.
 
 **Languages (5.16).** The web is in English and Spanish: the selector is in the header of every page. The first visit follows the
-browser's language and the choice is kept in that browser. The admin panel is in English. To add or correct a translation, edit
-`static/i18n.js` and run `python tests/test_i18n.py`.
+browser's language and the choice is kept in that browser. The admin panel follows it too (5.17): settings,
+suggestions and errors included. To add or correct a translation, edit `static/i18n.js` (web) or `static/i18n-admin.js` (panel) and run
+`python tests/test_i18n.py`.
 
 **Interface (5.1).** One header on every page: the logo, *Search · Stats*, the search box (hidden on the home page, which has its own big one), a live pill (DHT nodes), auto-refresh and the light/dark switch. On wide screens the refine groups (category, health, size, extension, last scan) sit in a side rail next to the results; on phones they slide in from **Refine**. Every other option (size and file ranges, minimum seeders, age, where to search, sort, page size) is in the **Filters** drawer, next to the search syntax.
 
@@ -1066,7 +1067,7 @@ python tests/test_admin.py             # hide rules, peers, admin API (login, pu
 python tests/test_packing.py           # compact in-memory representations
 python tests/test_verify.py            # verify.py verdicts
 python tests/test_migrate_es.py        # importing Spanish-format data, undo, --to-legacy
-python tests/test_i18n.py              # every text of the web has its Spanish translation
+python tests/test_i18n.py              # every text of the web and the panel has its Spanish translation
 python tests/test_memory.py            # cold data on disk, history split, compaction with concurrent writes, file index, packed peers
 python tests/test_lowmem.py            # mapped columns, checkpoint adoption, 4.3 checkpoints, memory guard, packed history
 python tests/test_tools_upgrade.py     # tools.py upgrade on 4.4 data: confirmed figures, 30-day uptime, idempotent

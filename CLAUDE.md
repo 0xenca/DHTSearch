@@ -87,7 +87,7 @@ CI (`.github/workflows/tests.yml`) installs `requirements.txt` and runs every `t
 | `failmem.py` | Failed hashes remembered compactly (5.10): `FailedMemory` (Bloom filter per time slice, fixed memory) |
 | `migrate_es.py` | Import of ≤ 2.9 Spanish-format data |
 | `demo.py` | Synthetic activity for `--demo` (uses the real Store) |
-| `static/` | Web interface (5.1, no build step): `i18n.js` (5.16: languages, loaded in `<head>`), `core.js` (helpers, formats, icons, components `UI.*`, `Layers`, `plot`, `attachSuggest`, theme, version, **autoRefresh**), `search.js` (tab router + home + results + filters), `stats.js` (analytics), `torrent.js` (torrent page), `admin.js` (admin console), `ui.css` (the design system), `logo.svg`, `favicon.svg`, `index.html`, `torrent.html` |
+| `static/` | Web interface (5.1, no build step): `i18n.js` (5.16: languages, loaded in `<head>`), `i18n-admin.js` (5.17: Spanish of the panel), `core.js` (helpers, formats, icons, components `UI.*`, `Layers`, `plot`, `attachSuggest`, theme, version, **autoRefresh**), `search.js` (tab router + home + results + filters), `stats.js` (analytics), `torrent.js` (torrent page), `admin.js` (admin console), `ui.css` (the design system), `logo.svg`, `favicon.svg`, `index.html`, `torrent.html` |
 | `docs/` | README images (`docs/img/*.png`, `banner.svg`) and `screenshots.js` (Playwright on `--demo`); not copied by `install.sh` |
 
 ## Data directory (`data/`, never committed)
@@ -487,15 +487,20 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
 
 ## Frontend conventions (5.1 interface)
 
-- **Languages (5.16, `static/i18n.js`).** English is the text in the code, Spanish the dictionary `ES`; the admin panel stays in English
-  (`lang()` is "en" on its tab). Every visible text of core/search/stats/torrent.js is `T("…")` or ``T`… ${v}` `` (key `… {0}`); constants
+- **Languages (5.16, `static/i18n.js`).** English is the text in the code, Spanish the dictionary `ES`; `LANG` is fixed
+  while the page is open. Every visible text of core/search/stats/torrent/admin.js is `T("…")` or ``T`… ${v}` `` (key `… {0}`); constants
   are marked `N("…")` and translated where shown, `T(STATE_LABEL[s])`; texts of the server go through `TS()` (`SERVER_ES`, `SERVER_RULES`: a
   new category, bucket, filter chip or search warning needs its entry); HTML uses `data-t` / `data-t-attr="title,…"`. `plural(n, "file")` needs
   both forms. Never use `T` or `N` as a local name. `T()` in a module constant is fixed at load. `tests/test_i18n.py` fails on a
   missing or left-over translation. Numbers and dates through `fmtNum`/`fmtDec`/`fmtDate` (`locale()`). `#lang` stores `localStorage.lang` and reloads.
+- **Spanish of the admin panel (5.17, `static/i18n-admin.js`)**, loaded just before `admin.js`: it adds the texts of admin.js to `ES`, and
+  `ADMIN_SERVER_ES` holds what the server writes for the admin (settings labels/help/groups, advisor, API errors, hide rules, AI, trackers,
+  verify): plain texts, or templates with `{0}` that become `SERVER_RULES` (what fills them is translated too). **A new setting, suggestion or
+  error message needs its entry there**, written exactly as the Python f-string with its values as `{n}`; admin.js shows it with `TS()`.
+  A text named elsewhere (a group, a button) uses the same Spanish name. `window.unsavedChanges` = asked before a language change.
 - `ADULT` in `search.js` keeps titles with adult words out of the two lists of the home page only.
-- **Files and load order.** `i18n.js` in `<head>`, then `index.html`: `core.js`, `stats.js`, `search.js`, `admin.js`; `torrent.html`: `core.js`, `torrent.js`,
-  `admin.js`. Plain scripts sharing globals (no modules, no build). `core.js` must stay page-agnostic.
+- **Files and load order.** `i18n.js` in `<head>`, then `index.html`: `core.js`, `stats.js`, `search.js`, `i18n-admin.js`, `admin.js`;
+  `torrent.html`: `core.js`, `torrent.js`, `i18n-admin.js`, `admin.js`. Plain scripts sharing globals (no modules, no build). `core.js` must stay page-agnostic.
 - **Design system** = `ui.css` only, sections in order: tokens · base · primitives · components · chrome · home · results · stats ·
   torrent · admin · responsive (960 px = rail/narrow switch, 640 px = phone, 1100 px = torrent side column). Tokens: `--paper --card
   --sunk --rule --ink --ink-2..4 --accent --c1..c4` (chart series) `--st-<state>` (health colours) `--ok/warn/bad(-soft)`; the same

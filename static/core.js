@@ -32,10 +32,10 @@ const NF = {}, CF = {};
 for (const [k, l] of Object.entries(LOCALES)) {
   NF[k] = new Intl.NumberFormat(l); CF[k] = new Intl.NumberFormat(l, { notation: "compact", maximumFractionDigits: 1 });
 }
-const locale = () => LOCALES[lang()];            // i18n.js: the visitor's language (the admin panel is in English)
-const decimals = s => lang() === "es" ? s.replace(".", ",") : s;
-const fmtNum = n => NF[lang()].format(Math.round(n || 0));
-const fmtCompact = n => (n || 0) < 10000 ? fmtNum(n) : CF[lang()].format(n);
+const locale = () => LOCALES[LANG];              // i18n.js: the visitor's language
+const decimals = s => LANG === "es" ? s.replace(".", ",") : s;
+const fmtNum = n => NF[LANG].format(Math.round(n || 0));
+const fmtCompact = n => (n || 0) < 10000 ? fmtNum(n) : CF[LANG].format(n);
 const fmtDec = n => n == null ? "—" : n === 0 ? "0" : (n >= 100 ? fmtNum(n) : decimals(n.toFixed(n >= 10 ? 1 : 2)));
 const fmtPct = (a, b) => b ? fmtDec(a / b * 100) + " %" : "—";
 function fmtBytes(b) {

@@ -2,6 +2,15 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 5.17.0 — 2026-12-28
+
+The admin panel in Spanish too. No data format or setting change.
+- **The admin panel follows the language selector**, which now also shows there: every section, the name and explanation of each setting,
+  the suggestions, the warnings and the errors the server sends. Setting keys, values such as `prefer` and the server log stay as they are.
+- Changing the language with unsaved settings or trackers asks first, and comes back to the same section.
+- Stats texts that point to a group of Admin → Settings use its name in the visitor's language.
+- On phones, long state labels in the panel's tables are shown whole.
+
 ## 5.16.0 — 2026-12-28
 
 The web in Spanish too, faster figures, and CPU/memory only for the administrator. No data format or setting change.

@@ -119,7 +119,7 @@ _S = [
      "The workers do not cost the same: the one with a full DHT node also answers other nodes. On: every “Rebalance every” "
      "minutes the probes (with their share of “Connection attempts / s” and “Connections at once”) move one small step "
      "(10 %) from the workers whose mean CPU is more than 10 % above the average to those below it, until they are even. "
-     "Off: even shares (as before 5.9). Analytics → System → Crawler processes shows each worker's share."),
+     "Off: even shares (as before 5.9). Admin → System → Crawler processes shows each worker's share."),
     ("cpu_balance_min", int, 1, 60, WB, "live", None, "cpu_balance_min", "Rebalance every (min)",
      "Minutes of CPU readings behind each balancing step (one step at a time: small moves, no swinging)."),
     ("refresh_share", float, 0.0, 0.9, "Health scans", "live", None, "refresh_share", "Re-scan share (base)",

@@ -202,12 +202,12 @@ function verifyBox(t) {
       for (let i = 0; i < 90; i++) {
         await new Promise(res => setTimeout(res, 1500));
         const v = await (await fetch("/api/admin/verify/" + j.id, { credentials: "same-origin" })).json();
-        if (v.state === "running") { box.replaceChildren(h("div", { class: "verify-log" }, v.log.map(l => h("div", null, "· " + l)))); continue; }
+        if (v.state === "running") { box.replaceChildren(h("div", { class: "verify-log" }, v.log.map(l => h("div", null, "· " + TS(l))))); continue; }
         if (v.state === "error" || !v.result) throw new Error(v.log.slice(-1)[0] || "error");
         box.replaceChildren(verifyReport(v.result)); return;
       }
       throw new Error(T("took too long"));
-    } catch (e) { box.replaceChildren(UI.alert("bad", T("Could not verify: ") + e.message)); }
+    } catch (e) { box.replaceChildren(UI.alert("bad", T("Could not verify: ") + TS(e.message))); }
     finally { btn.disabled = false; }
   };
   return h("div", { class: "subpanel" }, h("h3", null, T("Independent verification"), UI.tag("admin", "accent")),
@@ -218,12 +218,12 @@ function verifyReport(r) {
   const s = r.summary, good = s.seeds_confirmed > 0;
   const row = (name, said, ret, c, err) => h("tr", null, h("td", { class: "is-left" }, name), h("td", null, said), h("td", null, ret),
     h("td", null, fmtNum(c.reachable) + " / " + fmtNum(c.tested)), h("td", { class: c.seeds ? "is-ok" : "" }, fmtNum(c.seeds)), h("td", null, fmtNum(c.leechers)),
-    h("td", { class: "is-left" + (err ? " is-bad" : "") }, err || "ok"));
+    h("td", { class: "is-left" + (err ? " is-bad" : "") }, TS(err) || "ok"));
   const rows = r.trackers.map(x => row(hostOf(x.url), x.scrape ? `${fmtNum(x.scrape.seeders)} / ${fmtNum(x.scrape.leechers)}` : "—", fmtNum(x.returned), x.check, x.scrape_error || x.announce_error));
   if (r.dht) rows.push(row(T`DHT (${fmtNum(r.dht.nodes_replied)} nodes)`, "—", fmtNum(r.dht.peers), r.dht.check, r.dht.error || (r.dht.nodes_replied ? "" : T("no node answered"))));
   const peers = r.peers.filter(p => p.status === "seed" || p.status === "leecher").slice(0, 40);
   return h("div", { class: "stack" },
-    h("div", { class: "verdict" + (good ? " is-good" : "") }, icon(good ? "check" : "warn", 18), h("b", null, r.verdict)),
+    h("div", { class: "verdict" + (good ? " is-good" : "") }, icon(good ? "check" : "warn", 18), h("b", null, TS(r.verdict))),
     UI.table([[T("Source"), null, "is-left"], T("Says S / L"), T("Addresses"), T("Answer"), T("Seeders OK"), T("Leechers OK"), [T("Error"), null, "is-left"]], rows),
     UI.note(T`${fmtNum(s.addresses)} distinct addresses, ${fmtNum(s.tested)} tested, ${fmtNum(s.reachable)} answered → `,
       h("b", null, T`${fmtNum(s.seeds_confirmed)} seeders and ${fmtNum(s.leechers_confirmed)} leechers confirmed`), ` (${s.took_s} s). `,

@@ -4,7 +4,7 @@
      N("text")                     marks a constant that is translated where it is shown, with T(CONSTANT)
      TS(text)                      texts that come from the server: categories, buckets, applied filters, warnings
      <x data-t>, data-t-attr="…"   texts and attributes written in the HTML
-   The admin panel is in English. tests/test_i18n.py checks that every text has its translation and none is left over. */
+   The Spanish of the admin panel is in i18n-admin.js (5.17). tests/test_i18n.py checks that every text has its translation and none is left over. */
 "use strict";
 
 const LANGS = ["en", "es"];
@@ -15,15 +15,14 @@ const pickLang = () => {
   const own = (navigator.languages || [navigator.language || ""]).map(l => l.slice(0, 2).toLowerCase());
   return own.find(l => LANGS.includes(l)) || "en";
 };
-const PAGE_LANG = pickLang();
-const lang = () => document.body && document.body.dataset.tab === "admin" ? "en" : PAGE_LANG;
-document.documentElement.lang = PAGE_LANG;
+const LANG = pickLang();                                  // fixed while the page is open: the selector reloads it
+document.documentElement.lang = LANG;
 
 const fill = (s, v) => s.replace(/\{(\d+)\}/g, (m, i) => i < v.length ? v[i] : m);
 function T(s, ...v) {
   if (s == null) return s;
   const key = Array.isArray(s) ? s.reduce((a, x, i) => a + (i ? `{${i - 1}}` : "") + x, "") : s;
-  return fill(lang() === "es" && Object.hasOwn(ES, key) ? ES[key] : key, v);
+  return fill(LANG === "es" && Object.hasOwn(ES, key) ? ES[key] : key, v);
 }
 const N = s => s;
 
@@ -56,7 +55,7 @@ const SERVER_RULES = [
   [/^Extension: (.*)$/, "Extensión: {0}"], [/^Not extension: (.*)$/, "Sin la extensión: {0}"],
 ];
 function TS(s) {
-  if (!s || lang() !== "es") return s;
+  if (!s || LANG !== "es") return s;
   if (Object.hasOwn(SERVER_ES, s)) return SERVER_ES[s];
   for (const [re, es, map] of SERVER_RULES) {
     const m = re.exec(s);
@@ -482,9 +481,9 @@ const ES = {
   "{0} · {1} of the failed ones": "{0} · {1} de los fallidos",
   "Failed probes that ended once nothing was left to try (DHT searches done, every peer tried) instead of waiting for the timeout: their slot went to another hash or a re-scan": "Intentos fallidos que acabaron al no quedar nada por probar (búsquedas DHT hechas, todos los peers probados) en vez de esperar al límite de tiempo: su hueco pasó a otro hash o a un reescaneo",
   "Failed hashes not probed again": "Hashes fallidos no intentados de nuevo",
-  "Times a hash that gave no metadata lately showed up again and was ignored (Admin → Settings → Failed hashes)": "Veces que un hash que no dio metadatos hace poco volvió a aparecer y se ignoró (Admin → Settings → Failed hashes)",
+  "Times a hash that gave no metadata lately showed up again and was ignored (Admin → Settings → Failed hashes)": "Veces que un hash que no dio metadatos hace poco volvió a aparecer y se ignoró (Admin → Ajustes → Hashes fallidos)",
   "get_peers hashes held back": "Hashes get_peers retenidos",
-  "Times a slot skipped the get_peers queue because it already had its share of the metadata probes (Admin → Settings: get_peers hashes)": "Veces que un hueco se saltó la cola get_peers porque ya tenía su parte de los intentos de metadatos (Admin → Settings: get_peers hashes)",
+  "Times a slot skipped the get_peers queue because it already had its share of the metadata probes (Admin → Settings: get_peers hashes)": "Veces que un hueco se saltó la cola get_peers porque ya tenía su parte de los intentos de metadatos (Admin → Ajustes: Hashes de get_peers)",
   "Counted from version 5.7 on: the figures appear as connections are made.": "Se cuenta desde la versión 5.7: las cifras aparecen según se hacen conexiones.",
   "Handshake done": "Conexión completada",
   "No answer": "Sin respuesta",
@@ -518,7 +517,7 @@ const ES = {
   "TCP": "TCP",
   "TCP to the peer's port: joins uTP after the head start, or alone in TCP-only mode": "TCP al puerto del peer: se suma a uTP tras la ventaja inicial, o va solo en el modo de solo TCP",
   "No connection yet": "Aún no hay conexiones",
-  "Each one is a second connection (one more router table entry) for the same peer. Admin → Settings → Peer connections: raise “TCP joins uTP after” to have fewer": "Cada una es una segunda conexión (otra entrada en la tabla del router) para el mismo peer. Admin → Settings → Peer connections: sube “TCP joins uTP after” para tener menos",
+  "Each one is a second connection (one more router table entry) for the same peer. Admin → Settings → Peer connections: raise “TCP joins uTP after” to have fewer": "Cada una es una segunda conexión (otra entrada en la tabla del router) para el mismo peer. Admin → Ajustes → Conexiones con peers: sube “TCP se suma a uTP tras” para tener menos",
   "TCP joined a uTP attempt": "TCP se sumó a un intento uTP",
   "{0} · {1} of the uTP attempts": "{0} · {1} de los intentos uTP",
   "The peer refused the encrypted handshake and was connected again in plain text (a second connection). Handshake encryption “plain” avoids it": "El peer rechazó el saludo cifrado y se volvió a conectar sin cifrar (una segunda conexión). El cifrado “plain” lo evita",
@@ -526,10 +525,10 @@ const ES = {
   "Peers that connected to us (the ports are reachable): TCP and uTP": "Peers que se conectaron a nosotros (los puertos están accesibles): TCP y uTP",
   "Peers connecting to us": "Peers que se conectan a nosotros",
   "TCP {0} · uTP {1}": "TCP {0} · uTP {1}",
-  "Addresses that did not connect (no answer, refused, no route) are skipped by every probe for a while: attempts not made (Admin → Settings → Unreachable peers)": "Todas las consultas se saltan durante un tiempo las direcciones que no conectaron (sin respuesta, rechazadas, sin ruta): intentos no hechos (Admin → Settings → Unreachable peers)",
+  "Addresses that did not connect (no answer, refused, no route) are skipped by every probe for a while: attempts not made (Admin → Settings → Unreachable peers)": "Todas las consultas se saltan durante un tiempo las direcciones que no conectaron (sin respuesta, rechazadas, sin ruta): intentos no hechos (Admin → Ajustes → Peers inalcanzables)",
   "Unreachable addresses skipped": "Direcciones inaccesibles saltadas",
   "{0} attempts saved · {1} marked · {2} remembered now": "{0} intentos ahorrados · {1} marcadas · {2} recordadas ahora",
-  "What the connection attempts are for. After the metadata: attempts of a probe that already had it, to count seeders (Admin → Settings → After the metadata); they are part of the new torrents' attempts": "Para qué son los intentos de conexión. Tras los metadatos: intentos de una consulta que ya los tenía, para contar semillas (Admin → Settings → After the metadata); forman parte de los intentos de torrents nuevos",
+  "What the connection attempts are for. After the metadata: attempts of a probe that already had it, to count seeders (Admin → Settings → After the metadata); they are part of the new torrents' attempts": "Para qué son los intentos de conexión. Tras los metadatos: intentos de una consulta que ya los tenía, para contar semillas (Admin → Ajustes → Tras los metadatos); forman parte de los intentos de torrents nuevos",
   "Attempts by purpose": "Intentos por propósito",
   "New torrents {0} · Re-scans {1} · After the metadata {2}": "Torrents nuevos {0} · Reescaneos {1} · Tras los metadatos {2}",
   "Attempts to an address that had completed a handshake with us before: tried ahead of the others": "Intentos a una dirección que ya había completado una conexión con nosotros: se prueban antes que las demás",
@@ -543,7 +542,7 @@ const ES = {
   "{0} of {1} DHT nodes read-only (BEP 43)": "{0} de {1} nodos DHT de solo lectura (BEP 43)",
   "full DHT node": "nodo DHT completo",
   "full DHT nodes": "nodos DHT completos",
-  "Read-only nodes do not answer other nodes and are not kept in their tables: fewer packets come in (Admin → Settings → DHT node)": "Los nodos de solo lectura no responden a otros nodos ni se guardan en sus tablas: entran menos paquetes (Admin → Settings → DHT node)",
+  "Read-only nodes do not answer other nodes and are not kept in their tables: fewer packets come in (Admin → Settings → DHT node)": "Los nodos de solo lectura no responden a otros nodos ni se guardan en sus tablas: entran menos paquetes (Admin → Ajustes → Nodo DHT)",
   "{0} not answered (read-only)": "{0} sin contestar (solo lectura)",
   "{0} dropped above the cap": "{0} descartadas por superar el tope",
   "More queries per second than “DHT queries answered / s”": "Más consultas por segundo que “DHT queries answered / s”",
@@ -553,15 +552,15 @@ const ES = {
   "Queries other nodes sent to ours": "Consultas que otros nodos enviaron a los nuestros",
   "Sent": "Enviadas",
   "Queries our lookups and sampling sent": "Consultas enviadas por nuestras búsquedas y muestreos",
-  "Nodes that let a query time out are skipped by every lookup for a while: queries not sent (Admin → Settings → Unresponsive DHT nodes)": "Todas las búsquedas se saltan durante un tiempo los nodos que no contestan: consultas no enviadas (Admin → Settings → Unresponsive DHT nodes)",
+  "Nodes that let a query time out are skipped by every lookup for a while: queries not sent (Admin → Settings → Unresponsive DHT nodes)": "Todas las búsquedas se saltan durante un tiempo los nodos que no contestan: consultas no enviadas (Admin → Ajustes → Nodos DHT que no contestan)",
   "Silent nodes skipped": "Nodos mudos saltados",
   "{0} queries not sent ({1} of the lookups' queries) · {2} marked · {3} remembered now": "{0} consultas no enviadas ({1} de las consultas de las búsquedas) · {2} marcados · {3} recordados ahora",
-  "Metadata searches that stopped once enough nodes gave peers, instead of asking every close node (Admin → Settings → DHT lookups)": "Búsquedas de metadatos que pararon cuando suficientes nodos dieron peers, en vez de preguntar a todos los cercanos (Admin → Settings → DHT lookups)",
+  "Metadata searches that stopped once enough nodes gave peers, instead of asking every close node (Admin → Settings → DHT lookups)": "Búsquedas de metadatos que pararon cuando suficientes nodos dieron peers, en vez de preguntar a todos los cercanos (Admin → Ajustes → Búsquedas en la DHT)",
   "Searches ended early": "Búsquedas acabadas antes",
-  "Searches that had stopped early and went on because no peer found so far gave the metadata. Metadata: probes that then succeeded (Admin → Settings → DHT lookups)": "Búsquedas que habían parado antes y siguieron porque ningún peer encontrado daba los metadatos. Metadatos: intentos que luego lo lograron (Admin → Settings → DHT lookups)",
+  "Searches that had stopped early and went on because no peer found so far gave the metadata. Metadata: probes that then succeeded (Admin → Settings → DHT lookups)": "Búsquedas que habían parado antes y siguieron porque ningún peer encontrado daba los metadatos. Metadatos: intentos que luego lo lograron (Admin → Ajustes → Búsquedas en la DHT)",
   "Searches resumed": "Búsquedas reanudadas",
   "{0} · {1} gave metadata": "{0} · {1} dieron metadatos",
-  "Searches that also asked the node whose BEP 51 sample listed the hash (Admin → Settings → Sampled hashes). Only it: no other node gave peers in that search. Metadata: downloaded from a peer that node gave": "Búsquedas que además preguntaron al nodo cuya muestra BEP 51 traía el hash (Admin → Settings → Sampled hashes). Solo él: ningún otro nodo dio peers en esa búsqueda. Metadatos: descargados de un peer que dio ese nodo",
+  "Searches that also asked the node whose BEP 51 sample listed the hash (Admin → Settings → Sampled hashes). Only it: no other node gave peers in that search. Metadata: downloaded from a peer that node gave": "Búsquedas que además preguntaron al nodo cuya muestra BEP 51 traía el hash (Admin → Ajustes → Hashes de muestreo). Solo él: ningún otro nodo dio peers en esa búsqueda. Metadatos: descargados de un peer que dio ese nodo",
   "Node that gave the hash": "Nodo que dio el hash",
   "{0} asked · {1} gave peers · {2} only it · {3} metadata from its peers": "{0} preguntados · {1} dieron peers · {2} solo él · {3} metadatos de sus peers",
   "Queries a search no longer waited for (it had ended): not counted as unanswered": "Consultas que una búsqueda ya no esperó (había acabado): no cuentan como sin respuesta",
@@ -653,7 +652,7 @@ const ES = {
   "AI moderation": "Moderación con IA",
   " admin panel rule(s)": " regla(s) del panel de admin",
   " and ": " y ",
-  ". Only you (with an admin session) see this page; for everyone else it does not exist. Admin → AI moderation can show it again.": ". Solo tú (con sesión de admin) ves esta página; para los demás no existe. En Admin → AI moderation se puede volver a mostrar.",
+  ". Only you (with an admin session) see this page; for everyone else it does not exist. Admin → AI moderation can show it again.": ". Solo tú (con sesión de admin) ves esta página; para los demás no existe. En Admin → Moderación con IA se puede volver a mostrar.",
   "Back after {0}": "De vuelta tras {0}",
   ": removed as dead on {0} (no sign of life since {1}), first indexed on {2}.": ": eliminado por muerto el {0} (sin señales de vida desde el {1}), indexado por primera vez el {2}.",
   "Measured by connecting to the swarm": "Medido conectando con el enjambre",
@@ -778,6 +777,7 @@ const ES = {
   "Pages": "Páginas",
   "Time range": "Periodo",
   "Loading…": "Cargando…",
+  "There are unsaved changes: change the language and lose them?": "Hay cambios sin guardar: ¿cambiar de idioma y perderlos?",
   "Seeders and leechers are counted only when the crawler reaches them by connecting.": "Las semillas y los leechers solo cuentan cuando el rastreador conecta con ellos."
 };
 
@@ -791,13 +791,17 @@ function translateTree(root) {
     for (const a of (el.dataset.tAttr || "").split(",").filter(Boolean)) if (Object.hasOwn(ES, el.getAttribute(a) || "")) el.setAttribute(a, ES[el.getAttribute(a)]);
   }
 }
-if (PAGE_LANG === "es") {
+if (LANG === "es") {
   const seen = new MutationObserver(list => { for (const m of list) for (const n of m.addedNodes) translateTree(n.nodeType === 3 ? m.target : n); });
   seen.observe(document.documentElement, { childList: true, subtree: true });
   document.addEventListener("DOMContentLoaded", () => { seen.disconnect(); translateTree(document); });
 }
 document.addEventListener("DOMContentLoaded", () => {
   const sel = document.getElementById("lang");
-  sel.value = PAGE_LANG;
-  sel.onchange = () => { try { localStorage.setItem("lang", sel.value); } catch {} location.reload(); };
+  sel.value = LANG;
+  sel.onchange = () => {
+    if (window.unsavedChanges && window.unsavedChanges() && !confirm(T("There are unsaved changes: change the language and lose them?"))) { sel.value = LANG; return; }
+    try { localStorage.setItem("lang", sel.value); } catch {}
+    location.reload();
+  };
 });
