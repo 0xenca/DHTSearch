@@ -247,7 +247,7 @@ def check_tracker(url, ih, size=1, port=6881, timeout=4):
     t0 = time.time()
     udp = url.startswith("udp://")
     if not (udp or url.startswith(("http://", "https://"))):
-        r["scrape_error"] = r["announce_error"] = "esquema no soportado"
+        r["scrape_error"] = r["announce_error"] = "unsupported scheme"
         return r
     try:
         r["scrape"] = (udp_scrape if udp else http_scrape)(url, ih, timeout=timeout)

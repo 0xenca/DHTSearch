@@ -7,7 +7,7 @@ purged by store.purge_dead, admin deletions, blocklist purges, torrents written 
   state.bin     every column of the live torrents (documents renumbered 0..n-1 in the same order)
   health.bin    their 1 KiB slots (history + latest breakdown); health.strings is copied (the ids stay valid)
   index/        not copied: the service rebuilds it in the background at the next start (search fills up meanwhile)
-  hidden.json   not copied (document numbers changed): recomputed at the start
+  hidden.bin    what the hide rules match, with the new document numbers (rulescan.py)
 
 Everything else (hashes, peers, stats, settings, secrets…) is keyed by infohash or not per torrent: kept as it is.
 
@@ -35,7 +35,7 @@ log = logging.getLogger("compact")
 REQUEST = "compact.request"
 LAST = "compact.last.json"
 WORK, OLD = ".compact", ".precompact"
-REPLACED = ("meta.log", "names.dat", "state.bin", "health.bin", "health.strings")
+REPLACED = ("meta.log", "names.dat", "state.bin", "health.bin", "health.strings", "hidden.bin")
 MOVED_ONLY = ("state.bin.prev", "hidden.json", "index")          # moved aside, not rewritten
 SLOTS_PER_READ = 1024                                              # health.bin read 1 MiB at a time
 SPARE = 64 << 20
@@ -282,9 +282,10 @@ def compact(data_dir, keep=False, progress=None):
         cols.c["name_off"][:m] = name_off
         cols.c["name_len"][:m] = name_len
         extra = {"meta_size": os.path.getsize(os.path.join(work, "meta.log")), "names_size": os.path.getsize(os.path.join(work, "names.dat")),
-                 "wal_gen": 1, "ext_counter": dict(st.ext_counter), "blocklist": st.blocklist_seen or "",
+                 "wal_gen": 1, "blocklist": st.blocklist_seen or "",
                  "saved_at": int(time.time()), "conf_backfill": int(st.conf_backfilled), "alive_backfill": int(st.alive_backfilled)}
         cols.save(os.path.join(work, "state.bin"), extra, n=m, rotate=False)
+        st.hidden.save(m, path=os.path.join(work, "hidden.bin"), live=live)
         del cols, ih
         for p in scratch:
             os.remove(p)

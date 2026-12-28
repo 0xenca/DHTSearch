@@ -309,7 +309,10 @@ class DemoCrawler(threading.Thread):
                               ("dht_q_in_ping", 2, 10), ("dht_q_in_announce_peer", 0, 3), ("dht_q_in_sample_infohashes", 0, 2),
                               ("dht_q_in_other", 0, 1), ("dht_q_in_ignored", 0, 12), ("dht_q_in_dropped", 0, 1), ("dht_q_timeouts", 8, 30),
                               ("dht_q_skipped_bad", 4, 15), ("dht_bad_marked", 6, 20), ("dht_lookups_early", 0, 2),
-                              ("dht_q_cancelled", 0, 4)):
+                              ("dht_q_cancelled", 0, 4), ("origin_asked", 8, 12), ("origin_gave", 3, 8), ("origin_only", 0, 3),
+                              ("metadata_ok_origin", 0, 1), ("dht_lookups_resumed", 0, 1),
+                              ("metadata_ok_resumed", 0, 1), ("conn_try_fetch", 10, 30), ("conn_try_refresh", 8, 25),
+                              ("conn_try_after_meta", 0, 4), ("conn_try_good", 0, 5), ("conn_hs_closed", 0, 2), ("conn_hs_timeout", 0, 1), ("failed_skipped", 0, 9)):
                 self.store.counters[k] += self.rng.randint(lo, hi)        # 5.7: the DHT node's queries
             self.store.stats.add_traffic(rx, tx)
             self.rx_total += rx
@@ -346,13 +349,13 @@ class DemoCrawler(threading.Thread):
                     "t": int(now), "rx_bps": round(lv["rx_bps"]), "tx_bps": round(lv["tx_bps"]),
                     "dht_nodes": lv["dht_nodes"], "peers": lv["peers_connected"],
                     "connections": lv["peers_connected"] + lv["peers_half_open"],
-                    "probes": lv["active_probes"], "torrents": a["torrents"], "files": a["files"],
+                    "probes": lv["active_probes"], "torrents": a["all"]["torrents"], "files": a["all"]["files"],
                     "hashes": a["hashes_discovered"], "pending": a["hashes_pending"],
                     "ok": a["counters"].get("metadata_ok", 0), "fail": a["counters"].get("probe_timeouts", 0),
                     "drop": a["counters"].get("stale_dropped", 0),
                     "bq": a["counters"].get("bep51_queries", 0), "br": a["counters"].get("bep51_replies", 0),
-                    "verified": a["health_verified"],
-                    "chk": a["counters"].get("health_checks", 0), "overdue": a["checks"]["coverage"]["overdue"],
+                    "verified": a["all"]["verified"],
+                    "chk": a["counters"].get("health_checks", 0), "overdue": a["all"]["overdue"],
                     "dpg": a["counters"].get("dead_purged", 0), **flow_counts(a["counters"]),
                     "cpu": lv["cpu"], "cpu_cores": lv["cpu_cores"], "loop_ms": lv["loop_ms"],
                     "mem_mb": (process_memory().get("rss_anon_mb") or 0), "rprobes": self.rng.randint(15, 30),

@@ -29,7 +29,7 @@ import time
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 
-V4_FILES = ("meta.log", "names.dat", "state.bin", "state.bin.prev", "health.bin", "health.strings", "hashes.jsonl", "hidden.json", "index")
+V4_FILES = ("meta.log", "names.dat", "state.bin", "state.bin.prev", "health.bin", "health.strings", "hashes.jsonl", "hidden.bin", "hidden.json", "index")
 
 
 def holders_of(paths):

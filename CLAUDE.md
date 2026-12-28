@@ -32,6 +32,8 @@ Never write public domains, deployment hosts/IPs, admin passwords or any other c
   start; converting → leave stopped; converted → start the new version; done → nothing. Keep `STAGE` updated if steps move.
 - **Every `install.sh` option has an entry in `settings.SPEC`** (env `TS_*`, apply `live`/`restart`/`installer`) so it can be
   seen and changed in Admin → Settings; a new installer question needs its SPEC row, its `parse_panel` case and its precedence.
+- `install.sh` makes no backup of `data/` and does not ask (5.11): backups are made at VM level. Its `data.bak*` excludes stay: they
+  protect the copies made by older versions.
 - Installer inputs: every value read from the installed unit goes through `trim()`/`unit_line()`/`unit_arg()` (CR and
   blanks removed) and every answer is validated **before** the first change to the system (user name, ports, sizes).
 - Never commit `__pycache__/` or `*.pyc` (ignored in `.gitignore`).
@@ -81,15 +83,17 @@ CI (`.github/workflows/tests.yml`) installs `requirements.txt` and runs every `t
 | `tools.py` | `info`, `upgrade`, `compact`, `settings`, `export-v3` maintenance commands |
 | `compact.py` | Compaction (4.12): rewrites meta.log/names.dat/state.bin/health.bin/health.strings without deleted docs (`compact`), admin/auto request file run at start (`request(by=)`, `run_if_requested`), last report; automatic decision `auto_due`/`next_window` (5.2) |
 | `graves.py` | Tombstones (5.2): `Graves` (`add`, `get`, `count`, `merge`, `disk_bytes`), immutable sorted segments in `data/graves/`, mmap + bisection |
+| `rulescan.py` | What the hide rules hide (5.12): `HiddenRules` (`store.hidden`): matches per rule, background pass over past torrents, `hidden.bin`, preview |
+| `failmem.py` | Failed hashes remembered compactly (5.10): `FailedMemory` (Bloom filter per time slice, fixed memory) |
 | `migrate_es.py` | Import of ≤ 2.9 Spanish-format data |
 | `demo.py` | Synthetic activity for `--demo` (uses the real Store) |
-| `static/` | Web interface (5.1, no build step): `core.js` (helpers, formats, icons, components `UI.*`, `Layers`, `plot`, `attachSuggest`, theme, version, **autoRefresh**), `search.js` (tab router + home + results + filters), `stats.js` (analytics), `torrent.js` (torrent page), `admin.js` (admin console), `ui.css` (the design system), `logo.svg`, `favicon.svg`, `index.html`, `torrent.html` |
+| `static/` | Web interface (5.1, no build step): `i18n.js` (5.16: languages, loaded in `<head>`), `i18n-admin.js` (5.17: Spanish of the panel), `core.js` (helpers, formats, icons, components `UI.*`, `Layers`, `plot`, `attachSuggest`, theme, version, **autoRefresh**), `search.js` (tab router + home + results + filters), `stats.js` (analytics), `torrent.js` (torrent page), `admin.js` (admin console), `ui.css` (the design system), `logo.svg`, `favicon.svg`, `index.html`, `torrent.html` |
 | `docs/` | README images (`docs/img/*.png`, `banner.svg`) and `screenshots.js` (Playwright on `--demo`); not copied by `install.sh` |
 
 ## Data directory (`data/`, never committed)
 
 `meta.log` (immutable metadata), `names.dat`, `state.bin` (+`.prev`, column checkpoint; its JSON header carries extras such as
-`conf_backfill`), `health-N.wal`, `health.bin` + `health.strings`, `index/`, `hashes.json(l)`, `hidden.json`, `stats.json`,
+`conf_backfill`), `health-N.wal`, `health.bin` + `health.strings`, `index/`, `hashes.json(l)`, `hidden.bin` (≤ 5.11 `hidden.json`), `stats.json`,
 `history_raw.jsonl`, `history_m5.jsonl`, `nodes.json`, `blocklist.txt`, `hidden_rules.json`, `peers.jsonl` (IPs: personal data),
 `ai.json`, `admin_secret.key` (secret), `settings.json` (panel settings), `admin_password.hash` (panel password, 0600),
 `autotune.jsonl`, `dht_own.bin` (worker 0) / `dht_own-<i>.bin` (worker i): bencoded node id + compact nodes; `worker_cfg` still names
@@ -152,6 +156,14 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
 - get_peers hashes (5.6, setting `getpeers_share`, group *get_peers hashes*, live via hook `store`): `Store.next_pending` skips the
   `getpeers` queue (counter `getpeers_held`) while it had ≥ that share of the last `GETPEERS_WINDOW` 1000 fetch starts (`_starts` deque
   of bools + `_starts_gp`, `_note_start`); 1 = no limit, 0 = never. The coordinator's `_fill` then gives the slot to a re-scan.
+- Failed hashes (5.10, setting `failed_retry_h`, group *Failed hashes*, live via hook `store` → `Store.set_failed_retry`): `hashes` keeps
+  the full state of ≤ `FAILED_MAX` failed ones; `mark_failed` (final) also adds to `Store.failed_mem` (`failmem.FailedMemory`: `SLICES` 6
+  Bloom filters of 1 MiB, new slice every ttl/6 or `SLICE_MAX` 500k, ≤ 7; memory only, cleared at critical memory). `add_hash` of an
+  unknown hash without peer/prio that is in it → False, counter `failed_skipped`. 0 = off.
+- Hash origin (5.10, setting `ask_origin`, group *Sampled hashes*, live, engine): `_on_samples` → `add_hash(..., node=)` → event `h` 6th
+  field → `HashState.nd` → `Store.hash_node` → 5th field of a job → `RemoteStore.nd` → `Job.origin` → `krpc.lookup(first=, on_first=)`:
+  asked at once whatever its distance or `bad` mark. node.stats `first_asked/_gave/_only` → `origin_asked`/`origin_gave`/`origin_only`
+  (`DHT_OTHER`); `metadata_ok_origin` = metadata from a peer in `Job.origin_peers`.
 - Batch scrape (`scraper.py`): `store.prescrape_candidates` marks `HashState.ps` = 1 (asked), `prescrape_result` sets 2 and enqueues in
   `prio`; `store.light_candidates` walks the catalogue with a cursor (≤ 4 chunks per call, one lap at most, rests 5 min after an
   empty lap); `store.update_light` → `_apply_light` (claims, health_at, src; never history, confirmed figures or checked_at).
@@ -199,8 +211,8 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   source: panel > `--tracker` > `data/trackers.txt` > `DEFAULT_TRACKERS` (resolved in `app.main` before `unit_values`).
 - Groups = the sections (`fieldset.setgroup`) of Admin → Settings, in SPEC order. The user wants **each improvement in its own
   section** (5.6): *Probe endings*, *Unreachable peers*, *Re-scan intervals*, *BEP 51 sampling*, *get_peers hashes*, 5.7: *Peer
-  connections*, *DHT node*, 5.8: *Unresponsive DHT nodes*, *DHT lookups*, 5.9: *Worker balance* (constants `PE`, `UP`, `RI`, `B5`,
-  `GP`, `PC`, `DN`, `BN`, `LK`, `WB`; `tests/test_settings.py` checks the members). Engine
+  connections*, *DHT node*, 5.8: *Unresponsive DHT nodes*, *DHT lookups*, 5.9: *Worker balance*, 5.10: *Sampled hashes*, *Failed hashes*, 5.12: *Hide rules*, 5.15: *After the metadata* (`AM`) (constants `PE`, `UP`, `RI`, `B5`,
+  `GP`, `PC`, `DN`, `BN`, `LK`, `WB`, `SO`, `FH`, `HR`; `tests/test_settings.py` checks the members). Engine
   keys passed as they are: `app.ENGINE_KEYS` (numbers, clamped to SPEC) and `app.CHOICE_KEYS` (str in `settings.CHOICES`, else the
   first choice). A str setting with `CHOICES` is a `<select>` in the panel (`describe()` → `choices`).
 - Apply: `live` via `Manager.apply_live` (crawler `apply_setting`, store `queue_max`, guard budget, `scraper_pps` hook; `trackers` →
@@ -236,7 +248,7 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   counted as `hash_events`), `m` save_torrent, `u` update_health, `f` mark_failed, `d` defer_refresh, `n` note_node, `p` note_peer,
   `P` peers.note (src d/x dropped in the worker unless `keep_dht`). Reads return what the job carried (`hp` known peers, `np` number
   of pieces via `num_pieces(ih)`, popped) or None.
-- Messages main → worker: `jobs` [(ih, kind, peers, num_pieces)] (num_pieces = `Store.num_pieces(ih)` for re-scans, else 0; 3-tuples
+- Messages main → worker: `jobs` [(ih, kind, peers, num_pieces, node)] (num_pieces = `Store.num_pieces(ih)` for re-scans, else 0; 3-tuples
   still accepted), `cfg`, `mem`, `q` (length of the main `other` queue: BEP 51 back-pressure), `stop`.
   Worker → main: `b` batches (ev, cnt deltas, ended, aborted, traffic, live every `LIVE_S` 2 s, trk) every `FLUSH_S` 0.2 s, `bye`.
 - Coordinator (`ShardedCrawler.run`): `_apply` (events to the Store; `P` with src a/d only when the ih is in flight or indexed), `_fill`
@@ -273,9 +285,9 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   diag `trim_last_kb`, `trim_freed_mb`, `gc_objects`; engine `mem_diag()` adds its structure sizes, `utp_conns` included).
   Coordinator `_mem_trend` (every `LIVE_S`, one sample per `TREND_S`,
   `TREND_N` = 1 h; `Worker.finished` counts ended probes, reset with `trend` on spawn) → `w.mb_h` (after `TREND_MIN_S`), live
-  `workers_mb_h`, `kb_per_probe` (≥ 100 probes), `trim_freed_mb`; `/api/stats` `memory.*` via `app._workers_trend`. Rows carry
+  `workers_mb_h`, `kb_per_probe` (≥ 100 probes), `trim_freed_mb`; `/api/admin/system` `memory.*` via `app._workers_trend`. Rows carry
   `mb_h`, `finished`, `diag` = `_public_diag` (numbers only: **mem_diag must hold counts only, never addresses or hashes**: it is
-  public). UI: "MB/h" column, diag in the memory cell's title. `advisor.memory_verdict` also flags workers up ≥ `TREND_UPTIME_H`
+  public until 5.15; only the admin sees it since 5.16). UI (Admin → System): "MB/h" column, diag in the memory cell's title. `advisor.memory_verdict` also flags workers up ≥ `TREND_UPTIME_H`
   whose summed `mb_h` > `LEAK_MB_H` × budget, citing `kb_per_probe`.
 - `MemGuard`: anon = max(main + workers, service cgroup anon) under systemd (`INVOCATION_ID`); `effective_mb()` = min(budget,
   `LIMIT_SHARE` 0.85 × MemoryMax); `levels` deque (24 h) → `high_share_24h`. Budget ≤ `settings.max_budget(container)` = 60 %
@@ -299,7 +311,8 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   before, the probe ended 1 s after the trackers, cutting connections still opening). Re-scans never shorten on metadata.
   5.2: trackers are asked per probe only with `use_trackers` and `probe_trackers` (cfg, default False, live); the DHT lookup's end
   sets `settle_at` = now + 1 (fetch and re-scan).
-- BEP 33 (5.2): `lookup(..., on_scrape=)` adds `scrape: 1` to get_peers and calls `on_scrape(BFsd, BFpe)` for 256-byte filters; the Job ORs
+- BEP 33 (5.2; re-scans only since 5.10.1: **libtorrent answers `scrape=1` with the filters INSTEAD of `values`**, so a fetch must never
+  ask for it; re-scans still lose those peers): `lookup(..., on_scrape=)` adds `scrape: 1` to get_peers and calls `on_scrape(BFsd, BFpe)` for 256-byte filters; the Job ORs
   them (`bf_sd`/`bf_pe`), `dht_estimate()` = `krpc.bloom_estimate` of each (`bloom_add`: sha1(ip.packed), indices h0|h1<<8 and h2|h3<<8
   mod 2048, bit 1 << (i % 8); `bloom_size` = log(c/m) / (k·log(1−1/m)), c = max(1, min(m−1, zeros))); `detail()` appends the
   `dht:bep33` entry, `_report` takes the max with it and src "scrape" when trackers or BEP 33 answered. Counters `bep33_replies`,
@@ -377,6 +390,12 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   `lookup_early`; running queries are cancelled by the `finally`); `_lookup` passes cfg `lookup_enough` (default `LOOKUP_ENOUGH` 3)
   for `kind == "fetch"` only, 0 for re-scans. Store counters via `DHT_OTHER`: `dht_q_cancelled`, `dht_bad_marked`,
   `dht_q_skipped_bad`, `dht_lookups_early` (shown in `dhtCard`; skipped queries are not in `qo`: never sent).
+- More from each connection (5.15, live): `lookup(on_pause=)`: at `enough` it sends nothing more, drains the queries already sent and awaits
+  the future `on_pause()` returned (`Job.lookup_more`); `_fetch_idle` resolves it when nothing is left to try (`dht_lookups_resumed`,
+  `metadata_ok_resumed`); `Job.lookup_over()` = task done or paused. Setting `lookup_resume` (fetch only). `Job.may_connect()`: a fetch
+  with metadata opens ≤ `after_meta_conns` (5, ≥ 100 = no limit) more. `good_peers` (OrderedDict of `peer_key`, `SHARED_CAPS`
+  `good_peers_max` 60 000): outgoing handshakes, queued at the front by `add_peers`, dropped by `mark_dead`. Counters `conn_try_fetch`,
+  `conn_try_refresh`, `conn_try_after_meta`, `conn_try_good`, `conn_hs_<timeout|closed|torrent|other>` (parts of `conn_hs_fail`).
 - Analytics section **Connections** (5.7, `stats.js` sec `conn`): `flows` (line, unit `s`: history `fu`/`ft`/`qo`/`qi` from
   `shards.flow_counts`, also `fi`), `transport` (`transportCard`), `outcomes` (`outcomeRows`), `hsenc` (`handshakeRows`), `dhtq`
   (`dhtCard`), `peers` (moved from Network), `conns` (`connsTable`: PEX, BEP 33, scans reached/seeded, seeders per scan,
@@ -422,7 +441,7 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   Store that `live_count` matches; any failure removes the new files (`REPLACED` + `MOVED_ONLY`) and restores. The index is rebuilt.
 - Admin: `GET /api/admin/compact` (estimate: deleted, reclaim_bytes, last report, requested, systemd), `POST` writes the request and
   restarts (`restart_soon`, systemd only). Overview card `#adm-disk`. `tools.py compact --data DIR [--keep]` (refuses while running).
-  `install.sh` offers it when ≥ 10 % deleted (`TS_COMPACT`, one-shot like `TS_BACKUP`: no SPEC row), STAGE converting → converted.
+  `install.sh` offers it when ≥ 10 % deleted (`TS_COMPACT`, one-shot: no SPEC row), STAGE converting → converted.
 - Tombstones (5.2, `graves.py`): `purge_dead` builds `Store._grave(d, now)` records (None for hidden, AI-hidden or blocked; peak = max of
   `hh` cs and `cseeds`) and `graves.add()`s them **before** deleting the batch (OSError → log, nothing deleted, stop the pass); counters
   `dead_life_s_<cat>`/`dead_n_<cat>` (alive_at − indexed_at) and history key `dpg` (`shards.history_point`). Record `REC` `<20sIIIIQIHBB108s`
@@ -438,10 +457,50 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   `admin.restart_soon()`. `GET /compact` adds `revived`, `tombstones`, `auto` {pct, hour, next_at (`next_window`, systemd only)}.
 - Tests: `tests/test_purge.py`, `tests/test_compact.py`, `tests/test_graves.py`, `tests/test_bep33.py`.
 
+## Hide rules (5.12, `rulescan.py`)
+
+- `Store.hidden` = `HiddenRules`; `_Rule` {matcher, enabled, `docs` (sorted uint32 doc ids matched, replaced never mutated), `left` (docs ≥
+  left are checked), `total`, `cands`}. Every change of `store.rules` (RuleBook) must be followed by `hidden.sync()` (no disk reads).
+  `save_torrent`/`import_record` → `on_new(cols.n, …)` **before** `_ingest` (5.13: never visible, not even for an instant; paused rules too, so
+  `left` stays true). `ver` changes with anything that changes what is
+  hidden (`_delete_doc` included); `docs(rule=None)` caches the union by `ver` and skips deleted docs.
+- Thread `hide-rules` (`_loop`, only with `indexing=True`): **one rule at a time** (5.13, user's rule): `_waiting()` = enabled rules with `left` > 0
+  and not `matcher.slow`, by `_Rule.turn` (order switched on; half-done ones first after a start); `_step(limit)` = next ≤ 500 docs of the
+  first one. `pending()` = sum over the waiting rules; `status()` rows carry `state` (done, running, waiting, paused) and `slow`. Pace: `rate` (setting `rules_scan_rate`, hook `store`) × `load()` (= `crawler.dispatch.factor`, ≥ `MIN_FACTOR` 0.5), rest ≥
+  `WORK_REST` 1.5 × work, `BURST` 2000 docs without pauses after a change. `_candidates`: word rules → index postings (+ the docs not
+  indexed yet, ≤ `INDEX_TAIL`); name-only rules read `names.dat`; else `meta.log` (range dropped from the page cache).
+- `hidden.bin`: `DHTHIDE1`, u32 header length, JSON {n, last (infohash of doc n−1), rules}, uint32 ids. Written with each checkpoint and when a rule
+  ends its pass (5.13.1, `_save_ended`: `meta.sync()` first, `n` must be on disk; `_save_lock`);
+  `open()` checks docs ≥ n. `compact.py` writes it with the new ids (`save(live=)`). A pass ≤ `START_NOW` 3000 ends before the web starts.
+- **The public must not know that hidden torrents exist** (user's rule): figures and progress only under `/api/admin/*`; nothing in
+  `/api/stats`, and a hidden torrent answers exactly like one not indexed (`tests/test_admin.py`).
+- Public figures count visible torrents only (5.13). `Store.analytics()` = visible figures + `"all"` (totals with hidden: advisor, history
+  points; never public). The web serves `public_analytics()` (no `all`, no `blocked*`; counters in `_OF_TORRENTS` × visible share) and
+  `public_history()` (points are stored with totals, served × today's visible share). A new public figure or counter of torrents goes
+  through them. `purge_dead` counters leave out hidden torrents.
+- **Figures of the web (5.16).** `public_analytics()`/`public_history()` read `_web_analytics()`: figures ≤ `WEB_FIGURES_S` 60 s old, one
+  calculation at a time (`_analytics_lock`). `_invalidate(new=True)` (a torrent was only added) keeps them; any other change drops them at
+  once (`_web_gen`), so something just hidden or deleted never stays in the public figures.
+- **CPU and memory are not public (5.16)**: `app._LOAD_LIVE`/`_LOAD_WORKER`/`_LOAD_HISTORY` are left out of `/api/stats` and
+  `/api/history`; `GET /api/admin/system` serves them to Admin → System. A new gauge of load goes into those sets (`tests/test_admin.py`).
+- Tests: `tests/test_rulescan.py`.
+
 ## Frontend conventions (5.1 interface)
 
-- **Files and load order.** `index.html`: `core.js`, `stats.js`, `search.js`, `admin.js`; `torrent.html`: `core.js`, `torrent.js`,
-  `admin.js`. Plain scripts sharing globals (no modules, no build). `core.js` must stay page-agnostic.
+- **Languages (5.16, `static/i18n.js`).** English is the text in the code, Spanish the dictionary `ES`; `LANG` is fixed
+  while the page is open. Every visible text of core/search/stats/torrent/admin.js is `T("…")` or ``T`… ${v}` `` (key `… {0}`); constants
+  are marked `N("…")` and translated where shown, `T(STATE_LABEL[s])`; texts of the server go through `TS()` (`SERVER_ES`, `SERVER_RULES`: a
+  new category, bucket, filter chip or search warning needs its entry); HTML uses `data-t` / `data-t-attr="title,…"`. `plural(n, "file")` needs
+  both forms. Never use `T` or `N` as a local name. `T()` in a module constant is fixed at load. `tests/test_i18n.py` fails on a
+  missing or left-over translation. Numbers and dates through `fmtNum`/`fmtDec`/`fmtDate` (`locale()`). `#lang` stores `localStorage.lang` and reloads.
+- **Spanish of the admin panel (5.17, `static/i18n-admin.js`)**, loaded just before `admin.js`: it adds the texts of admin.js to `ES`, and
+  `ADMIN_SERVER_ES` holds what the server writes for the admin (settings labels/help/groups, advisor, API errors, hide rules, AI, trackers,
+  verify): plain texts, or templates with `{0}` that become `SERVER_RULES` (what fills them is translated too). **A new setting, suggestion or
+  error message needs its entry there**, written exactly as the Python f-string with its values as `{n}`; admin.js shows it with `TS()`.
+  A text named elsewhere (a group, a button) uses the same Spanish name. `window.unsavedChanges` = asked before a language change.
+- `ADULT` in `search.js` keeps titles with adult words out of the two lists of the home page only.
+- **Files and load order.** `i18n.js` in `<head>`, then `index.html`: `core.js`, `stats.js`, `search.js`, `i18n-admin.js`, `admin.js`;
+  `torrent.html`: `core.js`, `torrent.js`, `i18n-admin.js`, `admin.js`. Plain scripts sharing globals (no modules, no build). `core.js` must stay page-agnostic.
 - **Design system** = `ui.css` only, sections in order: tokens · base · primitives · components · chrome · home · results · stats ·
   torrent · admin · responsive (960 px = rail/narrow switch, 640 px = phone, 1100 px = torrent side column). Tokens: `--paper --card
   --sunk --rule --ink --ink-2..4 --accent --c1..c4` (chart series) `--st-<state>` (health colours) `--ok/warn/bad(-soft)`; the same
@@ -468,8 +527,13 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   hovered); kinds: line, bars, top, life (5.5: *The last 30 days*, was *All-time record*), coverage, matrix, workers, conns, dead
   (5.2: `deaths` line of `dpg`, `dead` = `deadTable`), transport, dhtq (5.7). Rate units `UNIT` d/h/m/s. Totals come from `analytics.window` (see Analytics and uptime).
   Range in `#range`, prefs in `localStorage.prefs`.
-- Admin console (`admin.js`): `.console` = side nav (`SUBTABS`, `localStorage.admSub`, `aria-selected`) + one `.console__pane`
-  per section; only the visible one loads/refreshes; settings refresh is skipped while the form has unsaved edits (`CFG.dirty`).
+- Admin console (`admin.js`, 5.14 layout): `.console` = `.console__head`, a sticky top bar `.console__nav` (`SUBTABS`, `localStorage.admSub`,
+  `aria-selected`; two rows of buttons ≤ 720 px) and one `.console__pane--<id>` per section. **It uses the whole window**
+  (`body[data-tab="admin"]` sets `--maxw: none`, header and footer too): panes are grids, `column(...cards)` puts cards side by side from
+  1280 px (Peers from 1600), `.setgrid` is CSS columns, `.cards` a card grid. **Nothing in admin may scroll sideways**: tables get
+  `tbl--stack` (or `tbl--stack-wide` with many columns): `UI.table` writes each column's name in `data-label` and a container query turns
+  rows into labelled blocks where the box is narrow; the cell naming the row has class `is-key`. `filterSettings` = *Find a setting*;
+  `.savebar.is-dirty` is sticky only with unsaved changes. Only the visible one loads/refreshes; settings refresh is skipped while the form has unsaved edits (`CFG.dirty`).
   Settings: one `fieldset.setgroup` per group in `.setgrid`, rows `.setting`; a `list` setting shows a link to its own tab.
   Trackers tab (5.2): `buildTrackers`/`loadTrackers`/`renderTrackers`, state `TRK = {data, draft, dirty, tests, deleted}` (5.5: a
   *Delete* button per row removes the URL from `draft` and hides the row via `deleted` until reload/Discard; column *Per packet*); saves through

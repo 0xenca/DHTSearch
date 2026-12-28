@@ -22,7 +22,7 @@ TORRENT_HISTORY_DAYS = 30                           # the torrent page shows at 
 # 5.6 settings handed to the engines as they are (clamped to their settings.SPEC range) and the re-scan intervals (Store)
 ENGINE_KEYS = ("fetch_lookups", "relookup_s", "fetch_idle_end_s", "bep51_nodes_max", "bep51_rotate",
                "tcp_after_s", "dht_full_nodes", "dht_in_qps",          # numbers passed to the engine as they are (clamped)
-               "dht_bad_min", "dht_bad_max", "lookup_enough")
+               "dht_bad_min", "dht_bad_max", "lookup_enough", "after_meta_conns")
 CHOICE_KEYS = ("peer_transport", "encryption")                        # 5.7: one of settings.CHOICES (else the default)
 SCAN_KEYS = ("scan_alive_h", "scan_weak_h", "scan_quiet_h", "scan_claimed_h", "scan_dead_h", "scan_backoff_max_h")
 from store import Store
@@ -86,21 +86,43 @@ def api_related(ih):
     if not _HASH_RE.match(ih):
         return jsonify([]), 400
     if STATE["store"].is_hidden(ih) and not admin.is_admin():
-        return jsonify([]), 404
+        return jsonify([])                          # the same answer as for a torrent nobody has indexed
     return jsonify(STATE["store"].related(ih))
+
+
+# 5.16: CPU and memory of the service and of each worker are for the administrator (Admin -> System), not for the public
+_LOAD_LIVE = {"cpu", "cpu_pct", "cpu_cores", "cpu_brake", "cpu_balance", "loop_ms", "dispatch_ms", "mem_mb", "memory_level", "diag",
+              "workers_mb_h", "kb_per_probe", "trim_freed_mb", "worker_cap_mb"}
+_LOAD_WORKER = {"cpu", "cpu_brake", "loop_ms", "mem_mb", "cap_mb", "mb_h", "recycles", "finished", "diag", "pid"}
+_LOAD_HISTORY = ("cpu", "cpu_cores", "loop_ms", "dispatch_ms", "mem_mb")
+
+
+def _live():
+    c = STATE["crawler"]
+    return c.snapshot() if c else {}
 
 
 @app.get("/api/stats")
 def api_stats():
-    c = STATE["crawler"]
+    lv = {k: v for k, v in _live().items() if k not in _LOAD_LIVE}
+    lv["workers"] = [{k: v for k, v in w.items() if k not in _LOAD_WORKER} for w in lv.get("workers") or []]
     return jsonify({
         "version": __version__,
         "mode": STATE["mode"],
         "uptime": int(time.time() - STATE["started"]),
-        "live": c.snapshot() if c else {},
-        "analytics": STATE["store"].analytics(),
+        "live": lv,
+        "analytics": STATE["store"].public_analytics(),
+    })
+
+
+@admin.bp.get("/system")                            # /api/admin/system: only with a session (admin._guard)
+def api_admin_system():
+    hist = STATE["store"].get_history(_seconds())
+    return jsonify({
+        "live": _live(),
         "memory": dict(process_memory(), guard=STATE["guard"].info() if STATE.get("guard") else None,
                        workers_mb=_workers_mb(), **_workers_trend()),
+        "history": [{k: p[k] for k in ("t", *_LOAD_HISTORY) if k in p} for p in hist],
     })
 
 
@@ -124,13 +146,16 @@ def _workers_trend():
     return {k: lv.get(k) for k in ("workers_mb_h", "kb_per_probe", "trim_freed_mb")}
 
 
+def _seconds():
+    try:
+        return int(request.args.get("seconds", 3600))
+    except ValueError:
+        return 3600
+
+
 @app.get("/api/history")
 def api_history():
-    try:
-        secs = int(request.args.get("seconds", 3600))
-    except ValueError:
-        secs = 3600
-    return jsonify(STATE["store"].get_history(secs))
+    return jsonify([{k: v for k, v in p.items() if k not in _LOAD_HISTORY} for p in STATE["store"].public_history(_seconds())])
 
 
 @app.get("/api/categories")
@@ -211,6 +236,13 @@ def main():
     p.add_argument("--dht-bad-min", type=int, default=15, help="minutes a DHT node that did not answer is skipped by lookups (0 = off)")
     p.add_argument("--dht-bad-max", type=int, default=200000, help="silent DHT nodes remembered, in total (split among the workers; ~120 B each)")
     p.add_argument("--lookup-enough", type=int, default=3, help="a metadata probe's DHT search ends once this many nodes gave peers (0 = off)")
+    p.add_argument("--no-lookup-resume", dest="lookup_resume", action="store_false",
+                   help="a DHT search stopped by --lookup-enough does not go on when none of its peers gave the metadata")
+    p.add_argument("--after-meta-conns", type=int, default=5, help="new connections a metadata probe may open once it has the metadata (0-100; 100 = no limit)")
+    p.add_argument("--no-ask-origin", dest="ask_origin", action="store_false",
+                   help="do not ask the DHT node whose BEP 51 sample brought a hash first in its metadata probe")
+    p.add_argument("--failed-retry-h", type=int, default=6, help="hours a hash that gave no metadata is not probed again (0-24; 0 = only the last 20,000 failed hashes wait)")
+    p.add_argument("--rules-scan-rate", type=int, default=1000, metavar="N", help="torrents already indexed that a new hide rule checks per second, in the background (50-20000)")
     p.add_argument("--getpeers-share", type=float, default=1.0, help="most of the metadata probes that may take hashes seen only in get_peers queries (0-1; 1 = no limit)")
     p.add_argument("--scan-alive-h", type=int, default=6, help="re-scan interval of alive torrents (hours)")
     p.add_argument("--scan-weak-h", type=int, default=12, help="re-scan interval of torrents with leechers only (hours)")
@@ -290,6 +322,8 @@ def main():
     store.queue_max = args.queue_max
     store.purge_dead_days = args.purge_dead_days if args.purge_dead_days <= 0 else max(args.purge_dead_days, 14)
     store.set_rescan(min(max(args.rescan_batch, 256), 50000), min(max(args.rescan_refill_s, 1), 60))
+    store.set_failed_retry(min(max(args.failed_retry_h, 0), 24))
+    store.hidden.rate = min(max(args.rules_scan_rate, 50), 20000)
     store.getpeers_share = min(max(args.getpeers_share, 0.0), 1.0)
     store.set_intervals({k: min(max(getattr(args, k), SET.SPEC[k]["min"]), SET.SPEC[k]["max"]) for k in SCAN_KEYS})
     STATE["store"] = store
@@ -309,7 +343,7 @@ def main():
         from demo import DemoCrawler
         dcfg = {k: getattr(args, k) for k in ("max_probes", "connection_speed", "connections_limit", "probe_timeout",
                                               "nopeer_giveup", "refresh_share", "refresh_share_max", "sample_qps",
-                                              "bep51_buffer", "workers", "dead_peer_min", "dead_peers_max") + ENGINE_KEYS + CHOICE_KEYS}
+                                              "bep51_buffer", "workers", "dead_peer_min", "dead_peers_max", "ask_origin", "lookup_resume") + ENGINE_KEYS + CHOICE_KEYS}
         crawler = DemoCrawler(store, dict(dcfg, trackers=list(args.tracker)))
         STATE["mode"] = "demo"
     else:
@@ -318,7 +352,8 @@ def main():
                 "connection_speed": args.connection_speed, "nopeer_giveup": args.nopeer_giveup, "bep51_buffer": args.bep51_buffer, "sample_qps": args.sample_qps,
                 "refresh_share": args.refresh_share, "refresh_share_max": args.refresh_share_max, "trackers": list(args.tracker),
                 "use_trackers": not args.no_trackers, "probe_trackers": args.probe_trackers, "refresh": not args.no_refresh,
-                "connections_limit": args.connections_limit,
+                "connections_limit": args.connections_limit, "ask_origin": bool(args.ask_origin),
+                "lookup_resume": bool(args.lookup_resume),
                 "cpu_balance": bool(args.cpu_balance), "cpu_balance_min": min(max(args.cpu_balance_min, 1), 60),
                 "dead_peer_min": min(max(args.dead_peer_min, 0), 1440), "dead_peers_max": min(max(args.dead_peers_max, 1000), 2000000),
                 **{k: min(max(getattr(args, k), SET.SPEC[k]["min"]), SET.SPEC[k]["max"]) for k in ENGINE_KEYS},
@@ -328,6 +363,7 @@ def main():
         from sysload import available_cores
         n_workers = resolve_workers(args.workers, available_cores(), args.mem_budget or auto_budget_mb())
         crawler = ShardedCrawler(store, ccfg, n_workers)
+        store.hidden.load = lambda: crawler.dispatch.factor      # hide rules: slower while the Store is busy
         logging.info("crawler: %d worker process(es), DHT ports %d-%d (%s)", n_workers,
                      args.dht_port, args.dht_port + n_workers - 1, "auto" if args.workers <= 0 else "--workers")
         STATE["workers"] = n_workers

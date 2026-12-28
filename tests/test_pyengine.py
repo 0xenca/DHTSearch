@@ -317,6 +317,36 @@ def _protocols(aux):
             found = []
             sent = await a.lookup(ih, "get_peers", alpha=1, time_limit=5, on_values=found.extend)   # enough=0: all asked
             assert sent >= 3 and len(set(found)) == 3 and a.stats["lookup_early"] == 1, (sent, found)
+            found, held = [], []                        # 5.15: paused after enough nodes, resumed on demand
+
+            def pause():
+                held.append(loop.create_future())
+                return held[-1]
+            t = asyncio.ensure_future(a.lookup(ih, "get_peers", alpha=1, time_limit=5, on_values=found.extend, enough=1,
+                                               on_pause=pause))
+            await asyncio.sleep(0.5)
+            assert len(held) == 1 and len(found) == 1 and not t.done(), "waits without asking anyone else"
+            held[0].set_result(None)
+            sent = await asyncio.wait_for(t, 5)
+            assert sent >= 3 and len(set(found)) == 3 and len(held) == 1 and a.stats["lookup_early"] == 2, (sent, found)
+            t = asyncio.ensure_future(a.lookup(ih, "get_peers", time_limit=5, on_values=found.extend, enough=1,
+                                               on_pause=pause))
+            await asyncio.sleep(0.5)
+            assert not t.done()
+            t.cancel()                                  # the probe ended while its search was paused
+            await asyncio.gather(t, return_exceptions=True)
+            assert t.cancelled()
+            ih2, far_ih = os.urandom(20), []            # 5.10: `first` is asked although the table does not know it
+            o = krpc.Node(None, allow_private=True)
+            to, _ = await loop.create_datagram_endpoint(lambda: o, local_addr=("127.0.0.1", 0))
+            ts.append(to)
+            o._store(ih2, ("127.0.0.1", 6200), time.time())
+            oa, found = to.get_extra_info("sockname")[:2], []
+            await a.lookup(ih2, "get_peers", time_limit=5, on_values=found.extend, first=oa, on_first=far_ih.extend)
+            assert found == far_ih == [("127.0.0.1", 6200)], (found, far_ih)
+            assert (a.stats["first_asked"], a.stats["first_gave"], a.stats["first_only"]) == (1, 1, 1), dict(a.stats)
+            await a.lookup(ih2, "get_peers", time_limit=5, first=ma)          # a silent one: the search just goes on
+            assert (a.stats["first_asked"], a.stats["first_gave"]) == (2, 1), dict(a.stats)
             a.mark_bad(holders[0])
             await a.query(holders[0], "ping")           # it answers: forgotten at once
             assert not a.is_bad(holders[0], time.time()) and len(a.bad) == 1
@@ -434,6 +464,29 @@ def _dead_peers():
     job.on_closed(sess("10.9.1.4", "PeerError: bad handshake"), True)
     assert E.peer_key("10.9.1.1", 2000) in eng.dead_peers and len(eng.dead_peers) == 3, list(eng.dead_peers)
     assert eng.mem_diag()["dead_peers"] == 3
+    # 5.15: a peer that completed a handshake goes first; one that stops connecting is no longer good
+    good, other = ("10.9.2.1", 2001), ("10.9.2.2", 2002)
+    eng.mark_good(good)
+    j2 = E.Job(eng, "cd" * 20, "fetch", 30)
+    j2.add_peers([other, good])
+    assert list(j2.queue) == [good, other]
+    # …and with the metadata in hand a fetch opens after_meta_conns more at most, a re-scan is not limited
+    eng.cfg["after_meta_conns"] = 1
+    j2.info_bytes = b"d"
+    assert j2.may_connect()
+    j2.after_meta = 1
+    assert not j2.may_connect()
+    j2.kind = "refresh"
+    assert j2.may_connect()
+    eng.mark_dead(good, now)
+    assert not eng.is_good(good)
+    del eng.dead_peers[E.peer_key(*good)]
+    eng.cfg["good_peers_max"] = 2
+    for i in range(4):
+        eng.mark_good(("10.9.3.1", 3000 + i))
+    assert len(eng.good_peers) == 2 and eng.is_good(("10.9.3.1", 3003))
+    assert [E.hs_fail_kind(x) for x in ("TimeoutError: ", "IncompleteReadError: 0 bytes", "PeerError: other torrent", "MSEError: x")] \
+        == ["timeout", "closed", "torrent", "other"]
     # 5.7: how outgoing sessions end (Analytics → Connections); incoming ones and handshaken ones are not counted here
     assert st.counters["conn_fail_timeout"] == 1 and st.counters["conn_fail_other"] == 1, dict(st.counters)
     assert E.fail_kind(f"connect: [Errno {errno.ECONNREFUSED}] Connect call failed") == "refused"
@@ -527,6 +580,24 @@ def _probe_endings():
         looked.append(job.ih)
         job.lookups += 1
         job.lookup_task = Done()
+    # 5.10.1: only re-scans ask for the BEP 33 filters (libtorrent sends them instead of the peers)
+    asked = {}
+
+    class Nd:
+        async def lookup(self, ih, q, **kw):
+            asked[len(asked)] = kw["on_scrape"] is not None
+    eng.node = Nd()
+
+    async def both():
+        eng.loop = asyncio.get_running_loop()
+        for kind in ("fetch", "refresh"):
+            jb = E.Job(eng, "b1" * 20, kind, 60)
+            OwnEngine._lookup(eng, jb)
+            await jb.lookup_task
+    asyncio.run(both())
+    assert asked == {0: False, 1: True}, asked
+    eng.node = eng.loop = None
+    st.counters.clear()
     eng._lookup = lookup
 
     def new_job(ih):
@@ -565,6 +636,32 @@ def _probe_endings():
     eng._service_jobs(k.started + 41)
     eng._service_jobs(k.started + 46.5)
     assert k.ih not in eng.jobs and st.counters["fail_nopeers"] == 1 and st.counters["probe_idle_end"] == 2
+    # 5.15: a paused search goes on as soon as nothing is left to try, before the idle wait
+    class Paused:
+        def done(self):
+            return False
+
+    class Fut:
+        ok = False
+
+        def done(self):
+            return self.ok
+
+        def set_result(self, _v):
+            self.ok = True
+    p = new_job("d4" * 20)
+    p.lookups = 2
+    p.lookup_task, p.lookup_more = Paused(), Fut()
+    fut = p.lookup_more
+    p.open = 1
+    eng._service_jobs(p.started + 2)
+    assert not fut.ok, "a connection is still opening"
+    p.open = 0
+    eng._service_jobs(p.started + 3)
+    assert fut.ok and p.lookup_more is None and not p.idle_at and st.counters["dht_lookups_resumed"] == 1
+    eng._service_jobs(p.started + 9)
+    assert p.ih in eng.jobs, "the search is running again"
+    del eng.jobs[p.ih]
     # 0 = wait for the timeout (as before 5.6); fetch_lookups 1 = no second lookup
     eng.apply_setting("fetch_idle_end_s", 0)
     eng.apply_setting("fetch_lookups", 1)

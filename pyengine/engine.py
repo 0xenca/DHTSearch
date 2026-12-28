@@ -24,7 +24,7 @@ import socket
 import struct
 import threading
 import time
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 
 from sysload import CpuMeter, LoopBrake
 from textutil import summarize_files
@@ -73,8 +73,11 @@ DEAD_ERRNOS = (errno.ECONNREFUSED, errno.EHOSTUNREACH)   # connect errors that s
 TRANSPORTS = ("both", "utp", "tcp")   # 5.7: cfg peer_transport (uTP first + TCP after tcp_after_s / uTP only / TCP only)
 DHT_OTHER = {"dropped": "dht_q_in_dropped", "ignored": "dht_q_in_ignored", "timeouts": "dht_q_timeouts",   # node.stats → counters
              "cancelled": "dht_q_cancelled", "bad_marked": "dht_bad_marked", "bad_skipped": "dht_q_skipped_bad",
-             "lookup_early": "dht_lookups_early"}                                                          # (5.8)
+             "lookup_early": "dht_lookups_early",                                                          # (5.8)
+             "first_asked": "origin_asked", "first_gave": "origin_gave", "first_only": "origin_only"}      # (5.10)
 LOOKUP_ENOUGH = 3                     # 5.8: a metadata probe's get_peers lookup ends once this many nodes gave peers (0 = off)
+AFTER_META_CONNS = 5                  # 5.15: new connections a metadata probe may still open once it has the metadata
+GOOD_PEERS_MAX = 60_000               # 5.15: addresses that completed a handshake, tried first (total: shards.SHARED_CAPS)
 DHT_FULL_ALL = 16                     # cfg dht_full_nodes: workers whose DHT node answers others (the rest are read-only, BEP 43)
 
 
@@ -102,6 +105,18 @@ def fail_kind(err):
 
 
 peer_key = krpc.addr_key        # an address as one int (5.6; shared with the DHT node's unresponsive nodes since 5.8)
+
+
+def hs_fail_kind(err):
+    """Why a connection that opened gave no BitTorrent handshake (5.15): timeout | closed | torrent (another one) | other."""
+    e = str(err or "")
+    if e.startswith("TimeoutError"):
+        return "timeout"
+    if e.startswith("PeerError: other torrent"):
+        return "torrent"
+    if e.startswith(("IncompleteReadError", "Connection", "BrokenPipe")):
+        return "closed"
+    return "other"
 
 
 def client_tag(v):
@@ -133,6 +148,8 @@ class Job:
         self.bf_sd = self.bf_pe = None  # BEP 33: OR of the seed / peer Bloom filters the DHT answered with
         self.announced = []             # trackers that took our announce ("stopped" at the end)
         self.dht_ips = set()
+        self.origin = None              # DHT node whose BEP 51 sample brought the hash: asked first (5.10)
+        self.origin_peers = set()       # (ip, port) it gave us
         self.peer_ips = set()           # (ip, port) with the handshake done (any role)
         self.seed_ips = set()           # (ip, port) seeders
         self.cand = set()               # every candidate address (why a probe failed)
@@ -148,6 +165,9 @@ class Job:
         self.num_pieces = 0
         self.lookups = 0
         self.lookup_task = None
+        self.lookup_more = None         # 5.15: future of a paused lookup (enough nodes gave peers); resolved = go on
+        self.resumed = False            # its lookup went on after the first peers failed
+        self.after_meta = 0             # connections opened with the metadata already in hand
         self.t_conn = {}                # session -> when its handshake finished
         self.no_utp = set()             # (ip, port) that ignored a uTP SYN: TCP directly
         self.pex_n = 0                  # PEX peers queued
@@ -162,7 +182,7 @@ class Job:
             if a in self.cand or not self.eng._peer_ok(ip) or not 0 < a[1] < 65536:
                 continue
             self.cand.add(a)
-            if front:
+            if front or self.eng.is_good(a):
                 self.queue.appendleft(a)
             else:
                 self.queue.append(a)
@@ -199,6 +219,8 @@ class Job:
 
     def on_connected(self, s):
         self.active.add(s)
+        if not s.incoming:                                 # an incoming one comes from a port nobody listens on
+            self.eng.mark_good((s.ip, s.port))
         self.peer_ips.add((s.ip, s.port))
         self.sessions[(s.ip, s.port)] = s
         self.t_conn[s] = self.eng.loop.time()
@@ -207,6 +229,18 @@ class Job:
             self.eng.live_c["encrypted"] += 1
         # 5.7: handshakes by direction and encryption (Analytics → Connections)
         self.eng.store.counters[f"hs_{'in' if s.incoming else 'out'}_{'mse' if s.encrypted else 'plain'}"] += 1
+
+    def may_connect(self):
+        """Is there an address to try and room for it? 5.15: a metadata probe that already has the metadata opens at most
+        after_meta_conns more (they only measure the new torrent's health; its first re-scan does it in full)."""
+        if not self.queue or self.attempts >= JOB_ATTEMPTS:
+            return False
+        cap = int(self.eng.cfg.get("after_meta_conns", AFTER_META_CONNS))
+        return self.kind != "fetch" or self.info_bytes is None or cap >= JOB_ATTEMPTS or self.after_meta < cap
+
+    def lookup_over(self):
+        """The DHT lookup ended, or is paused with enough nodes heard."""
+        return self.lookup_task is None or self.lookup_task.done() or self.lookup_more is not None
 
     def meta_known(self):
         """Metadata in hand, or a re-scan that already knows the number of pieces (seeders told by their bitfield)."""
@@ -243,6 +277,10 @@ class Job:
             self.eng.store.counters["own_meta_bad"] += 1
             return
         self.info_bytes = blob
+        if self.kind == "fetch" and self.resumed:
+            self.eng.store.counters["metadata_ok_resumed"] += 1
+        if self.kind == "fetch" and (s.ip, s.port) in self.origin_peers:
+            self.eng.store.counters["metadata_ok_origin"] += 1
         self.num_pieces = _num_pieces(info)
         self.eng._on_metadata(self, info)
 
@@ -270,6 +308,7 @@ class Job:
             # 5.7: how outgoing sessions end without a BitTorrent handshake (Analytics → Connections)
             if s.transport:
                 key = "conn_hs_fail"                       # the connection opened, the handshake did not happen
+                eng.store.counters["conn_hs_" + hs_fail_kind(s.error)] += 1
             elif not s.error:
                 key = "conn_cancelled"                     # the probe ended while it was connecting
             else:
@@ -389,7 +428,8 @@ class OwnEngine(threading.Thread):
              "peer_transport": "both", "tcp_after_s": peerwire.UTP_HEADSTART,
              "dht_full_nodes": DHT_FULL_ALL, "dht_in_qps": krpc.IN_QPS_MAX,
              "dht_bad_min": krpc.BAD_MIN, "dht_bad_max": krpc.BAD_MAX, "lookup_enough": LOOKUP_ENOUGH,
-             "encryption": "prefer",
+             "lookup_resume": True, "after_meta_conns": AFTER_META_CONNS, "good_peers_max": GOOD_PEERS_MAX,
+             "encryption": "prefer", "ask_origin": True,
              "utp": True,
              "bootstrap": None, "allow_private": False, "state_file": os.path.join(store.dir, "dht_state.bin")}
         c.update(cfg or {})
@@ -428,6 +468,7 @@ class OwnEngine(threading.Thread):
         self._bg = set()                  # background tasks (kept referenced)
         self.sample_supported = True
         self.dead_peers = {}              # peer_key(ip, port) -> when it last failed to connect, whole seconds (oldest first)
+        self.good_peers = OrderedDict()   # peer_key of the addresses that completed a handshake with us, the latest last
         self.stale_nodes = set()          # answering BEP 51 nodes whose last bep51_rotate answers brought no new hash
         self._dht_seen = Counter()        # node.stats already added to the store counters (dht_q_* deltas, 5.7)
 
@@ -496,6 +537,7 @@ class OwnEngine(threading.Thread):
         d.pop(k, None)
         d[k] = int(time.time() if now is None else now)
         self.store.counters["dead_peers_marked"] += 1
+        self.good_peers.pop(k, None)
         cap = max(int(self.cfg.get("dead_peers_max", DEAD_PEERS_MAX) or 0), 0)
         while len(d) > cap:
             del d[next(iter(d))]
@@ -509,6 +551,20 @@ class OwnEngine(threading.Thread):
             return True
         del self.dead_peers[k]
         return False
+
+    def mark_good(self, a):
+        """An address that completed a BitTorrent handshake: the next probe that finds it as a candidate tries it first."""
+        k = peer_key(*a)
+        if k is None:
+            return
+        g = self.good_peers
+        g[k] = None
+        g.move_to_end(k)
+        while len(g) > max(int(self.cfg.get("good_peers_max") or GOOD_PEERS_MAX), 1):
+            g.popitem(last=False)
+
+    def is_good(self, a):
+        return bool(self.good_peers) and peer_key(*a) in self.good_peers
 
     def _prune_dead(self, now):
         """Drops expired entries from the old end (every 2 s, with the telemetry); all of them when the setting is 0."""
@@ -822,7 +878,7 @@ class OwnEngine(threading.Thread):
         if isinstance(samples, bytes):
             for i in range(0, min(len(samples), 20 * 200) - 19, 20):
                 st.counters["bep51_hashes"] += 1
-                new += bool(st.add_hash(samples[i:i + 20].hex(), "bep51"))
+                new += bool(st.add_hash(samples[i:i + 20].hex(), "bep51", node=t))
         for _nid, a in krpc.unpack_nodes(r.get(b"nodes"))[:16]:
             self._add_node(a, "~")                         # "~": nodes a BEP 51 answer pointed to
         if e is None:
@@ -867,6 +923,10 @@ class OwnEngine(threading.Thread):
                           counter="known_connects")
         else:
             job.add_peers([tuple(p) for p in self.store.hash_peers(ih)], front=True, counter="direct_connects")
+            hash_node = getattr(self.store, "hash_node", None)
+            nd = hash_node(ih) if hash_node and self.cfg.get("ask_origin", True) else None
+            if nd and krpc.is_global(nd[0], self.cfg["allow_private"]):
+                job.origin = tuple(nd)
         if self.cfg["use_trackers"] and self.cfg.get("probe_trackers"):    # 5.2: off by default (DHT first)
             job.tr = {u: {} for u in self.cfg["trackers"]}
             job.scrape_asked = len(self.cfg["trackers"])
@@ -893,6 +953,9 @@ class OwnEngine(threading.Thread):
             if room > 0:
                 job.dht_conn += job.add_peers(fresh[:room], counter="dht_connects")
 
+        def first_values(ps):                        # 5.10: what the node that listed the hash gave
+            job.origin_peers.update((ip, int(p)) for ip, p in ps[:200])
+
         def scrape(sd, pe):                          # BEP 33: the union of every node's filters estimates the swarm
             if job.finished:
                 return
@@ -904,16 +967,28 @@ class OwnEngine(threading.Thread):
                     job.bf_sd[i] |= sd[i]
                     job.bf_pe[i] |= pe[i]
 
-        def done(_t):                                # the DHT has been asked: the probe may end once connections settle
+        def done(_t=None):                           # the DHT has been asked: the probe may end once connections settle
             if not job.finished:
                 x = time.time() + 1
                 job.settle_at = min(job.settle_at or x, x)
+
+        def pause():                                 # 5.15: enough nodes gave peers: wait to see if any of them connects
+            job.lookup_more = self.loop.create_future()
+            done()
+            return job.lookup_more
         # 5.8: a metadata probe stops asking once lookup_enough nodes gave peers; a re-scan asks every close node (its DHT
         # figures and BEP 33 estimate are a measurement)
+        # 5.10.1: only a re-scan asks for the BEP 33 filters. libtorrent nodes (most of the DHT) answer scrape=1 with the
+        # filters INSTEAD of the peers: a metadata probe that asked for them was told of almost nobody to connect to.
         enough = int(self.cfg.get("lookup_enough", LOOKUP_ENOUGH) or 0) if job.kind == "fetch" else 0
-        job.lookup_task = self._spawn(self.node.lookup(job.ih_bytes, "get_peers", on_values=values, on_scrape=scrape,
+        # 5.15: the search is not dropped there but paused: _fetch_idle resumes it when none of those peers was of use
+        job.lookup_more = None
+        resume = job.kind == "fetch" and bool(self.cfg.get("lookup_resume", True))
+        job.lookup_task = self._spawn(self.node.lookup(job.ih_bytes, "get_peers", on_values=values,
+                                                       on_scrape=scrape if job.kind == "refresh" else None,
                                                        time_limit=min(25.0, max(job.deadline - time.time(), 5.0)),
-                                                       enough=enough))
+                                                       enough=enough, first=job.origin, on_first=first_values,
+                                                       on_pause=pause if resume else None))
         job.lookup_task.add_done_callback(done)
 
     async def _announce(self, job, url):
@@ -993,7 +1068,7 @@ class OwnEngine(threading.Thread):
         dead_on = bool(self.dead_peers)
         mux, use_tcp = self._transport()
         tcp_after = float(self.cfg.get("tcp_after_s", peerwire.UTP_HEADSTART))
-        jobs = [j for j in self.jobs.values() if j.queue and not j.finished and j.open < JOB_CONNS and j.attempts < JOB_ATTEMPTS]
+        jobs = [j for j in self.jobs.values() if not j.finished and j.open < JOB_CONNS and j.may_connect()]
         random.shuffle(jobs)
         while self._ctokens >= 1 and jobs and self.conns < limit:
             nxt = []
@@ -1015,6 +1090,12 @@ class OwnEngine(threading.Thread):
                     continue
                 job.tried.add(a)
                 job.attempts += 1
+                self.store.counters["conn_try_" + job.kind] += 1     # 5.15: what the attempts are spent on
+                if job.kind == "fetch" and job.info_bytes is not None:
+                    job.after_meta += 1
+                    self.store.counters["conn_try_after_meta"] += 1
+                if self.is_good(a):
+                    self.store.counters["conn_try_good"] += 1
                 job.open += 1
                 self.conns += 1
                 self._ctokens -= 1
@@ -1023,7 +1104,7 @@ class OwnEngine(threading.Thread):
                                                            CONNECT_TIMEOUT, SESSION_MAX, mux, tcp_after, use_tcp))
                 job.tasks.add(t)
                 t.add_done_callback(lambda t, job=job: self._conn_done(job, t))
-                if job.queue and job.open < JOB_CONNS and job.attempts < JOB_ATTEMPTS:
+                if job.open < JOB_CONNS and job.may_connect():
                     nxt.append(job)
             jobs = nxt
 
@@ -1118,9 +1199,17 @@ class OwnEngine(threading.Thread):
         True when the probe ended (counted as failed)."""
         c = self.cfg
         idle = (not job.queue and not job.open and not job.active and not job.fetchers
-                and job.lookup_task is not None and job.lookup_task.done())
+                and job.lookup_task is not None and job.lookup_over())
         if not idle:
             job.idle_at = 0.0
+            return False
+        if not job.lookup_task.done():                   # 5.15: paused, and no peer it gave was of use: go on with it
+            job.idle_at = 0.0
+            if not job.lookup_more.done():
+                job.lookup_more.set_result(None)
+                self.store.counters["dht_lookups_resumed"] += 1
+                job.resumed = True
+            job.lookup_more = None
             return False
         if job.lookups < int(c.get("fetch_lookups", FETCH_LOOKUPS) or 1):
             job.idle_at = 0.0
@@ -1149,7 +1238,7 @@ class OwnEngine(threading.Thread):
             return False
         if now - job.started >= SETTLE_MIN_S:
             return True
-        return not job.queue and not job.open and (job.lookup_task is None or job.lookup_task.done())
+        return not job.may_connect() and not job.open and job.lookup_over()
 
     def _report(self, job, now):
         roles = job.roles()
@@ -1242,7 +1331,8 @@ class OwnEngine(threading.Thread):
     def _dht_counters(self):
         """5.7: the DHT node's query counts as store counters (persistent, 30-day window): dht_q_in_<type>, dht_q_out_<type>,
         dht_q_in_dropped (above dht_in_qps), dht_q_in_ignored (read-only node), dht_q_timeouts; 5.8: dht_q_cancelled (the
-        lookup ended first), dht_bad_marked, dht_q_skipped_bad (not sent: the node did not answer lately), dht_lookups_early."""
+        lookup ended first), dht_bad_marked, dht_q_skipped_bad (not sent: the node did not answer lately), dht_lookups_early;
+        5.10: origin_asked, origin_gave (it gave peers), origin_only (no other node did while the search ran)."""
         st, seen = self.node.stats, self._dht_seen
         c = self.store.counters
         for k in [k for k in st if k.startswith(("q_in_", "q_out_"))] + list(DHT_OTHER):
@@ -1278,7 +1368,7 @@ class OwnEngine(threading.Thread):
                 "trk_pending": len(tk.pending) if tk else 0, "trk_urls": len(tk.t) if tk else 0,
                 "sessions": sum(len(j.sessions) for j in self.jobs.values()),
                 "utp_conns": len(self.utp.conns) if self.utp else 0, "dead_peers": len(self.dead_peers),
-                "dht_bad": len(nd.bad) if nd else 0,
+                "good_peers": len(self.good_peers), "dht_bad": len(nd.bad) if nd else 0,
                 "bep51_new": sum(len(q) for q in self.fresh.values()), "bep51_tags": len(self.tag_stats),
                 "bep51_stale": len(self.stale_nodes)}
 

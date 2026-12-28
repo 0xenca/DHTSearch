@@ -2,6 +2,125 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 5.17.0 — 2026-12-28
+
+The admin panel in Spanish too. No data format or setting change.
+- **The admin panel follows the language selector**, which now also shows there: every section, the name and explanation of each setting,
+  the suggestions, the warnings and the errors the server sends. Setting keys, values such as `prefer` and the server log stay as they are.
+- Changing the language with unsaved settings or trackers asks first, and comes back to the same section.
+- Stats texts that point to a group of Admin → Settings use its name in the visitor's language.
+- On phones, long state labels in the panel's tables are shown whole.
+
+## 5.16.0 — 2026-12-28
+
+The web in Spanish too, faster figures, and CPU/memory only for the administrator. No data format or setting change.
+- **English and Spanish**, with a language selector in the header of every page. The first visit follows the browser's language and the
+  choice is remembered. The admin panel stays in English.
+- **CPU and memory moved from Stats to Admin → System**, for the whole service and for each worker process, with their charts.
+  `/api/stats` and `/api/history` no longer return them (nor `memory`): `GET /api/admin/system` does, with the admin session.
+- **Fixed: some searches failed with a 500 error** when a torrent was indexed at that very moment (the index was read while it changed).
+- **Home and Stats no longer wait for the figures.** Every new torrent threw them away, so each visit counted the whole catalogue
+  again. The web now serves figures up to 60 s old, and one calculation is shared by everybody asking at once. Hiding or deleting
+  something still drops them at that moment.
+- **Search says what it is doing**: "Searching for …" with the previous results dimmed, and when it fails, whether it was the server or
+  the connection, with a *Try again* button.
+- **Torrent page**: when the last scan reached nobody and the figures are from an earlier one, it says so and from when. On phones the
+  health chart is readable and the sources table shows every column.
+- **Home page**: the search text starts at the left, and *Most seeded* / *Just indexed* leave out titles with adult words (only there;
+  the search still finds them).
+
+## 5.15.0 — 2026-12-28
+
+More metadata from the same connections. No data format change; both settings are live.
+- **A DHT search that stopped early goes on when it is needed** (`lookup_resume`, on). With *Stop a metadata search after nodes with
+  peers* at 3, most probes that failed because no peer connected had asked only 3 of the 8 closest nodes. Now the search is paused, the
+  answers of the queries already sent are used instead of thrown away, and the remaining nodes are asked only when none of the peers
+  found gave the metadata. Counters: *Searches resumed* and how many of them gave metadata.
+- **Fewer connections after the metadata** (`after_meta_conns`, 5): a probe that has the metadata used to keep connecting to every
+  peer it knew just to count seeders. The first seeder figure of a new torrent may be lower until its first re-scan.
+- **Peers that answered before go first**: up to 60,000 addresses that completed a handshake (memory only, about 8 MB in all).
+- Analytics → Connections → Transport says what the attempts are spent on (new torrents, re-scans, after the metadata) and why
+  connections that opened gave no handshake.
+
+## 5.14.0 — 2026-12-27
+
+The admin panel uses the whole screen. Interface only: no data format, API or setting change.
+- **Sections in a bar at the top** instead of a column on the left; it stays in view while scrolling (on phones it is two rows of buttons).
+- **The whole width of the window** in Admin, whatever its size. Overview and AI moderation show their cards in two columns, Peers puts
+  the search beside the list on wide screens, Settings flows in as many columns as fit, and hidden torrents and search results are a
+  grid of cards.
+- **No sideways scrolling**: text wraps inside the tables, and where a table does not fit each row becomes a block of labelled values.
+- Settings: *Find a setting* filters by name, key, help or section; the help text is shown whole. The bar with *Save* follows the page only
+  while there is something to save (also in Trackers).
+- Fixed: every page without the search box in the header was a little wider than windows of about 1,000 px.
+
+## 5.13.1 — 2026-12-27
+
+- **A hide rule that ends its pass over the past torrents is saved at that moment.** It was saved only on shutdown and once a day,
+  so after a power cut or a forced stop a rule that had just ended could go through every torrent again. No data format change.
+
+## 5.13.0 — 2026-12-27
+
+Public figures count only what the public can see, and hide rules work through the past one at a time. No data format change.
+- **Every public figure counts only visible torrents**: `/api/stats`, `/api/history` and the Stats page (torrents, files, size, health,
+  categories, scans due, last 30 days) agree with what the search returns. Charts are drawn with the visible share of today, so a new
+  rule moves the whole line and leaves no step. Totals of activity (metadata downloaded, scans) are not kept per torrent: they are
+  given in proportion to the visible share. `/api/stats` no longer returns the blocked counters, the storage sizes nor the number of
+  indexed documents. The dead-torrent totals leave out hidden ones from now on.
+- **One rule at a time.** Several rules added or enabled together used to share the same pass; now they wait in the order they were
+  switched on, and the panel says which one is running and which ones wait. Each rule that has to read the file lists takes its own pass.
+- **A new torrent that matches a rule is hidden before it is stored as visible**; until now there was an instant between the two.
+  It stays stored, so pausing or deleting the rule shows it.
+- Admin → Hide rules marks an expression that was stopped for being too slow.
+- The Stats card of extensions counts torrents with files of each type (as the search filter does), not files.
+
+## 5.12.0 — 2026-12-27
+
+Hide rules no longer load the storage, and the panel answers at once. `hidden.json` becomes `hidden.bin` (read and converted at the
+first start, no pass needed; going back to an older version makes it work the rules out again).
+- **Adding, pausing or enabling a rule does not read the catalogue again.** Before, any change worked every active rule out again
+  over the file lists of all the torrents, at full speed and with the panel waiting. Now each rule keeps its own matches:
+  pausing, enabling again and deleting only change which ones count. New torrents are checked against every rule when they are
+  indexed (paused ones too).
+- **Past torrents are checked in the background**, newest first (`rulescan.py`): *Past torrents checked per second* (`rules_scan_rate`,
+  1,000; new section *Hide rules* of Admin → Settings, live; CLI `--rules-scan-rate`), down to half of it while the storage is busy and
+  never more than 40 % of one core. A million torrents take 17-33 minutes. Whole-word rules read only what the search index
+  has for those words; rules on names only read the names. The pass goes on where it was after a pause, a restart or a
+  compaction. The start no longer waits for it.
+- Admin → Hide rules shows how much of the past each rule has checked and the time left. *Preview* takes at most 1.5 s: on a big
+  catalogue it checks the newest torrents and estimates the rest. The *Hidden* list no longer locks the storage while it sorts.
+- **The public cannot tell that there are hidden torrents:** `/api/stats` no longer returns how many there are, and
+  `/api/torrent/<ih>/related` answers the same for a hidden torrent as for one that is not indexed.
+
+## 5.11.0 — 2026-12-27
+
+- `install.sh` no longer asks to back up `data/` before updating and makes no copy of it: the service runs in containers and
+  the backup is made at VM level. `TS_BACKUP` is gone (ignored if still set). A failed data conversion still leaves the service
+  stopped, but there is no copy to go back to other than the VM's. Copies made by older versions (`data.bak-<date>`) are not
+  touched. No data format change.
+
+## 5.10.1 — 2026-12-27
+
+- **Metadata probes get the peers of libtorrent nodes again.** Since 5.2 every get_peers asked for the DHT scrape (BEP 33,
+  `scrape=1`), and libtorrent answers it with the two Bloom filters *instead of* the peers. Metadata probes were left with the
+  peers of the other clients: "no peers" became their main failure, and `ask_origin` (5.10) got peers from 0.1 % of the nodes
+  asked. A metadata probe no longer asks for the filters; health re-scans still do (their DHT estimate is a measurement), so a
+  new torrent has its DHT estimate from its first re-scan. No setting, no data format change.
+
+## 5.10.0 — 2026-12-27
+
+Two changes to get metadata from more of the hashes probed. In production ~3 % of the metadata probes succeed and two of
+every three failures find no peers. Each has its own section in Admin → Settings (live). No data format change.
+- **Sampled hashes** (`ask_origin`, on): the DHT node whose BEP 51 sample listed a hash stores peers for it, but its address was
+  thrown away and the search started from scratch. It now travels with the hash, and the metadata probe's DHT search asks
+  that node at once, along with the closest nodes known. Counters `origin_asked`, `origin_gave` (it gave peers), `origin_only`
+  (no other node did), `metadata_ok_origin` (metadata downloaded from a peer it gave). CLI `--no-ask-origin`.
+- **Failed hashes** (`failed_retry_h`, 6 h; 0 = off): a failed hash was meant to rest 6 hours, but only the last 20,000 were kept, a
+  few minutes at ~3,000 failures per minute; the DHT then brought them back as new. They are now remembered in a fixed amount
+  of memory (`failmem.py`: Bloom filters by time slice, at most 7 MB, empty after a restart). An announce is always taken.
+  Counter `failed_skipped`. CLI `--failed-retry-h`.
+- Analytics → Connections: *Node that gave the hash* (DHT node card) and *Failed hashes not probed again* (probes card).
+
 ## 5.9.1 — 2026-12-23
 
 - History points in memory no longer store the traffic counters (`rxb`, `txb`) twice: 272 bytes per point instead of 288.

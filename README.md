@@ -53,7 +53,7 @@ metadata and PEX, batched tracker scrapes. One process per core, no libtorrent, 
 <td valign="top">
 
 ### 📈 Analytics for months
-Discovery, metadata success, scan coverage, network, CPU, memory and availability — persisted across restarts, from 15 minutes
+Discovery, metadata success, scan coverage, network and availability — persisted across restarts, from 15 minutes
 to 30 days, with charts you can switch to tables.
 
 </td>
@@ -203,14 +203,14 @@ missing, without changing the system.
 | Peer connections at once (`--connections-limit`) | suggested 3 × memory budget (MB), 3000 … 6000 × workers |
 | Worker processes (`--workers`) | `0` = auto: cores − 1 (1 with 1–2 cores, at most 8, ~150 MB of budget each) |
 | Admin password | random (printed at the end, stored in `/etc/torrent-search/env`, root only) |
-| Open firewall (ufw / firewalld, if active) · back up existing data | yes · yes |
+| Open firewall (ufw / firewalld, if active) | yes |
 
 It installs the packages (Debian/Ubuntu/Proxmox LXC, Fedora/RHEL), a virtualenv with the dependencies of `requirements.txt`
 (pure Python wheels: no compiled BitTorrent library since 5.0), writes `/etc/systemd/system/torrent-search.service`, runs the
 crawler engine's self-test on 127.0.0.1, starts the service and prints the URLs.
 **Running it again updates** the code and keeps the data; the current settings become the defaults.
 Unattended: `sudo ./install.sh --yes` (defaults, or environment variables `TS_DIR TS_DATA TS_USER TS_HOST TS_WEB_PORT
-TS_DHT_PORT TS_WORKERS TS_MAX_PROBES TS_CONNECTION_SPEED TS_CONNECTIONS_LIMIT TS_MEM_BUDGET TS_ADMIN_PASSWORD TS_FIREWALL TS_BACKUP`). `sudo ./install.sh --uninstall` removes the service
+TS_DHT_PORT TS_WORKERS TS_MAX_PROBES TS_CONNECTION_SPEED TS_CONNECTIONS_LIMIT TS_MEM_BUDGET TS_ADMIN_PASSWORD TS_FIREWALL`). `sudo ./install.sh --uninstall` removes the service
 and the code but keeps the data. **Cores** come from `nproc` limited by the cgroup CPU quota (Proxmox/Docker `cpu.max`); on an
 update the current values of the unit are kept and the summary says what is suggested for the cores now available (e.g. after
 going from 2 to 8 cores: `sudo env TS_MAX_PROBES=600 TS_CONNECTION_SPEED=300 ./install.sh --yes`). The service user (`TS_USER`, default `torrentsearch`) must be a lowercase name (letters, digits,
@@ -242,10 +242,10 @@ else). The version history is in `CHANGELOG.md` (it travels with the code but is
 <details>
 <summary><b>Upgrading (and rolling back)</b></summary>
 
-**The installer does everything:** `sudo ./install.sh` (or `--yes`) on an existing installation shows `Updating X -> Y`, offers a
-backup of `data/`, stops the service, copies the code, reinstalls/upgrades the Python dependencies, runs the engine self-test and then
+**The installer does everything:** `sudo ./install.sh` (or `--yes`) on an existing installation shows `Updating X -> Y`,
+stops the service, copies the code, reinstalls/upgrades the Python dependencies, runs the engine self-test and then
 **converts the data offline** with `tools.py upgrade` (as the service user) before starting it again. If the conversion fails it stops,
-prints the log and leaves the service stopped (the backup path is shown).
+prints the log and leaves the service stopped. **It does not back up `data/`** (since 5.11): take a snapshot or backup of the VM or container before updating.
 
 **A failed update does not leave the service down (4.9.1).** Before copying, the code being replaced is kept in `<dir>.prev` (e.g.
 `/opt/torrentcrawler.prev`, without data or virtualenv). If a step fails before the data conversion (dependencies, self-test…), the
@@ -333,7 +333,7 @@ Other directories: `--src DIR --dst DIR`.
 | `health.bin`, `health.strings` | Last 40 measurements + latest per-tracker breakdown: one 1 KiB slot per torrent updated in place (one 4 KiB page per measurement) |
 | `index/` | Search index (names, file names, extensions): immutable segments written sequentially, merged in the background. Safe to delete: it is rebuilt |
 | `hashes.json` + `hashes.jsonl` | Discovered infohashes: snapshot on shutdown + change log |
-| `hidden.json` | Torrents hidden by the admin rules (saved with the checkpoint so a restart does not rescan every file list) |
+| `hidden.bin` | What each hide rule matches and how far its check of the past torrents has gone (saved with the checkpoint and when a rule ends its check; `hidden.json` until 5.11) |
 | `stats.json`, `history_raw.jsonl`, `history_m5.jsonl` | Counters, running ranges of the last 30 days (`life.runs`) and history at 2 resolutions (10 s · 24 h, 5 min · 30 days). `history_h1.jsonl` (≤ 4.4) is deleted |
 | `nodes.json`, `blocklist.txt`, `hidden_rules.json`, `peers.jsonl` | As before (`peers.jsonl` holds IPs: personal data) |
 | `admin_secret.key` | Session signing key — never share or commit it |
@@ -377,6 +377,11 @@ Syntax (also on the site: **All operators** on the home page, or **Filters → S
 
 Ranking weighs name > files, rarity of each word (IDF), density, exact phrase and, slightly, the seeders **reached by connecting**.
 
+**Languages (5.16).** The web is in English and Spanish: the selector is in the header of every page. The first visit follows the
+browser's language and the choice is kept in that browser. The admin panel follows it too (5.17): settings,
+suggestions and errors included. To add or correct a translation, edit `static/i18n.js` (web) or `static/i18n-admin.js` (panel) and run
+`python tests/test_i18n.py`.
+
 **Interface (5.1).** One header on every page: the logo, *Search · Stats*, the search box (hidden on the home page, which has its own big one), a live pill (DHT nodes), auto-refresh and the light/dark switch. On wide screens the refine groups (category, health, size, extension, last scan) sit in a side rail next to the results; on phones they slide in from **Refine**. Every other option (size and file ranges, minimum seeders, age, where to search, sort, page size) is in the **Filters** drawer, next to the search syntax.
 
 Each result is a card: category icon, highlighted name, size · files · extensions · indexed · last scan ("overdue" in amber), its state, a health meter (seeders ✓ and leechers ✓ **reached by connecting**, with "trackers say N" when trackers claim more) and magnet / copy buttons. Opening a card shows the figures reached vs. claimed, every source and the matching files; open cards survive refreshes. The torrent page link is the name.
@@ -401,6 +406,7 @@ peak_seeders}`) and the page shows "Removed" with its dates and *Find similar*; 
 On any page press **Ctrl+Alt+A** (Mac: ⌃⌥A) to open a password prompt. On a phone (no keyboard shortcut) open the site's URL
 followed by **`/#admin`**: it shows the same prompt, or the panel straight away when the session is still open. Nothing on the
 pages advertises the panel. With the right password the **Admin** tab appears.
+Its sections are in a bar at the top and it uses the whole width of the window, from a phone to a wide monitor, without scrolling sideways (5.14).
 The password is checked **on the server** and yields a signed session cookie (HttpOnly, SameSite=Strict, 12 h); without it `/api/admin/*` returns 401.
 5 failed attempts per IP within 5 min → temporary lockout. Changing the password closes open sessions.
 
@@ -411,8 +417,11 @@ python app.py --admin-password 'something-long'      # works, but visible to any
 **The default is `admin`** and the log warns about it on every start. Behind a reverse proxy, serve the site over HTTPS (otherwise the
 password travels in clear text), and bind the app to `--host 127.0.0.1`.
 
-**Layout (5.1: "Control room").** A side navigation (a scrollable bar on phones): **Overview · Settings · Trackers · Hide rules · Hidden · Peers · AI moderation**; the last one opened is
+**Layout (5.1: "Control room").** A side navigation (a scrollable bar on phones): **Overview · System · Settings · Trackers · Hide rules · Hidden · Peers · AI moderation**; the last one opened is
 remembered and only the visible one is loaded and refreshed. Long explanations are folded under "How it works".
+
+**System (5.16).** CPU, program memory and crawler loop of the whole service, the same for each worker process, and their charts from
+15 minutes to 30 days. Only here: the public Stats page and API do not show them.
 
 **Overview: suggestions, forecast, scaling.** From the live figures and the last 24 h of history:
 - *Suggestions* with an **Apply** button (or "Apply all safe"): fewer probes when the CPU brake is on, the CPU is above 85 % or the memory
@@ -467,7 +476,11 @@ python tools.py settings clear-password --data DIR      # forget the panel's pas
 **Hiding searches.** A rule = term + scope (name / files / both) + mode (whole word · substring · regular expression), case- and accent-insensitive.
 Use "Preview" before applying it. Matches are **not deleted** (unlike `blocklist.txt`): they stay indexed and measured, but disappear from
 search, the front page, autocomplete, "Did you mean", "Similar torrents", the analytics top list and their public page (404).
-Rules also apply to what is indexed later. They can be paused or removed and the content comes back. The panel lists hidden torrents with
+Rules apply at once to what is indexed from then on; the torrents indexed before are checked in the background, newest first (5.12: at most
+*Past torrents checked per second*, Admin → Settings → *Hide rules*, 1,000, less while the storage is busy; CLI `--rules-scan-rate`), and
+the panel shows the progress and the time left. Several rules changed together are checked one at a time, in the order they were
+switched on (5.13). A new torrent is checked before it becomes visible, and every public figure (search, Stats, `/api/stats`,
+`/api/history`) counts only visible torrents. Rules can be paused or removed and the content comes back at once. The panel lists hidden torrents with
 **why** (which rule, and whether it matched the name or which files, highlighted).
 
 **Peers and seeders.** While probing each torrent the crawler records the IPs of its swarm: connected ones (with port, client and whether it
@@ -595,7 +608,8 @@ Fixes behind the "fake-looking" figures:
 **A health scan** is a probe of up to 20 s (`refresh_window`) that never announces us in the DHT:
 1. only with *Ask trackers in every scan* on (`probe_trackers`, off by default since 5.2): it asks **every configured tracker for a scrape** (what each one
    *claims*: seeders/leechers) and UDP trackers for peers (announce, then `stopped`);
-2. it **looks the swarm up in the DHT** (`get_peers` with `scrape=1`): addresses of peers and the BEP 33 estimate of the swarm;
+2. it **looks the swarm up in the DHT** (`get_peers`): addresses of peers and, in health re-scans (`scrape=1`), the BEP 33 estimate of the swarm (metadata
+   probes do not ask for it: libtorrent nodes answer it instead of the peers);
 3. it **connects** to those peers, to the ones that announced it or seeded it in the last 24 h (`known_connects`) and to the ones
    connected peers tell it about (PEX, 5.0), over uTP or TCP, and counts who accepts: a complete bitfield (checked against the
    torrent's number of pieces) or have_all = seeder ✓, the rest = leecher ✓.
@@ -646,7 +660,7 @@ connections would pose as a peer with no data in other people's swarms: never do
 core: since 4.8 the crawler runs as several **worker processes** (see Multi-core). The installer suggests values from the cores, the memory
 budget and the workers. CPU is measured (`live.cpu` = % of one core, `cpu_pct` = % of the
 cores available, `cpu_cores` from affinity and the cgroup quota, `loop_ms` = crawler loop work per iteration; history points `cpu`,
-`cpu_cores`, `loop_ms`; KPI and charts in Analytics → System). **CPU brake**: if the crawler loop works > 500 ms per iteration for a
+`cpu_cores`, `loop_ms`; shown in Admin → System since 5.16). **CPU brake**: if the crawler loop works > 500 ms per iteration for a
 minute, probes drop by 25 % steps (down to 25 %), like the memory guard; < 200 ms for a minute brings them back (`live.cpu_brake`).
 
 </details>
@@ -792,6 +806,12 @@ Knobs that DO increase the load — use them deliberately:
 - **get_peers hashes (5.6, `getpeers_share`, 1 = no limit).** Hashes seen only in someone's get_peers query rarely get metadata
   (~2 % in production, ~8 % for BEP 51 samples); at most this share of the last 1000 metadata probes takes them, the rest of the
   slots go to the other queues or to re-scans (`getpeers_held`).
+- **Sampled hashes (5.10, Admin → Settings → *Sampled hashes*, `ask_origin`, on).** The DHT node whose BEP 51 sample listed a hash
+  stores peers for it: the metadata probe asks it at once, along with the closest nodes. Counters `origin_asked`, `origin_gave`,
+  `origin_only`, `metadata_ok_origin` (Analytics → *Connections* → *DHT node*). CLI `--no-ask-origin`.
+- **Failed hashes (5.10, Admin → Settings → *Failed hashes*, `failed_retry_h`, 6 h, 0-24).** A hash that gave no metadata is not
+  probed again for this long unless someone announces it (≤ 7 MB, memory only; 0 = only the last 20,000 failed ones wait).
+  Counter `failed_skipped`. CLI `--failed-retry-h`.
 - Connecting directly to whoever announces (`connect_peer`) adds at most ~1 connection per announce with IP:port (~2/s in production).
 
 In `/api/stats` → `live`: `incoming_connections` (if it stays at 0, the port is not open on the router), `connection_attempts` and
@@ -834,7 +854,7 @@ main process: data store (single writer) · web · batch scrape · memory guard 
   process of ≤ 4.7. In the panel: Settings → Crawler → Worker processes (applied on restart).
 - **Ports**: worker *i* listens on `--dht-port` + *i* (UDP for the DHT and uTP, TCP for peers). `install.sh` checks the whole range is free,
   opens it in ufw/firewalld and tells which range to forward. Analytics → System → **Crawler processes** shows each worker's port, state,
-  DHT nodes, probes, CPU, loop, traffic, incoming connections and memory; history gauges `workers`, `dispatch_ms`.
+  DHT nodes, probes, traffic and incoming connections; Admin → System adds its CPU, loop and memory; history gauges `workers`, `dispatch_ms`.
 
 </details>
 <details>
@@ -891,6 +911,10 @@ it did better once uTP and PEX were added here).
   answer, and the same dead nodes keep coming back in other nodes' answers. A node that let a query time out is skipped by every
   lookup for `dht_bad_min` minutes (15; 0 = off) without a packet sent; any answer from it forgets it at once. `dht_bad_max`
   (200 000 in total, split among the workers, ~120 B each). CLI `--dht-bad-min`, `--dht-bad-max`.
+- **More from each connection (5.15, live).** `lookup_resume` (on; *DHT lookups*): a search stopped by `lookup_enough` is paused, and goes
+  on with the remaining close nodes only when none of its peers gave the metadata. `after_meta_conns` (5; *After the metadata*; 100 = no
+  limit): new connections a metadata probe may open once it has the metadata. Addresses that completed a handshake are tried first. CLI
+  `--no-lookup-resume`, `--after-meta-conns`.
 - **DHT lookups (5.8, Admin → Settings → *DHT lookups*, live).** `lookup_enough` (3; 0 = off): a metadata probe's DHT search ends
   once that many nodes answered with peers (the closest nodes store the same announcements); a second search still comes when every
   peer was tried (`fetch_lookups`). Health re-scans always ask every close node. CLI `--lookup-enough`. Analytics → Connections →
@@ -918,7 +942,7 @@ it did better once uTP and PEX were added here).
 <details>
 <summary><b>Memory (4.4): built to run for a year in a small container</b></summary>
 
-Program memory (what the process itself holds: `rss_anon_mb` in Analytics / `/api/stats` → `memory`) **does not grow
+Program memory (what the process itself holds: `rss_anon_mb` in Admin → System / `/api/admin/system` → `memory`) **does not grow
 with the catalogue**:
 
 - **Columns mapped, not loaded.** The hot fields of every torrent (~100 B: size, seeders, dates, flags…) and the
@@ -949,8 +973,8 @@ with the catalogue**:
 | ≥ 75 % | high | half the probes and connections, index delta written to disk, pending queues to ¼, peers to ½, caches dropped |
 | ≥ 90 % | critical | no new probes (running ones finish), ¼ of the connections, queues to 200, peers to ¼, a checkpoint |
 
-It steps down only below 65 % / 80 %. The level and the budget are shown in Analytics ("Program memory") and in
-`/api/stats` → `memory.guard`; transitions are logged (`memory high: program … MB of a … MB budget`).
+It steps down only below 65 % / 80 %. The level and the budget are shown in Admin → System ("Program memory") and in
+`/api/admin/system` → `memory.guard`; transitions are logged (`memory high: program … MB of a … MB budget`).
 
 **systemd limits** (written by `install.sh`, see `deploy/torrent-search.service`): `MemoryHigh` = 2 × budget (above it
 the kernel reclaims this service's file cache first, so the rest of the container is never starved) and `MemoryMax` =
@@ -969,7 +993,7 @@ never written back to `state.bin` by the kernel (that would rewrite pages all da
 <details>
 <summary><b>Memory over the long run (4.10): flat, and when to add RAM</b></summary>
 
-With worker processes, memory is the **whole service**: main process + every worker. "Program memory" in Analytics shows that
+With worker processes, memory is the **whole service**: main process + every worker. "Program memory" in Admin → System shows that
 total (what the memory guard counts) with its parts: main, workers, file cache and the hard limit. Nothing in this program
 should grow with time:
 
@@ -982,7 +1006,7 @@ should grow with time:
 - **Workers give memory back** (garbage collection + malloc trim) every minute (4.10.1) and at once when the guard is at
   high/critical; what the trims gave back is shown (`trim_freed_mb`): if memory stops growing with it, it was malloc's
   free memory, not a leak.
-- **Growth is measured, not guessed** (4.10.1). Analytics → Crawler processes shows each worker's growth over the last hour
+- **Growth is measured, not guessed** (4.10.1). Admin → System → Crawler processes shows each worker's growth over the last hour
   (**MB/h**, from 10 min after it started) and, on hovering its memory, the sizes of its structures (DHT nodes, stored
   peers, probes, uTP connections, queues — counts only). "Program memory" adds the workers' total MB/h
   and the **KB kept per finished probe**: once warmed up both should be ~0; a steady positive value is a leak, and the
@@ -1038,10 +1062,12 @@ See `deploy/torrent-search.service` (or the minimal unit of your install: `Worki
 ```bash
 python tests/test_stats.py             # HyperLogLog, history tiers, stats.json migration, last-30-days window
 python tests/test_search.py            # search engine, journal, compaction, health, on-disk category compatibility
+python tests/test_rulescan.py          # hide rules in the background: steps, pause, restart, compaction, pace, preview
 python tests/test_admin.py             # hide rules, peers, admin API (login, public 404, peer search)
 python tests/test_packing.py           # compact in-memory representations
 python tests/test_verify.py            # verify.py verdicts
 python tests/test_migrate_es.py        # importing Spanish-format data, undo, --to-legacy
+python tests/test_i18n.py              # every text of the web and the panel has its Spanish translation
 python tests/test_memory.py            # cold data on disk, history split, compaction with concurrent writes, file index, packed peers
 python tests/test_lowmem.py            # mapped columns, checkpoint adoption, 4.3 checkpoints, memory guard, packed history
 python tests/test_tools_upgrade.py     # tools.py upgrade on 4.4 data: confirmed figures, 30-day uptime, idempotent
