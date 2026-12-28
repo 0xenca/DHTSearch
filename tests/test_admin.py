@@ -135,6 +135,16 @@ assert not os.path.exists(os.path.join(A.app.static_folder, "CHANGELOG.md"))
 lf = sj["analytics"]["life"]
 assert {"availability_30d", "uptime_30d", "window_30d", "downtimes_30d"} <= set(lf) and 0 <= lf["availability_30d"] <= 100, lf
 print("version in /api/version and /api/stats (number only):", __version__, "OK")
+# 5.16: CPU and memory (of the service and of each worker) are for the administrator only
+LOAD = {"cpu": 50, "mem_mb": 100, "loop_ms": 3, "cpu_brake": 1}
+A.STATE["crawler"] = type("Fake", (), {"snapshot": lambda self: {"dht_nodes": 7, **LOAD, "workers": [{"port": 1, **LOAD, "diag": {"x": 1}}]}})()
+st2.record_point({"t": int(time.time()), "torrents": 1, "cpu": 50, "mem_mb": 100, "loop_ms": 3})
+lv = c.get("/api/stats").json
+assert lv["live"] == {"dht_nodes": 7, "workers": [{"port": 1}]} and "memory" not in lv, lv["live"]
+pts = c.get("/api/history").json
+assert pts and not {"cpu", "mem_mb", "loop_ms", "cpu_cores", "dispatch_ms"} & {k for p in pts for k in p}, pts
+assert c.get("/api/admin/system").status_code == 401
+print("CPU and memory only in /api/admin/system, with a session: OK")
 # the torrent page shows 30 days of health history at most
 _pub = next(ih for ih in st2.torrents.keys() if not st2.is_hidden(ih))
 _now = int(time.time())
@@ -167,6 +177,8 @@ assert nr["rule"]["count"] == 1 and H(1) in st2.hidden
 assert H(1) not in {x["ih"] for x in c.get("/api/search?q=ubuntu").json["results"]}
 hl = c.get("/api/admin/hidden?rule=" + nr["rule"]["id"]).json
 assert hl["total"] == 1 and hl["results"][0]["matches"][0]["in_name"]
+sy = c.get("/api/admin/system").json
+assert sy["live"]["cpu"] == 50 and sy["live"]["workers"][0]["mem_mb"] == 100 and sy["memory"]["rss_mb"] > 0 and sy["history"][-1]["cpu"] == 50, sy
 pr = c.get("/api/admin/peers").json
 ips = {x["ip"]: x for x in pr["results"]}
 assert "203.0.113.5" in ips and ips["203.0.113.5"]["elsewhere"] == 0        # H(1) is now hidden too

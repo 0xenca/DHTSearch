@@ -53,7 +53,7 @@ metadata and PEX, batched tracker scrapes. One process per core, no libtorrent, 
 <td valign="top">
 
 ### 📈 Analytics for months
-Discovery, metadata success, scan coverage, network, CPU, memory and availability — persisted across restarts, from 15 minutes
+Discovery, metadata success, scan coverage, network and availability — persisted across restarts, from 15 minutes
 to 30 days, with charts you can switch to tables.
 
 </td>
@@ -377,6 +377,10 @@ Syntax (also on the site: **All operators** on the home page, or **Filters → S
 
 Ranking weighs name > files, rarity of each word (IDF), density, exact phrase and, slightly, the seeders **reached by connecting**.
 
+**Languages (5.16).** The web is in English and Spanish: the selector is in the header of every page. The first visit follows the
+browser's language and the choice is kept in that browser. The admin panel is in English. To add or correct a translation, edit
+`static/i18n.js` and run `python tests/test_i18n.py`.
+
 **Interface (5.1).** One header on every page: the logo, *Search · Stats*, the search box (hidden on the home page, which has its own big one), a live pill (DHT nodes), auto-refresh and the light/dark switch. On wide screens the refine groups (category, health, size, extension, last scan) sit in a side rail next to the results; on phones they slide in from **Refine**. Every other option (size and file ranges, minimum seeders, age, where to search, sort, page size) is in the **Filters** drawer, next to the search syntax.
 
 Each result is a card: category icon, highlighted name, size · files · extensions · indexed · last scan ("overdue" in amber), its state, a health meter (seeders ✓ and leechers ✓ **reached by connecting**, with "trackers say N" when trackers claim more) and magnet / copy buttons. Opening a card shows the figures reached vs. claimed, every source and the matching files; open cards survive refreshes. The torrent page link is the name.
@@ -412,8 +416,11 @@ python app.py --admin-password 'something-long'      # works, but visible to any
 **The default is `admin`** and the log warns about it on every start. Behind a reverse proxy, serve the site over HTTPS (otherwise the
 password travels in clear text), and bind the app to `--host 127.0.0.1`.
 
-**Layout (5.1: "Control room").** A side navigation (a scrollable bar on phones): **Overview · Settings · Trackers · Hide rules · Hidden · Peers · AI moderation**; the last one opened is
+**Layout (5.1: "Control room").** A side navigation (a scrollable bar on phones): **Overview · System · Settings · Trackers · Hide rules · Hidden · Peers · AI moderation**; the last one opened is
 remembered and only the visible one is loaded and refreshed. Long explanations are folded under "How it works".
+
+**System (5.16).** CPU, program memory and crawler loop of the whole service, the same for each worker process, and their charts from
+15 minutes to 30 days. Only here: the public Stats page and API do not show them.
 
 **Overview: suggestions, forecast, scaling.** From the live figures and the last 24 h of history:
 - *Suggestions* with an **Apply** button (or "Apply all safe"): fewer probes when the CPU brake is on, the CPU is above 85 % or the memory
@@ -652,7 +659,7 @@ connections would pose as a peer with no data in other people's swarms: never do
 core: since 4.8 the crawler runs as several **worker processes** (see Multi-core). The installer suggests values from the cores, the memory
 budget and the workers. CPU is measured (`live.cpu` = % of one core, `cpu_pct` = % of the
 cores available, `cpu_cores` from affinity and the cgroup quota, `loop_ms` = crawler loop work per iteration; history points `cpu`,
-`cpu_cores`, `loop_ms`; KPI and charts in Analytics → System). **CPU brake**: if the crawler loop works > 500 ms per iteration for a
+`cpu_cores`, `loop_ms`; shown in Admin → System since 5.16). **CPU brake**: if the crawler loop works > 500 ms per iteration for a
 minute, probes drop by 25 % steps (down to 25 %), like the memory guard; < 200 ms for a minute brings them back (`live.cpu_brake`).
 
 </details>
@@ -846,7 +853,7 @@ main process: data store (single writer) · web · batch scrape · memory guard 
   process of ≤ 4.7. In the panel: Settings → Crawler → Worker processes (applied on restart).
 - **Ports**: worker *i* listens on `--dht-port` + *i* (UDP for the DHT and uTP, TCP for peers). `install.sh` checks the whole range is free,
   opens it in ufw/firewalld and tells which range to forward. Analytics → System → **Crawler processes** shows each worker's port, state,
-  DHT nodes, probes, CPU, loop, traffic, incoming connections and memory; history gauges `workers`, `dispatch_ms`.
+  DHT nodes, probes, traffic and incoming connections; Admin → System adds its CPU, loop and memory; history gauges `workers`, `dispatch_ms`.
 
 </details>
 <details>
@@ -934,7 +941,7 @@ it did better once uTP and PEX were added here).
 <details>
 <summary><b>Memory (4.4): built to run for a year in a small container</b></summary>
 
-Program memory (what the process itself holds: `rss_anon_mb` in Analytics / `/api/stats` → `memory`) **does not grow
+Program memory (what the process itself holds: `rss_anon_mb` in Admin → System / `/api/admin/system` → `memory`) **does not grow
 with the catalogue**:
 
 - **Columns mapped, not loaded.** The hot fields of every torrent (~100 B: size, seeders, dates, flags…) and the
@@ -965,8 +972,8 @@ with the catalogue**:
 | ≥ 75 % | high | half the probes and connections, index delta written to disk, pending queues to ¼, peers to ½, caches dropped |
 | ≥ 90 % | critical | no new probes (running ones finish), ¼ of the connections, queues to 200, peers to ¼, a checkpoint |
 
-It steps down only below 65 % / 80 %. The level and the budget are shown in Analytics ("Program memory") and in
-`/api/stats` → `memory.guard`; transitions are logged (`memory high: program … MB of a … MB budget`).
+It steps down only below 65 % / 80 %. The level and the budget are shown in Admin → System ("Program memory") and in
+`/api/admin/system` → `memory.guard`; transitions are logged (`memory high: program … MB of a … MB budget`).
 
 **systemd limits** (written by `install.sh`, see `deploy/torrent-search.service`): `MemoryHigh` = 2 × budget (above it
 the kernel reclaims this service's file cache first, so the rest of the container is never starved) and `MemoryMax` =
@@ -985,7 +992,7 @@ never written back to `state.bin` by the kernel (that would rewrite pages all da
 <details>
 <summary><b>Memory over the long run (4.10): flat, and when to add RAM</b></summary>
 
-With worker processes, memory is the **whole service**: main process + every worker. "Program memory" in Analytics shows that
+With worker processes, memory is the **whole service**: main process + every worker. "Program memory" in Admin → System shows that
 total (what the memory guard counts) with its parts: main, workers, file cache and the hard limit. Nothing in this program
 should grow with time:
 
@@ -998,7 +1005,7 @@ should grow with time:
 - **Workers give memory back** (garbage collection + malloc trim) every minute (4.10.1) and at once when the guard is at
   high/critical; what the trims gave back is shown (`trim_freed_mb`): if memory stops growing with it, it was malloc's
   free memory, not a leak.
-- **Growth is measured, not guessed** (4.10.1). Analytics → Crawler processes shows each worker's growth over the last hour
+- **Growth is measured, not guessed** (4.10.1). Admin → System → Crawler processes shows each worker's growth over the last hour
   (**MB/h**, from 10 min after it started) and, on hovering its memory, the sizes of its structures (DHT nodes, stored
   peers, probes, uTP connections, queues — counts only). "Program memory" adds the workers' total MB/h
   and the **KB kept per finished probe**: once warmed up both should be ~0; a steady positive value is a leak, and the
@@ -1059,6 +1066,7 @@ python tests/test_admin.py             # hide rules, peers, admin API (login, pu
 python tests/test_packing.py           # compact in-memory representations
 python tests/test_verify.py            # verify.py verdicts
 python tests/test_migrate_es.py        # importing Spanish-format data, undo, --to-legacy
+python tests/test_i18n.py              # every text of the web has its Spanish translation
 python tests/test_memory.py            # cold data on disk, history split, compaction with concurrent writes, file index, packed peers
 python tests/test_lowmem.py            # mapped columns, checkpoint adoption, 4.3 checkpoints, memory guard, packed history
 python tests/test_tools_upgrade.py     # tools.py upgrade on 4.4 data: confirmed figures, 30-day uptime, idempotent

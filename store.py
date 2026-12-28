@@ -71,6 +71,8 @@ CHECKPOINT_EVERY = 24 * 3600     # columns written to state.bin at most once a d
 CHECKPOINT_WAL_BYTES = 64 << 20  # …or when the health WAL reaches this size
 LIGHT_MIN_AGE = 6 * 3600         # batch scrape (scraper.py): a torrent's tracker figures are re-asked at most this often
 PRESCRAPE_LOOK = 1000            # newest hashes of a queue looked at for pre-scraping (older ones are stale anyway)
+WEB_FIGURES_S = 60             # 5.16: oldest figures the web may be given (the crawler's history point renews them every 10 s)
+TOP_SEEDED = 30                # most seeded torrents in analytics (Stats shows 8, the home page the first 8 fit for it)
 SCAN_CHUNK = 262_144             # rows per step of the whole-catalogue passes (refresh schedule, analytics): bounded
                                  # temporary memory (~15 MB) whatever the size of the catalogue
 FORCED_MAX = 1000                # refreshes requested from the admin panel, pending at most
@@ -405,6 +407,9 @@ class Store:
         self.purge_dead_days = PURGE_DEAD_DAYS                # setting purge_dead_days (0 = never)
         self._last_dead_purge = time.time() - PURGE_EVERY + PURGE_FIRST
         self._analytics_cache = (0, None)
+        self._web_figures = (0, None)                        # the last analytics(), for the web: see _web_analytics
+        self._web_gen = 0
+        self._analytics_lock = threading.Lock()
         self._due_cache, self._due_at, self._due_next = [], 0.0, 0.0
         self._due_out = {}                                  # doc -> when its re-scan was handed out (until the result)
         self.rescan_batch, self.rescan_refill_s = RESCAN_BATCH, RESCAN_REFILL_S
@@ -1351,8 +1356,13 @@ class Store:
         key[boost] += 1.0
         return key
 
-    def _invalidate(self):
+    def _invalidate(self, new=False):
+        """Search / analytics caches. new = only a new torrent came in (several per second): the web may go on with the figures
+        it had. Any other change (deleted, hidden, shown again) drops them too: nothing hidden may stay in them."""
         self._analytics_cache = (0, None)
+        if not new:
+            self._web_gen += 1
+            self._web_figures = (0, None)
         self.__dict__.pop("_qcache", None)
 
     # ================================================================== torrents
@@ -1414,7 +1424,7 @@ class Store:
             self.counters["torrents_indexed"] += 1
             if self.graves.segs and self.graves.get(ih) is not None:
                 self.counters["revived"] += 1            # purged as dead, and back (its tombstone stays)
-            self._invalidate()
+            self._invalidate(new=True)
         with self._ix_cond:
             self._ix_cond.notify()
         return True
@@ -2045,10 +2055,16 @@ class Store:
     def analytics(self):
         """Figures of the VISIBLE catalogue, plus "all" (hidden torrents included: advisor, history points). The public gets
         them through public_analytics()."""
-        now = time.time()
-        cached_at, cached = self._analytics_cache
-        if cached and now - cached_at < 8:
-            return cached
+        with self._analytics_lock:                       # one pass at a time: whoever waited gets the same figures
+            now = time.time()
+            cached_at, cached = self._analytics_cache
+            if cached and now - cached_at < 8:
+                return cached
+            return self._analytics(now)
+
+    def _analytics(self, now):
+        """The pass over the whole catalogue (seconds with millions of torrents)."""
+        gen = self._web_gen
         with self.lock:
             st_count = Counter(h.get("status") for h in self.hashes.values())
             n = self.cols.n
@@ -2119,7 +2135,7 @@ class Store:
             cand = live[C["cseeds"][live] > 0]
             if len(cand):
                 cs = C["cseeds"][cand].astype(np.int64)
-                k = np.argsort(-cs, kind="stable")[:8]
+                k = np.argsort(-cs, kind="stable")[:TOP_SEEDED]
                 top_d, top_s = np.concatenate((top_d, cand[k])), np.concatenate((top_s, cs[k]))
             del live, ver, sd, sdv, age, size, cat, cand, ex
         bits = np.arange(1 << 16)
@@ -2134,7 +2150,7 @@ class Store:
                          ("verified", int((C["src"][hid] == _SCRAPE).sum())), ("overdue", int(((due <= now) & (ck != 0)).sum())),
                          ("demand_per_h", float((3600.0 / np.maximum(iv, 1)).sum())), ("scans_24h", int((ck >= now - 86400).sum()))):
                 whole[k] += v
-        top = top_d[np.argsort(-top_s, kind="stable")[:8]].tolist()
+        top = top_d[np.argsort(-top_s, kind="stable")[:TOP_SEEDED]].tolist()
         c = self.counters
         data = {
             "all": whole,
@@ -2183,7 +2199,14 @@ class Store:
         data["file_index"] = {"backlog": max(self.cols.n - self.index.indexed_upto(), 0),
                               "bytes": self.index.stats()["bytes"]}
         self._analytics_cache = (now, data)
+        if gen == self._web_gen:                             # else something was hidden or deleted meanwhile
+            self._web_figures = (now, data)
         return data
+
+    def _web_analytics(self):
+        """analytics() for the web, without waiting for a pass: the figures of the last one, WEB_FIGURES_S old at most."""
+        at, data = self._web_figures
+        return data if data is not None and time.time() - at < WEB_FIGURES_S else self.analytics()
 
     def record_point(self, point: dict):
         self.stats.record_point(point)
@@ -2195,7 +2218,7 @@ class Store:
     def public_analytics(self):
         """analytics() for the web. What the crawler counted without knowing what is hidden (downloads, scans) is given in
         proportion to the visible part of the catalogue, or it would not add up with the torrents shown."""
-        a = self.analytics()
+        a = self._web_analytics()
         r = a["torrents"] / max(a["all"]["torrents"], 1)
         w, ck = a["window"], a["checks"]
         out = {k: v for k, v in a.items() if k != "all"}
@@ -2208,7 +2231,7 @@ class Store:
     def public_history(self, seconds=3600):
         """History points for the web. They are stored with the whole catalogue and given in proportion to its visible part
         NOW: a new hide rule moves the entire curve instead of leaving a step in it."""
-        a = self.analytics()
+        a = self._web_analytics()
         r = {k: a[k] / max(a["all"][k], 1) for k in ("torrents", "files")}
         r["verified"] = a["health_verified"] / max(a["all"]["verified"], 1)
         r["overdue"] = a["checks"]["coverage"]["overdue"] / max(a["all"]["overdue"], 1)

@@ -2,6 +2,24 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 5.16.0 — 2026-12-28
+
+The web in Spanish too, faster figures, and CPU/memory only for the administrator. No data format or setting change.
+- **English and Spanish**, with a language selector in the header of every page. The first visit follows the browser's language and the
+  choice is remembered. The admin panel stays in English.
+- **CPU and memory moved from Stats to Admin → System**, for the whole service and for each worker process, with their charts.
+  `/api/stats` and `/api/history` no longer return them (nor `memory`): `GET /api/admin/system` does, with the admin session.
+- **Fixed: some searches failed with a 500 error** when a torrent was indexed at that very moment (the index was read while it changed).
+- **Home and Stats no longer wait for the figures.** Every new torrent threw them away, so each visit counted the whole catalogue
+  again. The web now serves figures up to 60 s old, and one calculation is shared by everybody asking at once. Hiding or deleting
+  something still drops them at that moment.
+- **Search says what it is doing**: "Searching for …" with the previous results dimmed, and when it fails, whether it was the server or
+  the connection, with a *Try again* button.
+- **Torrent page**: when the last scan reached nobody and the figures are from an earlier one, it says so and from when. On phones the
+  health chart is readable and the sources table shows every column.
+- **Home page**: the search text starts at the left, and *Most seeded* / *Just indexed* leave out titles with adult words (only there;
+  the search still finds them).
+
 ## 5.15.0 — 2026-12-28
 
 More metadata from the same connections. No data format change; both settings are live.

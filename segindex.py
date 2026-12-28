@@ -54,15 +54,12 @@ class Segment:
             m = json.load(f)
         self.ntok, self.npost, self.lo, self.hi = m["ntok"], m["npost"], m["lo"], m["hi"]
         self.paths = [base + "." + e for e in _EXTS]
-        self._mm = []
 
         def mm(ext):
             with open(base + "." + ext, "rb") as f:
                 if os.fstat(f.fileno()).st_size == 0:
                     return b""
-                m_ = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-                self._mm.append(m_)
-                return m_
+                return mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         self.blob = mm("blob")
         self.toff = np.frombuffer(mm("toff"), np.uint32) if self.ntok else _EMPTY
         self.poff = np.frombuffer(mm("poff"), np.uint32) if self.ntok else _EMPTY
@@ -113,16 +110,6 @@ class Segment:
             b, q = int(toff[i]), int(poff[i])
             yield blob[a:b], post[p:q]
             a, p = b, q
-
-    def close(self):
-        self.toff = self.poff = self.post = _EMPTY
-        self.blob = b""
-        for m in self._mm:
-            try:
-                m.close()
-            except BufferError:              # a reader still holds a view: the GC closes it later
-                pass
-        self._mm = []
 
 
 class _Writer:
@@ -355,7 +342,8 @@ class SegIndex:
                     os.remove(p)
                 except OSError:
                     pass
-            s.close()
+        # Not closed here (5.16): a search that took its snapshot before may still be reading them. Their memory maps (and the
+        # disk of the files removed) go with the last reference.
         return seg
 
     def _run(self):
@@ -455,8 +443,9 @@ class SegIndex:
             ntok += b - a
         for dl in (frozen, delta):
             if dl:
-                for k, a in dl.items():
+                for k in list(dl):                   # a copy: add_doc() puts new words in the live delta meanwhile
                     if k.startswith(prefix):
+                        a = dl[k]
                         parts.append(np.frombuffer(a.tobytes(), np.uint32))
         if not parts:
             return _EMPTY
@@ -473,9 +462,9 @@ class SegIndex:
                 out[k] = out.get(k, 0) + s.count_at(i)
         for dl in (frozen, delta):
             if dl:
-                for k, a in dl.items():
+                for k in list(dl):                   # see prefix_postings
                     if k.startswith(prefix):
-                        out[k] = out.get(k, 0) + len(a)
+                        out[k] = out.get(k, 0) + len(dl[k])
         return out
 
     def stats(self):

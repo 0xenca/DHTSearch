@@ -226,4 +226,38 @@ stc2.close()
 assert open(dc + "/blocklist.txt", encoding="utf-8").read() == _store.BLOCKLIST_HEADER + "badword\n"
 stc3 = Store(dc); assert stc3.get("c0" * 20)["claimed_seeders"] == 7 and stc3.load_info["how"].startswith("checkpoint"); stc3.close()
 print("3.x journal with Spanish categories converted once: OK")
+# 5.16: searching while torrents are being indexed (it failed with "dictionary changed size during iteration")
+import segindex, threading
+_flush, segindex.FLUSH_POSTINGS = segindex.FLUSH_POSTINGS, 20000
+ix, going, errs, reads = segindex.SegIndex(tempfile.mkdtemp(), background=True), [True], [], [0]
+
+
+def _write():
+    d = 0
+    while going:
+        ix.add_doc(d, [b"nthe%d" % (d * 7 + i) for i in range(12)] + [b"nthe"])
+        d += 1
+
+
+def _read():
+    while going:
+        try:
+            ix.prefix_postings(b"nthe"), ix.keys_with_prefix(b"nthe"), ix.postings(b"nthe"), ix.count(b"nthe")
+            reads[0] += 1
+        except Exception as e:
+            errs.append(repr(e))
+
+
+_sw = sys.getswitchinterval()
+sys.setswitchinterval(1e-4)
+ts = [threading.Thread(target=f) for f in (_write, _read, _read)]
+[t.start() for t in ts]
+time.sleep(5)
+going.clear()
+[t.join() for t in ts]
+sys.setswitchinterval(_sw)
+segindex.FLUSH_POSTINGS = _flush
+ix.close(flush=False)
+assert reads[0] and not errs, (reads, len(errs), errs[:3])
+print("searches while indexing (delta growing, segments merging): OK")
 print("ALL OK (search/store)")

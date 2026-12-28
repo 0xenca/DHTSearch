@@ -90,17 +90,39 @@ def api_related(ih):
     return jsonify(STATE["store"].related(ih))
 
 
+# 5.16: CPU and memory of the service and of each worker are for the administrator (Admin -> System), not for the public
+_LOAD_LIVE = {"cpu", "cpu_pct", "cpu_cores", "cpu_brake", "cpu_balance", "loop_ms", "dispatch_ms", "mem_mb", "memory_level", "diag",
+              "workers_mb_h", "kb_per_probe", "trim_freed_mb", "worker_cap_mb"}
+_LOAD_WORKER = {"cpu", "cpu_brake", "loop_ms", "mem_mb", "cap_mb", "mb_h", "recycles", "finished", "diag", "pid"}
+_LOAD_HISTORY = ("cpu", "cpu_cores", "loop_ms", "dispatch_ms", "mem_mb")
+
+
+def _live():
+    c = STATE["crawler"]
+    return c.snapshot() if c else {}
+
+
 @app.get("/api/stats")
 def api_stats():
-    c = STATE["crawler"]
+    lv = {k: v for k, v in _live().items() if k not in _LOAD_LIVE}
+    lv["workers"] = [{k: v for k, v in w.items() if k not in _LOAD_WORKER} for w in lv.get("workers") or []]
     return jsonify({
         "version": __version__,
         "mode": STATE["mode"],
         "uptime": int(time.time() - STATE["started"]),
-        "live": c.snapshot() if c else {},
+        "live": lv,
         "analytics": STATE["store"].public_analytics(),
+    })
+
+
+@admin.bp.get("/system")                            # /api/admin/system: only with a session (admin._guard)
+def api_admin_system():
+    hist = STATE["store"].get_history(_seconds())
+    return jsonify({
+        "live": _live(),
         "memory": dict(process_memory(), guard=STATE["guard"].info() if STATE.get("guard") else None,
                        workers_mb=_workers_mb(), **_workers_trend()),
+        "history": [{k: p[k] for k in ("t", *_LOAD_HISTORY) if k in p} for p in hist],
     })
 
 
@@ -124,13 +146,16 @@ def _workers_trend():
     return {k: lv.get(k) for k in ("workers_mb_h", "kb_per_probe", "trim_freed_mb")}
 
 
+def _seconds():
+    try:
+        return int(request.args.get("seconds", 3600))
+    except ValueError:
+        return 3600
+
+
 @app.get("/api/history")
 def api_history():
-    try:
-        secs = int(request.args.get("seconds", 3600))
-    except ValueError:
-        secs = 3600
-    return jsonify(STATE["store"].public_history(secs))
+    return jsonify([{k: v for k, v in p.items() if k not in _LOAD_HISTORY} for p in STATE["store"].public_history(_seconds())])
 
 
 @app.get("/api/categories")

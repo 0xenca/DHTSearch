@@ -102,6 +102,15 @@ pt = st.public_history(60)[-1]
 assert (pt["torrents"], pt["files"], pt["ok"]) == (visible, 2 * visible, visible), pt
 print("public figures: visible torrents only: OK")
 
+# ---- 5.16: the web may show figures of up to 60 s ago when a torrent was only added, never once something is hidden or deleted
+before = st.public_analytics()
+add(st, N + 40)
+assert st.public_analytics()["torrents"] == before["torrents"] == visible, "a new torrent does not count everything again"
+assert st.analytics()["torrents"] == st.search({"q": ""})["total"] > visible
+st.delete(H(N + 40))
+assert st.public_analytics()["torrents"] == st.search({"q": ""})["total"] == visible, "a change of what is visible does"
+print("figures of the web kept for new torrents, dropped when something disappears: OK")
+
 # ---- half way: paused, restarted, compacted, crashed
 g = rule(st, r"gamma\s+delta", "files", "regex")
 st.hidden._step(700)
@@ -119,7 +128,7 @@ assert set(st.hidden) == half and len(st.hidden) == len(half), "deleted torrents
 st.close()
 assert os.path.exists(os.path.join(d, "hidden.bin")) and not os.path.exists(os.path.join(d, "hidden.json"))
 rep = compact.compact(d)
-assert rep["result"] == "ok" and rep["deleted"] == len(dead), rep
+assert rep["result"] == "ok" and rep["deleted"] == len(dead) + 1, rep         # and the one of 5.16 above
 st = Store(d, indexing=False)
 assert set(st.hidden) == half and 0 < st.hidden.rules[1].left < left and st.hidden.checked == 0, "document numbers translated"
 add(st, N + 24)                                                  # 3024 = 9 * 336; never saved in hidden.bin (crash)

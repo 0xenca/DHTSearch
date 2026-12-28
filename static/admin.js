@@ -78,7 +78,7 @@
   const toast = UI.toast;
   const ruleName = id => id === "ai" ? "AI moderation" : A.byId[id] ? A.byId[id].term : "(deleted rule)";
   const errBox = e => UI.alert("bad", e.message);
-  const SUBTABS = [["overview", "Overview", "pulse"], ["settings", "Settings", "sliders"], ["trackers", "Trackers", "info"], ["rules", "Hide rules", "close"],
+  const SUBTABS = [["overview", "Overview", "pulse"], ["system", "System", "chip"], ["settings", "Settings", "sliders"], ["trackers", "Trackers", "info"], ["rules", "Hide rules", "close"],
                    ["hidden", "Hidden", "folder"], ["peers", "Peers", "search"], ["ai", "AI moderation", "sparkle"]];
   const card = (o, ...body) => UI.panel(o, ...body);
   const column = (...cards) => h("div", { class: "console__col" }, ...cards);   // side by side on wide screens
@@ -136,6 +136,7 @@
 
     const panes = {
       overview: buildOverview(),
+      system: buildSystem(),
       settings: buildSettings(),
       trackers: buildTrackers(),
       rules: [card({ title: "Hide from search" },
@@ -178,6 +179,7 @@
   }
   function loadSub(id) {
     if (id === "overview" || id === "settings") loadConfig();
+    else if (id === "system") loadSystem();
     else if (id === "trackers") loadTrackers();
     else if (id === "rules") loadRules();
     else if (id === "hidden") loadHidden();
@@ -290,6 +292,81 @@
           h("td", null, fmtNum(r.connections_limit)), h("td", null, fmtNum(r.rescan_slots)), h("td", null, fmtNum(r.scans_h)),
           h("td", { class: r.catch_up_h == null && sc.overdue ? "is-bad" : "" }, r.catch_up_h == null ? (sc.overdue ? "never (grows)" : "—") : fmtH(r.catch_up_h)))), "tbl--stack"),
       UI.note(`Re-scan share now ${fmtDec(sca.share * 100)} % · ≈ ${fmtDec(sca.per_slot_h)} scans per slot and hour (measured) · memory budget ${fmtNum(sca.budget_mb)} MB · needed ${fmtNum(sc.needed_h)} scans/h.`));
+  }
+
+  /* ---------------------------------------------------------------- system: CPU and memory of the service and of each worker (5.16) */
+  const RANGES = [[900, "15 min"], [3600, "1 h"], [21600, "6 h"], [86400, "24 h"], [604800, "7 d"], [2592000, "30 d"]];
+  const SYS = { data: null, cards: [], seq: 0, range: +(store.get("admRange") || 3600) };
+  const SYS_DEFS = () => [
+    { id: "cpu", kind: "line", title: "CPU of every process (% of one core)", fmt: v => fmtDec(v) + " %", series: [{ key: "cpu", name: "CPU", c: "var(--c1)" }] },
+    { id: "mem", kind: "line", title: "Program memory, workers included", fmt: v => fmtNum(v) + " MB", series: [{ key: "mem_mb", name: "Memory", c: "var(--c4)" }] },
+    { id: "loop", kind: "line", title: "Crawler loop and store dispatch (ms)", fmt: v => fmtDec(v) + " ms",
+      series: [{ key: "loop_ms", name: "Loop (slowest worker)", c: "var(--c3)" }, { key: "dispatch_ms", name: "Store dispatch", c: "var(--c2)" }] },
+  ];
+  function growth(m) {                             // worker processes' growth over the last hour (~0 once warmed up)
+    if (m.workers_mb_h == null) return "";
+    return ` (${m.workers_mb_h > 0 ? "+" : ""}${fmtDec(m.workers_mb_h)} MB/h` + (m.kb_per_probe != null ? `, ${fmtDec(m.kb_per_probe)} KB kept per probe` : "") + ")";
+  }
+  function memFigure(m) {
+    if (!m || m.rss_mb == null) return UI.figure("Program memory", "—", "not available on this system");
+    const mb = x => fmtBytes((x || 0) * 1048576), cg = m.cgroup, g = m.guard;
+    const main = m.rss_anon_mb != null ? m.rss_anon_mb : m.rss_mb;
+    const total = g && g.anon_mb != null ? g.anon_mb : main + (m.workers_mb || 0);
+    const budget = g ? (g.effective_mb || g.budget_mb) : null;
+    const note = (g ? `budget ${mb(budget)}${g.effective_mb && g.effective_mb < g.budget_mb ? ` (set ${mb(g.budget_mb)}, capped below the limit)` : ""}` +
+        `${g.level !== "normal" ? " · guard: " + g.level.toUpperCase() : ""} · ` : "") +
+      `main ${mb(main)}` + (m.workers_mb ? ` · workers ${mb(m.workers_mb)}` : "") + growth(m) +
+      (cg && cg.total_mb != null ? ` · the container shows ${mb(cg.total_mb)} (${mb(cg.page_cache_mb)} = file cache, freed when needed` +
+        (cg.limit_mb ? `; hard limit ${mb(cg.limit_mb)})` : ")") : "");
+    return UI.figure("Program memory", mb(total), note, g && g.level !== "normal" ? "warn" : null);
+  }
+  function buildSystem() {
+    E.sysFigs = h("div", { class: "fig-grid" }, "Loading…");
+    E.sysWorkers = h("div", null, "Loading…");
+    const range = UI.seg(RANGES, SYS.range, v => { SYS.range = +v; store.set("admRange", v); loadSystem(true); }, "Time range");
+    SYS.cards = SYS_DEFS().map(def => makeCard(def, () => SYS.data));
+    return [card({ title: "CPU and memory", sub: "Of the whole service: only seen here, the public Stats page does not show them" }, E.sysFigs),
+      card({ title: "Crawler processes", id: "adm-workers" }, E.sysWorkers),
+      card({ title: "Over time", tools: range }, h("div", { class: "chart-grid" }, SYS.cards.map(c => c.el)))];
+  }
+  async function loadSystem(force) {
+    const seq = ++SYS.seq;
+    let d;
+    try { d = await req("GET", "/api/admin/system?seconds=" + SYS.range); }
+    catch (e) { if (e.status !== 401 && seq === SYS.seq) E.sysFigs.replaceChildren(errBox(e)); return; }
+    if (seq !== SYS.seq) return;                         // another range was chosen meanwhile
+    const lv = d.live || {};
+    SYS.data = { st: null, hist: d.history || [] };
+    E.sysFigs.replaceChildren(
+      lv.cpu == null ? UI.figure("CPU", "—", "not measured yet") : UI.figure("CPU", fmtDec(lv.cpu_pct) + " %",
+        `of ${fmtDec(lv.cpu_cores)} core${lv.cpu_cores === 1 ? "" : "s"} · ${fmtDec(lv.cpu)} % of one core` +
+        (lv.cpu_brake != null && lv.cpu_brake < 1 ? ` · CPU brake: probes at ${Math.round(lv.cpu_brake * 100)} %` : ""), lv.cpu_brake < 1 ? "warn" : null),
+      memFigure(d.memory),
+      UI.figure("Crawler loop", lv.loop_ms != null ? fmtDec(lv.loop_ms) + " ms" : "—", `slowest worker · store dispatch ${lv.dispatch_ms != null ? fmtDec(lv.dispatch_ms) : "—"} ms`));
+    E.sysWorkers.replaceChildren(loadTable(lv));
+    for (const c of SYS.cards) c.paint(!!force);
+  }
+  function loadTable(lv) {
+    const ws = lv.workers || [];
+    if (!ws.length) return UI.empty("No crawler process yet", "They start a few seconds after the service.");
+    const diag = w => w.diag ? Object.keys(w.diag).sort().map(k => `${k}=${w.diag[k]}`).join(" ") : "";
+    return h("div", { class: "stack" },
+      h("div", { class: "chips" },
+        UI.tag(`${lv.workers_alive}/${lv.workers_total} running`, lv.workers_alive === lv.workers_total ? "ok" : "bad"),
+        lv.memory_level ? UI.tag("memory guard active", "warn") : null,
+        lv.trim_freed_mb ? UI.tag(`malloc trims gave back ${fmtNum(lv.trim_freed_mb)} MB`) : null,
+        lv.cpu_balance != null && ws.length > 1 ? UI.tag(lv.cpu_balance ? "probes balanced by CPU" : "even probe shares", null,
+          "Settings → Worker balance: the probes move towards the workers with less CPU, a small step every few minutes") : null),
+      UI.table(["Worker", ["State", null, "is-left"], "Probes", ["Share", "Part of the probes (and of the connection budget) this worker gets: even, or moved by the CPU balance"], "CPU", "Loop",
+        ["Memory / cap", "Hover a worker's memory for the sizes of its structures"], ["MB/h", "Growth over the last hour (shown after 10 min): ~0 once warmed up"]],
+        ws.map(w => h("tr", { class: w.alive ? "" : "is-bad" },
+          h("th", { class: "is-left is-key" }, `${w.i} · port ${w.port}`), workerState(w), h("td", null, fmtNum(w.probes || 0)),
+          h("td", null, w.share != null ? fmtDec(w.share * 100) + " %" : "—"),
+          h("td", { class: (w.cpu || 0) > 85 ? "is-warn" : "" }, w.cpu != null ? fmtDec(w.cpu) + " %" : "—"),
+          h("td", { title: w.cpu_brake < 1 ? "CPU brake active" : "" }, w.loop_ms != null ? fmtDec(w.loop_ms) + " ms" + (w.cpu_brake < 1 ? " ⚠" : "") : "—"),
+          h("td", { class: w.recycles ? "is-warn" : "", title: (w.recycles ? `Recycled ${w.recycles} time(s) for memory: a leak to report\n` : "") + diag(w) },
+            (w.mem_mb != null ? fmtNum(w.mem_mb) + (w.cap_mb ? " / " + fmtNum(w.cap_mb) : "") + " MB" : "—") + (w.recycles ? ` · ${w.recycles} recycle(s)` : "")),
+          h("td", { class: (w.mb_h || 0) > 20 ? "is-warn" : "" }, w.mb_h != null ? (w.mb_h > 0 ? "+" : "") + fmtDec(w.mb_h) : "—"))), "tbl--stack"));
   }
 
   function restartBanner(d) {
@@ -987,7 +1064,7 @@
     loadStatus();
     const sub = curSub();
     if ((sub === "settings" && CFG.dirty) || (sub === "trackers" && TRK.dirty)) return;
-    if (sub === "overview" || sub === "settings" || sub === "trackers" || sub === "rules") loadSub(sub);
+    if (sub === "overview" || sub === "system" || sub === "settings" || sub === "trackers" || sub === "rules") loadSub(sub);
     else if (sub === "ai") loadAI();
   };
 })();

@@ -74,7 +74,7 @@ assert st.grave(H(3)) is None, "alive: no tombstone"
 assert st.graves.count() == 2 and st.analytics()["tombstones"] == 2
 assert sum(v for k, v in st.counters.items() if k.startswith("dead_n_")) == 2
 life = sum(v for k, v in st.counters.items() if k.startswith("dead_life_s_"))
-assert life == 30 * D + 30 * D + 59 * D, life                    # alive_at - indexed_at of the 3
+assert life == 30 * D + 59 * D, life                             # alive_at - indexed_at of the 2 that count
 dead_like(10)                                                    # tombstones cannot be written: nothing deleted
 def broken(_recs): raise OSError("disk full")
 st.graves.add = broken

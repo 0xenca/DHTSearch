@@ -87,7 +87,7 @@ CI (`.github/workflows/tests.yml`) installs `requirements.txt` and runs every `t
 | `failmem.py` | Failed hashes remembered compactly (5.10): `FailedMemory` (Bloom filter per time slice, fixed memory) |
 | `migrate_es.py` | Import of ≤ 2.9 Spanish-format data |
 | `demo.py` | Synthetic activity for `--demo` (uses the real Store) |
-| `static/` | Web interface (5.1, no build step): `core.js` (helpers, formats, icons, components `UI.*`, `Layers`, `plot`, `attachSuggest`, theme, version, **autoRefresh**), `search.js` (tab router + home + results + filters), `stats.js` (analytics), `torrent.js` (torrent page), `admin.js` (admin console), `ui.css` (the design system), `logo.svg`, `favicon.svg`, `index.html`, `torrent.html` |
+| `static/` | Web interface (5.1, no build step): `i18n.js` (5.16: languages, loaded in `<head>`), `core.js` (helpers, formats, icons, components `UI.*`, `Layers`, `plot`, `attachSuggest`, theme, version, **autoRefresh**), `search.js` (tab router + home + results + filters), `stats.js` (analytics), `torrent.js` (torrent page), `admin.js` (admin console), `ui.css` (the design system), `logo.svg`, `favicon.svg`, `index.html`, `torrent.html` |
 | `docs/` | README images (`docs/img/*.png`, `banner.svg`) and `screenshots.js` (Playwright on `--demo`); not copied by `install.sh` |
 
 ## Data directory (`data/`, never committed)
@@ -285,9 +285,9 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   diag `trim_last_kb`, `trim_freed_mb`, `gc_objects`; engine `mem_diag()` adds its structure sizes, `utp_conns` included).
   Coordinator `_mem_trend` (every `LIVE_S`, one sample per `TREND_S`,
   `TREND_N` = 1 h; `Worker.finished` counts ended probes, reset with `trend` on spawn) → `w.mb_h` (after `TREND_MIN_S`), live
-  `workers_mb_h`, `kb_per_probe` (≥ 100 probes), `trim_freed_mb`; `/api/stats` `memory.*` via `app._workers_trend`. Rows carry
+  `workers_mb_h`, `kb_per_probe` (≥ 100 probes), `trim_freed_mb`; `/api/admin/system` `memory.*` via `app._workers_trend`. Rows carry
   `mb_h`, `finished`, `diag` = `_public_diag` (numbers only: **mem_diag must hold counts only, never addresses or hashes**: it is
-  public). UI: "MB/h" column, diag in the memory cell's title. `advisor.memory_verdict` also flags workers up ≥ `TREND_UPTIME_H`
+  public until 5.15; only the admin sees it since 5.16). UI (Admin → System): "MB/h" column, diag in the memory cell's title. `advisor.memory_verdict` also flags workers up ≥ `TREND_UPTIME_H`
   whose summed `mb_h` > `LEAK_MB_H` × budget, citing `kb_per_probe`.
 - `MemGuard`: anon = max(main + workers, service cgroup anon) under systemd (`INVOCATION_ID`); `effective_mb()` = min(budget,
   `LIMIT_SHARE` 0.85 × MemoryMax); `levels` deque (24 h) → `high_share_24h`. Budget ≤ `settings.max_budget(container)` = 60 %
@@ -478,11 +478,23 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   points; never public). The web serves `public_analytics()` (no `all`, no `blocked*`; counters in `_OF_TORRENTS` × visible share) and
   `public_history()` (points are stored with totals, served × today's visible share). A new public figure or counter of torrents goes
   through them. `purge_dead` counters leave out hidden torrents.
+- **Figures of the web (5.16).** `public_analytics()`/`public_history()` read `_web_analytics()`: figures ≤ `WEB_FIGURES_S` 60 s old, one
+  calculation at a time (`_analytics_lock`). `_invalidate(new=True)` (a torrent was only added) keeps them; any other change drops them at
+  once (`_web_gen`), so something just hidden or deleted never stays in the public figures.
+- **CPU and memory are not public (5.16)**: `app._LOAD_LIVE`/`_LOAD_WORKER`/`_LOAD_HISTORY` are left out of `/api/stats` and
+  `/api/history`; `GET /api/admin/system` serves them to Admin → System. A new gauge of load goes into those sets (`tests/test_admin.py`).
 - Tests: `tests/test_rulescan.py`.
 
 ## Frontend conventions (5.1 interface)
 
-- **Files and load order.** `index.html`: `core.js`, `stats.js`, `search.js`, `admin.js`; `torrent.html`: `core.js`, `torrent.js`,
+- **Languages (5.16, `static/i18n.js`).** English is the text in the code, Spanish the dictionary `ES`; the admin panel stays in English
+  (`lang()` is "en" on its tab). Every visible text of core/search/stats/torrent.js is `T("…")` or ``T`… ${v}` `` (key `… {0}`); constants
+  are marked `N("…")` and translated where shown, `T(STATE_LABEL[s])`; texts of the server go through `TS()` (`SERVER_ES`, `SERVER_RULES`: a
+  new category, bucket, filter chip or search warning needs its entry); HTML uses `data-t` / `data-t-attr="title,…"`. `plural(n, "file")` needs
+  both forms. Never use `T` or `N` as a local name. `T()` in a module constant is fixed at load. `tests/test_i18n.py` fails on a
+  missing or left-over translation. Numbers and dates through `fmtNum`/`fmtDec`/`fmtDate` (`locale()`). `#lang` stores `localStorage.lang` and reloads.
+- `ADULT` in `search.js` keeps titles with adult words out of the two lists of the home page only.
+- **Files and load order.** `i18n.js` in `<head>`, then `index.html`: `core.js`, `stats.js`, `search.js`, `admin.js`; `torrent.html`: `core.js`, `torrent.js`,
   `admin.js`. Plain scripts sharing globals (no modules, no build). `core.js` must stay page-agnostic.
 - **Design system** = `ui.css` only, sections in order: tokens · base · primitives · components · chrome · home · results · stats ·
   torrent · admin · responsive (960 px = rail/narrow switch, 640 px = phone, 1100 px = torrent side column). Tokens: `--paper --card

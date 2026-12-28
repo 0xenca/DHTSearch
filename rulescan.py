@@ -155,9 +155,9 @@ class HiddenRules:
             self._credit = BURST
             self._cond.notify_all()
 
-    def _changed(self):
+    def _changed(self, new=False):
         self.ver += 1
-        self.st._invalidate()
+        self.st._invalidate(new)
 
     def on_new(self, d, name, paths):
         """A torrent about to be stored as document d (the Store holds its lock): hidden before any reader can see it. docs()
@@ -167,7 +167,7 @@ class HiddenRules:
             for r in self.rules:
                 if r.id in hits:
                     r.docs = np.append(r.docs, np.uint32(d))       # the newest document: still sorted
-            self._changed()
+            self._changed(new=True)
 
     # ------------------------------------------------------------ the pass over the torrents already indexed
     def _candidates(self, m, left):
