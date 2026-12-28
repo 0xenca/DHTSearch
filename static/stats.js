@@ -462,7 +462,13 @@ function transportCard(d) {
       h("dt", { title: "Peers that connected to us (the ports are reachable): TCP and uTP" }, "Peers connecting to us"),
         h("dd", null, `TCP ${fmtNum(g("incoming_tcp"))} · uTP ${fmtNum(g("incoming_utp"))}`),
       h("dt", { title: "Addresses that did not connect (no answer, refused, no route) are skipped by every probe for a while: attempts not made (Admin → Settings → Unreachable peers)" },
-        "Unreachable addresses skipped"), h("dd", null, `${fmtNum(g("dead_peer_skips"))} attempts saved · ${fmtNum(g("dead_peers_marked"))} marked · ${fmtNum(lv.dead_peers || 0)} remembered now`)),
+        "Unreachable addresses skipped"), h("dd", null, `${fmtNum(g("dead_peer_skips"))} attempts saved · ${fmtNum(g("dead_peers_marked"))} marked · ${fmtNum(lv.dead_peers || 0)} remembered now`),
+      h("dt", { title: "What the connection attempts are for. After the metadata: attempts of a probe that already had it, to count seeders (Admin → Settings → After the metadata); they are part of the new torrents' attempts" },
+        "Attempts by purpose"), h("dd", null, `New torrents ${fmtNum(g("conn_try_fetch"))} · Re-scans ${fmtNum(g("conn_try_refresh"))} · After the metadata ${fmtNum(g("conn_try_after_meta"))}`),
+      h("dt", { title: "Attempts to an address that had completed a handshake with us before: tried ahead of the others" },
+        "Attempts to known good peers"), h("dd", null, fmtNum(g("conn_try_good"))),
+      h("dt", { title: "Connections that opened but gave no BitTorrent handshake. Closed by the peer is what a peer that refuses encryption does, or one that no longer has the torrent" },
+        "Opened, no handshake"), h("dd", null, `Closed by the peer ${fmtNum(g("conn_hs_closed"))} · No answer ${fmtNum(g("conn_hs_timeout"))} · Other ${fmtNum(g("conn_hs_torrent") + g("conn_hs_other"))}`)),
     UI.note(`Totals ${d.wt || "since the start"}.`));
 }
 const DHT_Q = [["ping", "ping"], ["find_node", "find_node"], ["get_peers", "get_peers"], ["announce_peer", "announce_peer"],
@@ -494,6 +500,8 @@ function dhtCard(d) {
         h("dd", null, `${fmtNum(g("dht_q_skipped_bad"))} queries not sent (${fmtPct(g("dht_q_skipped_bad"), rout + g("dht_q_skipped_bad"))} of the lookups' queries) · ${fmtNum(g("dht_bad_marked"))} marked · ${fmtNum(lv.dht_bad || 0)} remembered now`),
       h("dt", { title: "Metadata searches that stopped once enough nodes gave peers, instead of asking every close node (Admin → Settings → DHT lookups)" },
         "Searches ended early"), h("dd", null, fmtNum(g("dht_lookups_early"))),
+      h("dt", { title: "Searches that had stopped early and went on because no peer found so far gave the metadata. Metadata: probes that then succeeded (Admin → Settings → DHT lookups)" },
+        "Searches resumed"), h("dd", null, `${fmtNum(g("dht_lookups_resumed"))} · ${fmtNum(g("metadata_ok_resumed"))} gave metadata`),
       h("dt", { title: "Searches that also asked the node whose BEP 51 sample listed the hash (Admin → Settings → Sampled hashes). Only it: no other node gave peers in that search. Metadata: downloaded from a peer that node gave" },
         "Node that gave the hash"),
         h("dd", null, `${fmtNum(g("origin_asked"))} asked · ${fmtPct(g("origin_gave"), g("origin_asked"))} gave peers · ${fmtPct(g("origin_only"), g("origin_asked"))} only it · ${fmtNum(g("metadata_ok_origin"))} metadata from its peers`),

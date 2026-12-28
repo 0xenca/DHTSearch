@@ -34,6 +34,7 @@ PC, DN = "Peer connections", "DHT node"          # 5.7
 BN, LK = "Unresponsive DHT nodes", "DHT lookups"   # 5.8
 WB = "Worker balance"                                # 5.9
 SO, FH = "Sampled hashes", "Failed hashes"         # 5.10
+AM = "After the metadata"                          # 5.15
 HR = "Hide rules"                                    # 5.12
 # key, type, min, max, group, apply, installer variable, argparse dest (None = not a service option), label, help
 _S = [
@@ -98,6 +99,14 @@ _S = [
      "closest nodes: those store the same announcements, so the rest mostly repeat the same peers. The probe is already "
      "connecting to them, and a second search still comes when every peer was tried (“DHT lookups per metadata probe”). "
      "Health re-scans always ask every close node (their DHT figures are a measurement). 0 = off (as before 5.8)."),
+    ("lookup_resume", bool, None, None, LK, "live", None, "lookup_resume", "Go on with the search when no peer was of use",
+     "On: a search that stopped early (setting above) waits, and goes on with the remaining close nodes only when none of "
+     "the peers found gave the metadata. A few more DHT queries for those probes, and connections to the new peers they "
+     "bring. Off: the search ends there (as before 5.15)."),
+    ("after_meta_conns", int, 0, 100, AM, "live", None, "after_meta_conns", "New connections once the metadata is in",
+     "A metadata probe that already has the metadata may open this many more connections: they only count the new torrent's "
+     "seeders, which its first re-scan does in full. Those already opening go on. Lower = fewer connections, and lower "
+     "first seeder figures. 100 = no limit (as before 5.15)."),
     ("ask_origin", bool, None, None, SO, "live", None, "ask_origin", "Ask the node that gave the hash first",
      "A DHT node that lists a hash in a BEP 51 sample stores peers for it. On: the DHT search of a metadata probe asks that "
      "node first, along with the closest nodes known. One more query per sampled hash; more peers found = more connections. "

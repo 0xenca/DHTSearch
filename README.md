@@ -903,6 +903,10 @@ it did better once uTP and PEX were added here).
   answer, and the same dead nodes keep coming back in other nodes' answers. A node that let a query time out is skipped by every
   lookup for `dht_bad_min` minutes (15; 0 = off) without a packet sent; any answer from it forgets it at once. `dht_bad_max`
   (200 000 in total, split among the workers, ~120 B each). CLI `--dht-bad-min`, `--dht-bad-max`.
+- **More from each connection (5.15, live).** `lookup_resume` (on; *DHT lookups*): a search stopped by `lookup_enough` is paused, and goes
+  on with the remaining close nodes only when none of its peers gave the metadata. `after_meta_conns` (5; *After the metadata*; 100 = no
+  limit): new connections a metadata probe may open once it has the metadata. Addresses that completed a handshake are tried first. CLI
+  `--no-lookup-resume`, `--after-meta-conns`.
 - **DHT lookups (5.8, Admin → Settings → *DHT lookups*, live).** `lookup_enough` (3; 0 = off): a metadata probe's DHT search ends
   once that many nodes answered with peers (the closest nodes store the same announcements); a second search still comes when every
   peer was tried (`fetch_lookups`). Health re-scans always ask every close node. CLI `--lookup-enough`. Analytics → Connections →

@@ -253,7 +253,7 @@ SECTIONS = {"Probe endings": {"probe_timeout", "nopeer_giveup", "fetch_lookups",
             "Peer connections": {"peer_transport", "tcp_after_s", "encryption"},                  # 5.7
             "DHT node": {"dht_full_nodes", "dht_in_qps"},
             "Unresponsive DHT nodes": {"dht_bad_min", "dht_bad_max"},                             # 5.8
-            "DHT lookups": {"lookup_enough"},
+            "DHT lookups": {"lookup_enough", "lookup_resume"}, "After the metadata": {"after_meta_conns"},      # 5.15
             "Worker balance": {"cpu_balance", "cpu_balance_min"},                               # 5.9
             "Sampled hashes": {"ask_origin"}, "Failed hashes": {"failed_retry_h"},              # 5.10
             "Hide rules": {"rules_scan_rate"}}                                                  # 5.12

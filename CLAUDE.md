@@ -211,7 +211,7 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   source: panel > `--tracker` > `data/trackers.txt` > `DEFAULT_TRACKERS` (resolved in `app.main` before `unit_values`).
 - Groups = the sections (`fieldset.setgroup`) of Admin → Settings, in SPEC order. The user wants **each improvement in its own
   section** (5.6): *Probe endings*, *Unreachable peers*, *Re-scan intervals*, *BEP 51 sampling*, *get_peers hashes*, 5.7: *Peer
-  connections*, *DHT node*, 5.8: *Unresponsive DHT nodes*, *DHT lookups*, 5.9: *Worker balance*, 5.10: *Sampled hashes*, *Failed hashes*, 5.12: *Hide rules* (constants `PE`, `UP`, `RI`, `B5`,
+  connections*, *DHT node*, 5.8: *Unresponsive DHT nodes*, *DHT lookups*, 5.9: *Worker balance*, 5.10: *Sampled hashes*, *Failed hashes*, 5.12: *Hide rules*, 5.15: *After the metadata* (`AM`) (constants `PE`, `UP`, `RI`, `B5`,
   `GP`, `PC`, `DN`, `BN`, `LK`, `WB`, `SO`, `FH`, `HR`; `tests/test_settings.py` checks the members). Engine
   keys passed as they are: `app.ENGINE_KEYS` (numbers, clamped to SPEC) and `app.CHOICE_KEYS` (str in `settings.CHOICES`, else the
   first choice). A str setting with `CHOICES` is a `<select>` in the panel (`describe()` → `choices`).
@@ -390,6 +390,12 @@ WAL events: `h` health measurement, `c` checked_at only, `a` AI result, `l` ligh
   `lookup_early`; running queries are cancelled by the `finally`); `_lookup` passes cfg `lookup_enough` (default `LOOKUP_ENOUGH` 3)
   for `kind == "fetch"` only, 0 for re-scans. Store counters via `DHT_OTHER`: `dht_q_cancelled`, `dht_bad_marked`,
   `dht_q_skipped_bad`, `dht_lookups_early` (shown in `dhtCard`; skipped queries are not in `qo`: never sent).
+- More from each connection (5.15, live): `lookup(on_pause=)`: at `enough` it sends nothing more, drains the queries already sent and awaits
+  the future `on_pause()` returned (`Job.lookup_more`); `_fetch_idle` resolves it when nothing is left to try (`dht_lookups_resumed`,
+  `metadata_ok_resumed`); `Job.lookup_over()` = task done or paused. Setting `lookup_resume` (fetch only). `Job.may_connect()`: a fetch
+  with metadata opens ≤ `after_meta_conns` (5, ≥ 100 = no limit) more. `good_peers` (OrderedDict of `peer_key`, `SHARED_CAPS`
+  `good_peers_max` 60 000): outgoing handshakes, queued at the front by `add_peers`, dropped by `mark_dead`. Counters `conn_try_fetch`,
+  `conn_try_refresh`, `conn_try_after_meta`, `conn_try_good`, `conn_hs_<timeout|closed|torrent|other>` (parts of `conn_hs_fail`).
 - Analytics section **Connections** (5.7, `stats.js` sec `conn`): `flows` (line, unit `s`: history `fu`/`ft`/`qo`/`qi` from
   `shards.flow_counts`, also `fi`), `transport` (`transportCard`), `outcomes` (`outcomeRows`), `hsenc` (`handshakeRows`), `dhtq`
   (`dhtCard`), `peers` (moved from Network), `conns` (`connsTable`: PEX, BEP 33, scans reached/seeded, seeders per scan,

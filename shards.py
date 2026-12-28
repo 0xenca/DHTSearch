@@ -45,6 +45,7 @@ LRU_MAX = 200_000               # hashes ALL workers remember having sent (split
 LRU_MIN = 20_000
 # Totals shared by the workers (each gets 1/N, at least the minimum): what a single process would keep, not N times it.
 SHARED_CAPS = {"bep51_nodes_max": (30_000, 2_000),       # DHT nodes known for BEP 51 sampling (setting, 5.6)
+               "good_peers_max": (60_000, 5_000),        # addresses that completed a handshake, tried first (5.15)
                "dht_max_torrents": (1000, 200)}          # torrents our DHT node stores peers for (others' announces)
 RESTART_MIN, RESTART_MAX = 5, 300
 STOP_WAIT = 60

@@ -310,7 +310,9 @@ class DemoCrawler(threading.Thread):
                               ("dht_q_in_other", 0, 1), ("dht_q_in_ignored", 0, 12), ("dht_q_in_dropped", 0, 1), ("dht_q_timeouts", 8, 30),
                               ("dht_q_skipped_bad", 4, 15), ("dht_bad_marked", 6, 20), ("dht_lookups_early", 0, 2),
                               ("dht_q_cancelled", 0, 4), ("origin_asked", 8, 12), ("origin_gave", 3, 8), ("origin_only", 0, 3),
-                              ("metadata_ok_origin", 0, 1), ("failed_skipped", 0, 9)):
+                              ("metadata_ok_origin", 0, 1), ("dht_lookups_resumed", 0, 1),
+                              ("metadata_ok_resumed", 0, 1), ("conn_try_fetch", 10, 30), ("conn_try_refresh", 8, 25),
+                              ("conn_try_after_meta", 0, 4), ("conn_try_good", 0, 5), ("conn_hs_closed", 0, 2), ("conn_hs_timeout", 0, 1), ("failed_skipped", 0, 9)):
                 self.store.counters[k] += self.rng.randint(lo, hi)        # 5.7: the DHT node's queries
             self.store.stats.add_traffic(rx, tx)
             self.rx_total += rx

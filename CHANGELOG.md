@@ -2,6 +2,19 @@
 
 Version history of DHT Search (not served by the web: the site and `/api/version` only show the version number).
 
+## 5.15.0 — 2026-12-28
+
+More metadata from the same connections. No data format change; both settings are live.
+- **A DHT search that stopped early goes on when it is needed** (`lookup_resume`, on). With *Stop a metadata search after nodes with
+  peers* at 3, most probes that failed because no peer connected had asked only 3 of the 8 closest nodes. Now the search is paused, the
+  answers of the queries already sent are used instead of thrown away, and the remaining nodes are asked only when none of the peers
+  found gave the metadata. Counters: *Searches resumed* and how many of them gave metadata.
+- **Fewer connections after the metadata** (`after_meta_conns`, 5): a probe that has the metadata used to keep connecting to every
+  peer it knew just to count seeders. The first seeder figure of a new torrent may be lower until its first re-scan.
+- **Peers that answered before go first**: up to 60,000 addresses that completed a handshake (memory only, about 8 MB in all).
+- Analytics → Connections → Transport says what the attempts are spent on (new torrents, re-scans, after the metadata) and why
+  connections that opened gave no handshake.
+
 ## 5.14.0 — 2026-12-27
 
 The admin panel uses the whole screen. Interface only: no data format, API or setting change.
